@@ -105,6 +105,42 @@ final class LegacyStorageResolverTests: XCTestCase {
         XCTAssertEqual(read(current.appendingPathComponent("sync/a.json")), "data")
     }
 
+    func testDeletedAdoptedFilesStayDeletedAcrossResolvers() throws {
+        let source = legacy.appendingPathComponent("scrollback/pane.txt")
+        let destination = current.appendingPathComponent("scrollback/pane.txt")
+        try write("saved scrollback", to: source)
+
+        _ = makeResolver().resolve("scrollback/pane.txt")
+        XCTAssertEqual(read(destination), "saved scrollback")
+        try FileManager.default.removeItem(at: current.appendingPathComponent("scrollback"))
+
+        _ = makeResolver().resolve("scrollback/pane.txt")
+        XCTAssertNil(read(destination))
+        XCTAssertEqual(read(source), "saved scrollback")
+    }
+
+    func testAbsentSourceIsRetriedByNewResolver() throws {
+        _ = makeResolver().resolve("scrollback/pane.txt")
+        try write("later", to: legacy.appendingPathComponent("scrollback/pane.txt"))
+
+        _ = makeResolver().resolve("scrollback/pane.txt")
+        XCTAssertEqual(read(current.appendingPathComponent("scrollback/pane.txt")), "later")
+    }
+
+    func testConflictingDestinationIsNotRestoredAfterDeletion() throws {
+        let source = legacy.appendingPathComponent("sync/item.json")
+        let destination = current.appendingPathComponent("sync/item.json")
+        try write("legacy", to: source)
+        try write("current", to: destination)
+
+        _ = makeResolver().resolve("sync/item.json")
+        try FileManager.default.removeItem(at: destination)
+        _ = makeResolver().resolve("sync/item.json")
+
+        XCTAssertNil(read(destination))
+        XCTAssertEqual(read(source), "legacy")
+    }
+
     func testTopLevelFolderIsAdoptedWholeBeforeNestedPath() throws {
         try write("a", to: legacy.appendingPathComponent("sync/profiles/a.json"))
         try write("b", to: legacy.appendingPathComponent("sync/hosts/b.json"))

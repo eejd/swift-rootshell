@@ -31,6 +31,8 @@ nonisolated struct LegacyStorageImportResult: Sendable {
     /// Absolute legacy source paths kept because a destination already exists.
     var conflictPaths: [String] = []
     var failures: [Failure] = []
+    /// Whether the root source was absent, rather than successfully imported.
+    var sourceMissing = false
 
     var isEmpty: Bool { copiedPaths.isEmpty && conflictPaths.isEmpty && failures.isEmpty }
 
@@ -54,7 +56,7 @@ nonisolated enum LegacyStorageImporter {
         fileManager: FileManager = .default
     ) -> LegacyStorageImportResult {
         var result = LegacyStorageImportResult()
-        copy(source, to: destination, fileManager: fileManager, into: &result)
+        copy(source, to: destination, fileManager: fileManager, into: &result, isRoot: true)
         return result
     }
 
@@ -127,7 +129,8 @@ nonisolated enum LegacyStorageImporter {
         _ source: URL,
         to destination: URL,
         fileManager: FileManager,
-        into result: inout LegacyStorageImportResult
+        into result: inout LegacyStorageImportResult,
+        isRoot: Bool = false
     ) {
         let sourceKind: Kind
         do {
@@ -139,6 +142,7 @@ nonisolated enum LegacyStorageImporter {
 
         switch sourceKind {
         case .missing:
+            if isRoot { result.sourceMissing = true }
             return
         case .symlink:
             fail(source, "Symbolic links are not imported", into: &result)
@@ -239,14 +243,13 @@ nonisolated enum LegacyStorageImporter {
     }
 }
 
-/// Automatic, once-per-path adoption of data from one non-TCC legacy base
-/// directory into the current base. Absence and failure are both remembered
-/// for the lifetime of the process so hot-path lookups never re-probe the
-/// legacy tree; a failed adoption is logged and retried on the next launch.
+/// Automatic adoption of each top-level legacy path into the current base.
+/// Successful adoptions are recorded separately from the imported files, so
+/// deleting current data does not restore it from the retained legacy backup.
+/// Missing sources and failures are retried on the next launch.
 ///
-/// Invariant: `lock` guards both `attempted` and the whole synchronous copy,
-/// so concurrent callers for the same path can neither copy twice nor observe
-/// a half-merged directory. It is never held across an await or actor hop.
+/// `lock` guards both `attempted` and the synchronous copy and marker write,
+/// so concurrent callers cannot observe a half-merged directory.
 nonisolated final class LegacyStorageResolver: @unchecked Sendable {
     private static let logger = Logger(subsystem: "com.rootshell", category: "LegacyStorageResolver")
 
@@ -262,9 +265,8 @@ nonisolated final class LegacyStorageResolver: @unchecked Sendable {
         self.fileManager = fileManager
     }
 
-    /// Resolve a relative path under the current base, first adopting any
-    /// missing legacy files for it. For a nested path its top-level folder is
-    /// adopted first so sibling resolution order cannot strand legacy files.
+    /// Resolve a relative path under the current base, first adopting its
+    /// top-level legacy path so sibling resolution order cannot strand files.
     func resolve(_ relativePath: String) -> URL {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
         precondition(
@@ -274,17 +276,18 @@ nonisolated final class LegacyStorageResolver: @unchecked Sendable {
 
         lock.lock()
         defer { lock.unlock() }
-        if components.count > 1 {
-            adoptIfNeeded(String(components[0]))
-        }
-        if !components.isEmpty {
-            adoptIfNeeded(components.joined(separator: "/"))
+        if let topLevel = components.first {
+            adoptIfNeeded(String(topLevel))
         }
         return destinationBase.appendingPathComponent(relativePath)
     }
 
     private func adoptIfNeeded(_ relativePath: String) {
         guard attempted.insert(relativePath).inserted else { return }
+        let markerDirectory = destinationBase.appendingPathComponent(".legacy-storage-adopted", isDirectory: true)
+        let markerName = relativePath.utf8.map { String(format: "%02x", $0) }.joined()
+        let marker = markerDirectory.appendingPathComponent(markerName)
+        guard !fileManager.fileExists(atPath: marker.path) else { return }
         let result = LegacyStorageImporter.copyMissing(
             from: legacyBase.appendingPathComponent(relativePath),
             to: destinationBase.appendingPathComponent(relativePath),
@@ -295,6 +298,14 @@ nonisolated final class LegacyStorageResolver: @unchecked Sendable {
         }
         for conflict in result.conflictPaths {
             Self.logger.notice("Kept both copies; current file wins over legacy \(conflict)")
+        }
+        if result.failures.isEmpty && !result.sourceMissing {
+            do {
+                try fileManager.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
+                try Data().write(to: marker, options: .atomic)
+            } catch {
+                Self.logger.error("Failed to record legacy adoption for \(relativePath): \(error.localizedDescription)")
+            }
         }
     }
 }

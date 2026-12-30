@@ -6,25 +6,33 @@ nonisolated enum SSHPasswordKeychain {
     static let service = "com.ghostty.ssh.password"
 
     /// Device-only and backup items share the local Keychain domain.
-    /// The same account can also have an independent synchronized item.
+    /// Native uses the login keychain, which has only one domain per account.
     struct Item: Hashable, Sendable {
         let connectionKey: String
         let synchronized: Bool
 
         init(connectionKey: String, synchronized: Bool) {
             self.connectionKey = connectionKey
+            #if NATIVE && targetEnvironment(macCatalyst)
+            self.synchronized = false
+            #else
             self.synchronized = synchronized
+            #endif
         }
 
         static func inPreferenceOrder(for connectionKey: String) -> [Item] {
+            #if NATIVE && targetEnvironment(macCatalyst)
+            [Item(connectionKey: connectionKey, synchronized: false)]
+            #else
             [Item(connectionKey: connectionKey, synchronized: false),
              Item(connectionKey: connectionKey, synchronized: true)]
+            #endif
         }
 
         init?(attributes: [String: Any]) {
             guard let account = attributes[kSecAttrAccount as String] as? String else { return nil }
-            connectionKey = account
-            synchronized = attributes[kSecAttrSynchronizable as String] as? Bool ?? false
+            self.init(connectionKey: account,
+                      synchronized: attributes[kSecAttrSynchronizable as String] as? Bool ?? false)
         }
 
         func query(service: String, accessGroup: String) -> [String: Any] {

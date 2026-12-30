@@ -217,6 +217,11 @@ public class CatalystLocalShellSession: TerminalSession {
         paneToken: String?,
         completion: @escaping (Result<CatalystLocalShellSession, Error>) -> Void
     ) {
+        var environment = SocketHelperConnection.extraShellEnvironment ?? [:]
+        if enableShellIntegration, SettingsStore.shared.value(Settings.SessionRestore.localShellHistory),
+           let paneToken, let id = UUID(uuidString: paneToken) {
+            environment["ROOTSHELL_HISTORY_DIR"] = LocalShellHistory.prepare(id, shell: shell)
+        }
         let request = NativeLocalShellSpawner.Request(
             rows: size.rows,
             cols: size.cols,
@@ -231,7 +236,7 @@ public class CatalystLocalShellSession: TerminalSession {
             termType: TerminalTypeSettings.local,
             version: TerminalIdentity.shortVersion,
             versionWithBuild: TerminalIdentity.version,
-            extraEnvironment: SocketHelperConnection.extraShellEnvironment
+            extraEnvironment: environment.isEmpty ? nil : environment
         )
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try NativeLocalShellSpawner.spawn(request) }
@@ -245,6 +250,7 @@ public class CatalystLocalShellSession: TerminalSession {
                         shell: shell
                     )
                     session.nativeShellPID = spawned.pid
+                    session.workingDirectoryUnavailable = spawned.workingDirectoryUnavailable
                     completion(.success(session))
                 case .failure(let error):
                     Ghostty.logger.error("Failed to start local shell: \(error.localizedDescription)")

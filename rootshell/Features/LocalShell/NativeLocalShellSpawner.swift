@@ -28,6 +28,7 @@ nonisolated enum NativeLocalShellSpawner {
     struct Session {
         let pid: pid_t
         let masterFD: Int32
+        let workingDirectoryUnavailable: Bool
     }
 
     struct Request {
@@ -112,7 +113,9 @@ nonisolated enum NativeLocalShellSpawner {
         // posix_spawn_file_actions_addchdir_np is unavailable to Catalyst, so
         // the bootstrap script changes directory before it execs the shell
         // (the shell is started without login(1), which leaves the directory alone anyway).
-        environment[initialDirectoryVariable] = existingDirectory(request.workingDirectory) ?? home
+        let workingDirectory = existingDirectory(request.workingDirectory)
+        let workingDirectoryUnavailable = request.workingDirectory != nil && workingDirectory == nil
+        environment[initialDirectoryVariable] = workingDirectory ?? home
         let arguments = bootstrapCommand(shell: shell)
 
         // The child becomes a session leader (POSIX_SPAWN_SETSID); opening the
@@ -152,7 +155,7 @@ nonisolated enum NativeLocalShellSpawner {
 
         keepMaster = true
         logger.info("Started local shell pid \(pid) on \(slavePath, privacy: .public)")
-        return Session(pid: pid, masterFD: masterFD)
+        return Session(pid: pid, masterFD: masterFD, workingDirectoryUnavailable: workingDirectoryUnavailable)
     }
 
     // MARK: - Session control

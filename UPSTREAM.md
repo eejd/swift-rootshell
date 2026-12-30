@@ -18,4 +18,4 @@
 | Application Support storage and explicit Documents import | #24, #26, #32, `4bca675e` | Downstream Mac storage policy |
 | Agent file access restrictions | `628266ba`, `e473f224`, `4bca675e` | Downstream policy |
 
-For upstream `1.0.22-203`, check GhosttyKit `0.2.46` and TrzszSSH `0.2.39` compatibility against the local providers. The upstream lockfile also adds Merry and Neovim. The integration branch alone does not update the installed port.
+For upstream `1.0.22-203`, check GhosttyKit `0.2.46` and TrzszSSH `0.2.39` compatibility against the local providers. Merry, Neovim and TsshKit are not dependencies of the Catalyst standalone target; keep them out of the MacPorts graph. The integration branch alone does not update the installed port.

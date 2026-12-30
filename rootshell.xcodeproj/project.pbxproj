@@ -159,7 +159,6 @@
 		47AC7E57000000000000F8A1 /* rootshell/Features/SSH/HostTrust/SSHFPRecord.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AC7E57000000000000F8B1 /* rootshell/Features/SSH/HostTrust/SSHFPRecord.swift */; };
 		47AC7E57000000000000F9A1 /* rootshell/Features/SSH/Agent/SSHAgentSignPurpose.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AC7E57000000000000F9B1 /* rootshell/Features/SSH/Agent/SSHAgentSignPurpose.swift */; };
 		47AD1A6E00000000000000B1 /* rootshell/Features/ImagePreviews/AgentImageLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AD1A6E00000000000000A1 /* rootshell/Features/ImagePreviews/AgentImageLog.swift */; };
-		47AE22000000000000000003 /* Merry in Frameworks */ = {isa = PBXBuildFile; platformFilters = (ios, xros, ); productRef = 47AE22000000000000000002 /* Merry */; };
 		47AE8FBE2F4BBBAA0032A651 /* Localizable.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 47AE8FBD2F4BBBAA0032A651 /* Localizable.xcstrings */; };
 		47AEC0010000000000000001 /* rootshell/Core/Persistence/LocalMultiplexerAttachment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AEC0010000000000000010 /* rootshell/Core/Persistence/LocalMultiplexerAttachment.swift */; };
 		47AEC0010000000000000002 /* rootshell/Core/Persistence/LocalMultiplexerAttachment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AEC0010000000000000010 /* rootshell/Core/Persistence/LocalMultiplexerAttachment.swift */; };
@@ -187,6 +186,7 @@
 		47AF04960000000000000A02 /* rootshell/Core/Terminal/BackgroundExecutionPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF04960000000000000B02 /* rootshell/Core/Terminal/BackgroundExecutionPolicy.swift */; };
 		47AF0F2E0000000000000A01 /* rootshell/Features/AIAgent/Core/AIAgentFileAccessPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF0F2E0000000000000B01 /* rootshell/Features/AIAgent/Core/AIAgentFileAccessPolicy.swift */; };
 		47AF0F3A0000000000000A01 /* rootshell/Core/Sync/LegacyStorageImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF0F3A0000000000000B01 /* rootshell/Core/Sync/LegacyStorageImporter.swift */; };
+		47AF0F3B0000000000000A01 /* rootshell/Core/Sync/GhosttyStorageLocation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF0F3B0000000000000B01 /* rootshell/Core/Sync/GhosttyStorageLocation.swift */; };
 		47AF04970000000000000A01 /* rootshell/Features/Tmux/TmuxPaneZoomCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF04970000000000000B01 /* rootshell/Features/Tmux/TmuxPaneZoomCommand.swift */; };
 		47AF04970000000000000A02 /* rootshell/Features/Multiplexer/PaneZoomSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF04970000000000000B02 /* rootshell/Features/Multiplexer/PaneZoomSelection.swift */; };
 		47AF04970000000000000A03 /* rootshell/UI/Terminal/PaneZoomPickerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 47AF04970000000000000B03 /* rootshell/UI/Terminal/PaneZoomPickerView.swift */; platformFilter = ios; };
@@ -303,8 +303,6 @@
 		47SHADER22F01AAA0009B57F8 /* shaders in CopyFiles */ = {isa = PBXBuildFile; fileRef = 47SHADER12F01AAA0009B57F8 /* shaders */; };
 		47TINFO022F0000AABB000002 /* terminfo in CopyFiles */ = {isa = PBXBuildFile; fileRef = 47TINFO012F0000AABB000001 /* terminfo */; };
 		47TINFO032F0000AABB000003 /* terminfo in CopyFiles */ = {isa = PBXBuildFile; fileRef = 47TINFO012F0000AABB000001 /* terminfo */; };
-		47TSKT0012FC00000AABB0001 /* TsshKit in Frameworks */ = {isa = PBXBuildFile; platformFilters = (ios, xros, ); productRef = 47TSKT0002FC00000AABB0000 /* TsshKit */; };
-		47TSKT0022FC00000AABB0002 /* TsshKit in Frameworks */ = {isa = PBXBuildFile; productRef = 47TSKT0002FC00000AABB0000 /* TsshKit */; };
 		47VPN0012F460000BBCC0001 /* VPNTunnelExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 47VPN0032F460000BBCC0003 /* VPNTunnelExtension.appex */; platformFilters = (ios, xros, ); settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		47VPN0512F460000BBCC0051 /* Citadel in Frameworks */ = {isa = PBXBuildFile; productRef = 47VPN0502F460000BBCC0050 /* Citadel */; };
 		47VPNT0100000000000000C2 /* Citadel in Frameworks */ = {isa = PBXBuildFile; productRef = 47VPNT0100000000000000C1 /* Citadel */; };
@@ -380,8 +378,6 @@
 		A5B221CDCC1085FC7B70D516 /* AppIconRadicalNord.icon in Resources */ = {isa = PBXBuildFile; fileRef = 47A100082F9D0BCD009B5D30 /* AppIconRadicalNord.icon */; };
 		A7C40E52334118891C3DBD23 /* AppIconRadicalRosePine.icon in Resources */ = {isa = PBXBuildFile; fileRef = 47A100092F9D0BCD009B5D30 /* AppIconRadicalRosePine.icon */; };
 		A9BBF874025632A0FE5F4495 /* SwiftkubeClient in Frameworks */ = {isa = PBXBuildFile; productRef = 477408A42ED5F6B60035CE92 /* SwiftkubeClient */; };
-		AA0130032F8A000000000003 /* nvim in Frameworks */ = {isa = PBXBuildFile; platformFilter = ios; productRef = AA0130022F8A000000000002 /* nvim */; };
-		AA0130042F8A000000000004 /* nvim in Frameworks */ = {isa = PBXBuildFile; platformFilter = ios; productRef = AA0130022F8A000000000002 /* nvim */; };
 		ACD412BF10A100221100AA01 /* rootshell/Features/Browser/Network/BrowserClientIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD412BF10A100221100BB01 /* rootshell/Features/Browser/Network/BrowserClientIdentity.swift */; };
 		ACD412BF10A100221100AA02 /* rootshell/Features/HTTPCapture/CA/CaptureCertificateBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACD412BF10A100221100BB02 /* rootshell/Features/HTTPCapture/CA/CaptureCertificateBuilder.swift */; };
 		B309C92A24773E9EEAAD44F9 /* Wasm in Resources */ = {isa = PBXBuildFile; fileRef = 47WASM00000000000000001 /* Wasm */; platformFilters = (ios, xros, ); };
@@ -841,6 +837,7 @@
 		47AF04960000000000000B02 /* rootshell/Core/Terminal/BackgroundExecutionPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/Core/Terminal/BackgroundExecutionPolicy.swift; sourceTree = SOURCE_ROOT; };
 		47AF0F2E0000000000000B01 /* rootshell/Features/AIAgent/Core/AIAgentFileAccessPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/Features/AIAgent/Core/AIAgentFileAccessPolicy.swift; sourceTree = SOURCE_ROOT; };
 		47AF0F3A0000000000000B01 /* rootshell/Core/Sync/LegacyStorageImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/Core/Sync/LegacyStorageImporter.swift; sourceTree = SOURCE_ROOT; };
+		47AF0F3B0000000000000B01 /* rootshell/Core/Sync/GhosttyStorageLocation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/Core/Sync/GhosttyStorageLocation.swift; sourceTree = SOURCE_ROOT; };
 		47AF04970000000000000B01 /* rootshell/Features/Tmux/TmuxPaneZoomCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/Features/Tmux/TmuxPaneZoomCommand.swift; sourceTree = SOURCE_ROOT; };
 		47AF04970000000000000B02 /* rootshell/Features/Multiplexer/PaneZoomSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/Features/Multiplexer/PaneZoomSelection.swift; sourceTree = SOURCE_ROOT; };
 		47AF04970000000000000B03 /* rootshell/UI/Terminal/PaneZoomPickerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = rootshell/UI/Terminal/PaneZoomPickerView.swift; sourceTree = SOURCE_ROOT; };
@@ -1363,7 +1360,6 @@
 				47CD00001000000000000000 /* libc++.tbd in Frameworks */,
 				47CD00001200000000000000 /* Metal.framework in Frameworks */,
 				47CD00001500000000000000 /* TrzszSSH in Frameworks */,
-				AA0130042F8A000000000004 /* nvim in Frameworks */,
 				47CD00001900000000000000 /* Yams in Frameworks */,
 				47S3PKG32FF40000AABB0003 /* SotoS3 in Frameworks */,
 				47CD00002800000000000000 /* Citadel in Frameworks */,
@@ -1390,12 +1386,9 @@
 				47D8B28B2ECAC24B00CA99EC /* libc++.tbd in Frameworks */,
 				47D8B2A12ECB90D100CA99EC /* Metal.framework in Frameworks */,
 				47FF768D2F33DD6900DFD408 /* TrzszSSH in Frameworks */,
-				47TSKT0012FC00000AABB0001 /* TsshKit in Frameworks */,
-				AA0130032F8A000000000003 /* nvim in Frameworks */,
 				477408932ED51B9F0035CE92 /* Yams in Frameworks */,
 				47S3PKG42FF40000AABB0004 /* SotoS3 in Frameworks */,
 				47280D7B2EEEFF6200624984 /* SwiftOpenAI in Frameworks */,
-				47AE22000000000000000003 /* Merry in Frameworks */,
 				4739D05A2ED3A4F4000EE57A /* Citadel in Frameworks */,
 				4747A10B2F2ADF800080DE63 /* YubiKit in Frameworks */,
 				47564E4300000000000000C1 /* rootshellVNC in Frameworks */,
@@ -1423,7 +1416,6 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
-				47TSKT0022FC00000AABB0002 /* TsshKit in Frameworks */,
 				47VPN0512F460000BBCC0051 /* Citadel in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1755,6 +1747,7 @@
 				47AF04960000000000000B02 /* rootshell/Core/Terminal/BackgroundExecutionPolicy.swift */,
 				47AF0F2E0000000000000B01 /* rootshell/Features/AIAgent/Core/AIAgentFileAccessPolicy.swift */,
 				47AF0F3A0000000000000B01 /* rootshell/Core/Sync/LegacyStorageImporter.swift */,
+				47AF0F3B0000000000000B01 /* rootshell/Core/Sync/GhosttyStorageLocation.swift */,
 				47AF04850000000000000B01 /* rootshell/Core/Terminal/TerminalScrollbarAvailabilityPolicy.swift */,
 				47AF0F1D0000000000000A01 /* rootshell/Core/Shell/InitialDirectoryCommand.swift */,
 				47F11E0000000000000000A1 /* rootshell/Features/FileManager/Transfers/FileTransferLogic.swift */,
@@ -2009,7 +2002,6 @@
 				47S3PKG12FF40000AABB0001 /* SotoS3 */,
 				47564E4300000000000000B1 /* rootshellVNC */,
 				47564E4300000000000000B2 /* RFBTransport */,
-				AA0130022F8A000000000002 /* nvim */,
 				47TSSH0112FC00000AABB0001 /* TrzszSSH */,
 			);
 			productName = "rootshell-china";
@@ -2073,11 +2065,8 @@
 				47S3PKG12FF40000AABB0001 /* SotoS3 */,
 				47564E4300000000000000B1 /* rootshellVNC */,
 				47564E4300000000000000B2 /* RFBTransport */,
-				AA0130022F8A000000000002 /* nvim */,
 				47TSSH0112FC00000AABB0001 /* TrzszSSH */,
-				47TSKT0002FC00000AABB0000 /* TsshKit */,
 				47FLA0012FFA0000AABB0001 /* FluidAudio */,
-				47AE22000000000000000002 /* Merry */,
 			);
 			productName = rootshell;
 			productReference = 47D8B2422ECAAE7F00CA99EC /* rootshell.app */;
@@ -2144,7 +2133,6 @@
 			name = VPNTunnelExtension;
 			packageProductDependencies = (
 				47VPN0502F460000BBCC0050 /* Citadel */,
-				47TSKT0002FC00000AABB0000 /* TsshKit */,
 			);
 			productName = VPNTunnelExtension;
 			productReference = 47VPN0032F460000BBCC0003 /* VPNTunnelExtension.appex */;
@@ -2327,9 +2315,7 @@
 				47S3PKG02FF40000AABB0000 /* XCRemoteSwiftPackageReference "soto" */,
 				47S3CORE2FF40000AABB0000 /* XCRemoteSwiftPackageReference "soto-core" */,
 				47564E4300000000000000A1 /* XCRemoteSwiftPackageReference "rootshell-vnc" */,
-				AA0130012F8A000000000001 /* XCRemoteSwiftPackageReference "neovim-rootshell" */,
 				47FLA0002FFA0000AABB0000 /* XCRemoteSwiftPackageReference "fluidaudio-rootshell" */,
-				47AE22000000000000000001 /* XCRemoteSwiftPackageReference "merry-rootshell" */,
 				47PKG0002F900000AABB0000 /* XCLocalSwiftPackageReference "Packages/RootshellPushKit" */,
 				47SPK0002F900000AABB0000 /* XCLocalSwiftPackageReference "Packages/sparkle-rootshell" */,
 				47TZS0002F900000AABB0000 /* XCLocalSwiftPackageReference "Packages/trzsz-ssh-rootshell" */,
@@ -2960,6 +2946,7 @@
 				47AF04960000000000000A02 /* rootshell/Core/Terminal/BackgroundExecutionPolicy.swift in Sources */,
 				47AF0F2E0000000000000A01 /* rootshell/Features/AIAgent/Core/AIAgentFileAccessPolicy.swift in Sources */,
 				47AF0F3A0000000000000A01 /* rootshell/Core/Sync/LegacyStorageImporter.swift in Sources */,
+				47AF0F3B0000000000000A01 /* rootshell/Core/Sync/GhosttyStorageLocation.swift in Sources */,
 				47AF04850000000000000A01 /* rootshell/Core/Terminal/TerminalScrollbarAvailabilityPolicy.swift in Sources */,
 				47AEC0020000000000000003 /* rootshell/Core/Shell/LoginShellCommand.swift in Sources */,
 				47AF04300000000000000A01 /* rootshell/Features/Multiplexer/MuxSessionTarget.swift in Sources */,
@@ -8841,14 +8828,6 @@
 				version = 0.26.0;
 			};
 		};
-		47AE22000000000000000001 /* XCRemoteSwiftPackageReference "merry-rootshell" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/kitknox/merry-rootshell.git";
-			requirement = {
-				kind = exactVersion;
-				version = 0.2.0;
-			};
-		};
 		47FLA0002FFA0000AABB0000 /* XCRemoteSwiftPackageReference "fluidaudio-rootshell" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/kitknox/fluidaudio-rootshell.git";
@@ -8871,14 +8850,6 @@
 			requirement = {
 				kind = exactVersion;
 				version = 7.15.0;
-			};
-		};
-		AA0130012F8A000000000001 /* XCRemoteSwiftPackageReference "neovim-rootshell" */ = {
-			isa = XCRemoteSwiftPackageReference;
-			repositoryURL = "https://github.com/kitknox/neovim-rootshell.git";
-			requirement = {
-				kind = revision;
-				revision = ee47c6e58e10ad6332cbc8fd8a2bf20e8219f99c;
 			};
 		};
 /* End XCRemoteSwiftPackageReference section */
@@ -8928,11 +8899,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 47SPK0002F900000AABB0000 /* XCLocalSwiftPackageReference "Packages/sparkle-rootshell" */;
 			productName = Sparkle;
-		};
-		47AE22000000000000000002 /* Merry */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 47AE22000000000000000001 /* XCRemoteSwiftPackageReference "merry-rootshell" */;
-			productName = Merry;
 		};
 		47EFF0012F900000AABB0001 /* RootshellEffects */ = {
 			isa = XCSwiftPackageProductDependency;
@@ -8984,11 +8950,6 @@
 			package = 47S3PKG02FF40000AABB0000 /* XCRemoteSwiftPackageReference "soto" */;
 			productName = SotoS3;
 		};
-		47TSKT0002FC00000AABB0000 /* TsshKit */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = 47TSSH0002FC00000AABB0000 /* XCRemoteSwiftPackageReference "trzsz-ssh-rootshell" */;
-			productName = TsshKit;
-		};
 		47TSSH0112FC00000AABB0001 /* TrzszSSH */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 47TZS0002F900000AABB0000 /* XCLocalSwiftPackageReference "Packages/trzsz-ssh-rootshell" */;
@@ -9003,11 +8964,6 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 4739D0582ED3A4F4000EE57A /* XCRemoteSwiftPackageReference "Citadel-rootshell" */;
 			productName = Citadel;
-		};
-		AA0130022F8A000000000002 /* nvim */ = {
-			isa = XCSwiftPackageProductDependency;
-			package = AA0130012F8A000000000001 /* XCRemoteSwiftPackageReference "neovim-rootshell" */;
-			productName = nvim;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};
