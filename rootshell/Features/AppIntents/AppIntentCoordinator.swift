@@ -33,11 +33,15 @@ final class AppIntentCoordinator {
     static let shared = AppIntentCoordinator()
 
     enum IntentRequest {
+        case browseProfiles
         case openProfile(ProfileIntentRequest)
+        /// In-memory handoff only. Never encode credentials into scene activity.
+        case openConnection(ConnectionConfig, sourceProfileID: UUID? = nil, password: RemoteScreenPasswordHandoff? = nil)
         /// `command` is typed into the shell once it starts (Catalyst only).
         case openLocalShell(directory: String?, command: String?)
         case openSSH(SSHURLComponents)
         case openMosh(MoshURLComponents)
+        case openRex(RexEndpoint)
     }
 
     /// A URL open is targeted at the scene chosen at deposit time; Shortcuts
@@ -166,7 +170,7 @@ final class AppIntentCoordinator {
         // race on key state, and make sure it is actually on screen. With no
         // regular window, request one; the new window adopts the request.
         #if targetEnvironment(macCatalyst)
-        let target = deliveredTo.flatMap { CatalystSceneDelegate.isVisorScene($0) ? nil : $0 }
+        let target = deliveredTo.flatMap { CatalystSceneDelegate.isAuxiliaryScene($0) ? nil : $0 }
             ?? CatalystSceneDelegate.preferredRegularScene()
         logger.info("[urlopen] deposit source=\(source, privacy: .public) target=\(target?.session.persistentIdentifier ?? "-", privacy: .public) \(Self.sceneSnapshot(), privacy: .public)")
         deposit(request, targetSceneSessionID: target?.session.persistentIdentifier)
@@ -184,6 +188,10 @@ final class AppIntentCoordinator {
 
     private static func dedupeKey(for request: IntentRequest) -> String {
         switch request {
+        case .openConnection:
+            return UUID().uuidString
+        case .browseProfiles:
+            return "browseProfiles"
         case .openProfile(let profileRequest):
             return "profile|\(profileRequest.profileID)"
         case .openLocalShell(let directory, let command):
@@ -192,13 +200,15 @@ final class AppIntentCoordinator {
             return "ssh|\(components.displayString)"
         case .openMosh(let components):
             return "mosh|\(components.displayString)"
+        case .openRex(let endpoint):
+            return "rex|\(endpoint.storeKey)"
         }
     }
 
     // MARK: - New-window requests
 
     /// FIFO: one entry per requested scene, claimed one per new window.
-    private var pendingForNewWindow: [(request: IntentRequest, stagedAt: Date)] = []
+    private var pendingForNewWindow: [(id: UUID, request: IntentRequest, stagedAt: Date)] = []
     private static let newWindowRequestTTL: TimeInterval = 5
 
     /// Stage `request` and request one scene for it (the same nil-session
@@ -212,8 +222,24 @@ final class AppIntentCoordinator {
             deposit(request)
             return
         }
-        pendingForNewWindow.append((request, Date()))
-        UIApplication.shared.requestSceneSessionActivation(nil, userActivity: nil, options: nil, errorHandler: nil)
+        requestNewWindow(for: request)
+    }
+
+    /// Menu commands can arrive after the last window closed. Unlike cold
+    /// launch, no scene is on its way to claim the request in that case.
+    func requestNewWindow(for request: IntentRequest) {
+        let id = UUID()
+        pendingForNewWindow.append((id, request, Date()))
+        // Release unclaimed configurations even if no further scene opens.
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(Self.newWindowRequestTTL))
+            pendingForNewWindow.removeAll { $0.id == id }
+        }
+        UIApplication.shared.requestSceneSessionActivation(nil, userActivity: nil, options: nil) { _ in
+            Task { @MainActor in
+                self.pendingForNewWindow.removeAll { $0.id == id }
+            }
+        }
     }
 
     /// Each new empty window takes the oldest live entry, so N calls map to
@@ -223,5 +249,39 @@ final class AppIntentCoordinator {
         pendingForNewWindow.removeAll { $0.stagedAt < cutoff }
         guard !pendingForNewWindow.isEmpty else { return nil }
         return pendingForNewWindow.removeFirst().request
+    }
+
+    // MARK: - Modal / Sheet requests
+
+    #if !CHINA_BUILD
+    private(set) var hasPendingVPNNavigation = false
+
+    func depositVPNNavigation() {
+        hasPendingVPNNavigation = true
+        NotificationCenter.default.post(name: .vpnIntentReceived, object: nil)
+    }
+
+    func consumeVPNNavigation() -> Bool {
+        guard hasPendingVPNNavigation else { return false }
+        hasPendingVPNNavigation = false
+        return true
+    }
+    #endif
+
+    private var pendingTransferOffer: TrzszTransferReceiver.Offer?
+
+    var hasPendingTransferOffer: Bool {
+        pendingTransferOffer != nil
+    }
+
+    func depositTransferOffer(_ offer: TrzszTransferReceiver.Offer) {
+        pendingTransferOffer = offer
+        NotificationCenter.default.post(name: .trzszTransferOfferReceived, object: offer)
+    }
+
+    func consumeTransferOffer() -> TrzszTransferReceiver.Offer? {
+        let offer = pendingTransferOffer
+        pendingTransferOffer = nil
+        return offer
     }
 }

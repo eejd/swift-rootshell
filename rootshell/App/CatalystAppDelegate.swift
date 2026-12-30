@@ -452,6 +452,7 @@ extension UIApplication {
 
     @objc func ghostty_close(_ sender: Any?) {
         logger.info("ghostty_close called")
+        if SettingsWindowController.shared.closeIfKey() { return }
         let handled = sendAction(
             #selector(Ghostty.TerminalView.closeSplit(_:)),
             to: nil,
@@ -542,7 +543,10 @@ extension UIApplication {
     #if STANDALONE
     @objc func ghostty_checkForUpdates(_ sender: Any?) {
         Task { @MainActor in
-            UpdateManager.shared.checkForUpdates()
+            let updates = UpdateManager.shared
+            // A background check has no Sparkle progress window.
+            if updates.shouldPrepareUpdate { SettingsWindowController.shared.show(.softwareUpdates) }
+            updates.checkForUpdates()
         }
     }
     #endif
@@ -561,6 +565,9 @@ class CatalystAppDelegate: AppDelegate {
     /// Rebuilds the menu bar when keybinds change or shortcut recording starts
     /// or stops, so key equivalents set in buildMenu(with:) stay current.
     private var menuShortcutObserver: AnyCancellable?
+    #if STANDALONE
+    private var updateMenuObserver: AnyCancellable?
+    #endif
 
     // MARK: - Application Lifecycle
 
@@ -573,8 +580,16 @@ class CatalystAppDelegate: AppDelegate {
         _ = NSScriptSuiteRegistry.shared()
 
         #if STANDALONE
-        // Force Sparkle scheduler to start at launch (UpdateManager.shared is lazy)
-        _ = UpdateManager.shared
+        let updates = UpdateManager.shared
+        updates.start()
+        // Coalesce the quick availability changes while Sparkle probes for
+        // an existing installation and schedules the next check.
+        updateMenuObserver = updates.$status
+            .combineLatest(updates.$canCheckForUpdates, updates.$automaticUpdates)
+            .debounce(for: .milliseconds(100), scheduler: DispatchQueue.main)
+            .map { _ in (updates.actionTitle, updates.canCheckForUpdates) }
+            .removeDuplicates { $0 == $1 }
+            .sink { _ in UIMenuSystem.main.setNeedsRebuild() }
 
         // Visor: register the global hotkey if the user has it enabled.
         VisorHotkeyManager.shared.registerIfEnabled()
@@ -863,6 +878,7 @@ class CatalystAppDelegate: AppDelegate {
 
     func applicationWillTerminate(_ application: UIApplication) {
         persistCatalystStateAndWindowGeometry(reason: "terminate")
+        ScrollbackPersistenceManager.shared.flushForTermination()
 
         #if STANDALONE
         // Destroy the visor scene on clean termination so the OS never
@@ -909,6 +925,10 @@ class CatalystAppDelegate: AppDelegate {
         for scene in UIApplication.shared.connectedScenes {
             guard let windowScene = scene as? UIWindowScene,
                   !CatalystSceneDelegate.isVisorScene(scene) else { continue }
+            if SettingsWindowController.shared.owns(scene) {
+                SettingsWindowController.shared.saveFrame(of: windowScene)
+                continue
+            }
             let frame = windowScene.effectiveGeometry.systemFrame
             WindowSizeManager.shared.updateWindowFrame(frame)
         }
@@ -1030,15 +1050,16 @@ class CatalystAppDelegate: AppDelegate {
             return [aboutCommand]
         }
 
-        // Add "Check for Updates..." menu item (Standalone builds only)
         #if STANDALONE
+        let updates = UpdateManager.shared
         let checkForUpdatesMenu = UIMenu(
             title: "",
             options: .displayInline,
             children: [
                 UICommand(
-                    title: "Check for Updates...",
-                    action: #selector(UIApplication.ghostty_checkForUpdates(_:))
+                    title: updates.actionTitle,
+                    action: #selector(UIApplication.ghostty_checkForUpdates(_:)),
+                    attributes: updates.canCheckForUpdates ? [] : .disabled
                 )
             ]
         )
@@ -1052,13 +1073,24 @@ class CatalystAppDelegate: AppDelegate {
         // menu key equivalents before any responder UIKeyCommand, so a fixed
         // Cmd-W here would swallow bindings that remap it (e.g. an imported
         // `keybind = cmd+w=text:\x1Bw`). No key equivalent while a shortcut is
-        // being recorded, so the recorder sees the physical chord.
+        // being recorded or a remote screen takes the shortcuts, so the
+        // physical chord reaches that responder.
         let closeTitle = String(localized: "Close Tab")
-        let closeCommand = MenuShortcutState.shared.isRecordingCapture
+        let suppressShortcuts = MenuShortcutState.shared.isRecordingCapture
+            || MenuShortcutState.shared.releasesCommandShortcuts
+            || MenuShortcutState.shared.forwardsShortcutsToRemoteScreen
+        let closeCommand = suppressShortcuts
             ? UICommand(title: closeTitle, action: closeSelector)
             : keybindMenuCommand(title: closeTitle, action: closeSelector, keybind: .close_tab)
+        let reopenTitle = String(localized: "Reopen Closed Tab")
+        let reopenSelector = #selector(UIApplication.menuReopenClosedTab(_:))
+        let attributes: UIMenuElement.Attributes = ClosedLocalTabs.shared.canReopen ? [] : .disabled
+        let reopenCommand = suppressShortcuts
+            ? UICommand(title: reopenTitle, action: reopenSelector, attributes: attributes)
+            : keybindMenuCommand(title: reopenTitle, action: reopenSelector, keybind: .reopen_closed_tab,
+                                 attributes: attributes)
         builder.replaceChildren(ofMenu: .close) { _ in
-            [closeCommand]
+            [closeCommand, reopenCommand]
         }
 
         // Rootshell is not document-based. The default Catalyst Document menu
@@ -1080,6 +1112,7 @@ class CatalystAppDelegate: AppDelegate {
         #endif
 
         releaseClaimedSystemKeyEquivalents(builder)
+        releaseRemoteScreenSystemKeyEquivalents(builder)
 
         // On macOS 26+ (macCatalyst 26.0): SwiftUI Commands handle the rest
         if #available(macCatalyst 26.0, *) {
@@ -1125,7 +1158,10 @@ class CatalystAppDelegate: AppDelegate {
     /// equivalents before any responder UIKeyCommand, so an item keeping a
     /// rebound chord swallows the binding. Unclaimed chords are untouched.
     private func releaseClaimedSystemKeyEquivalents(_ builder: UIMenuBuilder) {
-        for identifier in Self.systemKeyEquivalentMenus {
+        MenuShortcutState.shared.releasedStockCommands.removeAll()
+        let identifiers = MenuShortcutState.shared.releasesCommandShortcuts
+            ? Self.remoteScreenReleasedMenus : Self.systemKeyEquivalentMenus
+        for identifier in identifiers {
             releaseClaimedKeyEquivalents(in: identifier, builder, onlyEditSelectors: false)
         }
         for identifier in Self.editKeyEquivalentMenus {
@@ -1148,15 +1184,25 @@ class CatalystAppDelegate: AppDelegate {
             if let submenu = element as? UIMenu {
                 return releasingClaimedKeyEquivalents(in: submenu, onlyEditSelectors: onlyEditSelectors)
             }
-            guard let command = element as? UIKeyCommand,
-                  let action = command.action,
-                  let trigger = KeyTrigger(uiKeyCommand: command) else {
-                return element
-            }
+            guard let command = element as? UIKeyCommand, let action = command.action else { return element }
             let selector = NSStringFromSelector(action)
             if onlyEditSelectors, !MenuKeyEquivalentPolicy.editSelectors.contains(selector) {
                 return element
             }
+            // System Cancel stays physical. When swapping, release even
+            // Quit/Hide/Minimize so Meta-Q/H/M reach the terminal.
+            let menuState = MenuShortcutState.shared
+            let reserved = command.modifierFlags == .command && (command.input == "." ||
+                (!menuState.swapsCommandOption && ["q", "h", "m"].contains(command.input ?? "")))
+            if menuState.releasesCommandShortcuts, command.modifierFlags.contains(.command), !reserved {
+                // AppKit restores the Minimize equivalent if its item remains.
+                if menuState.swapsCommandOption, MenuKeyEquivalentPolicy.appKitRekeyedSelectors.contains(selector) {
+                    return nil
+                }
+                menuState.releasedStockCommands.append(command)
+                return commandWithoutKeyEquivalent(command, action: action)
+            }
+            guard let trigger = KeyTrigger(uiKeyCommand: command) else { return element }
             // Menus spell Shift+symbol chords as the symbol (Help is Cmd+?),
             // while bindings may use either form (cmd+shift+slash).
             let owners = KeybindManager.shared.activeBindings.filter { binding in
@@ -1167,8 +1213,9 @@ class CatalystAppDelegate: AppDelegate {
             switch MenuKeyEquivalentPolicy.resolution(
                 selector: selector,
                 owners: owners.map { $0.action.rawValue },
-                leadsSequence: owners.contains { $0.sequence.isSequence },
-                isRecording: MenuShortcutState.shared.isRecordingCapture
+                leadsSequence: owners.contains { $0.sequence.isSequence }
+                    || menuState.editSequenceCompletions.contains(trigger),
+                isRecording: menuState.isRecordingCapture
             ) {
             case .keep:
                 return element
@@ -1179,20 +1226,67 @@ class CatalystAppDelegate: AppDelegate {
                 break
             }
             logger.info("Releasing \(trigger.description) from menu item \(command.title)")
-            return UICommand(
-                title: command.title,
-                image: command.image,
-                action: action,
-                propertyList: command.propertyList,
-                alternates: command.alternates,
-                discoverabilityTitle: command.discoverabilityTitle,
-                attributes: command.attributes,
-                state: command.state
-            )
+            return commandWithoutKeyEquivalent(command, action: action)
         })
     }
 
+    private func commandWithoutKeyEquivalent(_ command: UIKeyCommand, action: Selector) -> UICommand {
+        UICommand(
+            title: command.title,
+            image: command.image,
+            action: action,
+            propertyList: command.propertyList,
+            alternates: command.alternates,
+            discoverabilityTitle: command.discoverabilityTitle,
+            attributes: command.attributes,
+            state: command.state
+        )
+    }
+
     // MARK: - Legacy Menu Builders (pre-macOS 26)
+
+    /// Items that keep their fixed chord while a remote screen takes the
+    /// shortcuts: the capture toggle, and ⌘. which only the menu receives.
+    private static let remoteScreenKeptMenuActions: Set<Selector> = [
+        #selector(UIApplication.ghostty_toggleMouseCapture(_:)),
+        #selector(UIApplication.ghostty_systemCancel(_:)),
+    ]
+
+    /// Legacy menus carry fixed chords, so drop them like the SwiftUI rail
+    /// does while MenuShortcutState forwards shortcuts to a remote screen.
+    /// Stock menus whose enabled items (Quit, Hide, Minimize, Settings, …)
+    /// would otherwise act here instead of reaching the remote screen.
+    private static let remoteScreenReleasedMenus: [UIMenu.Identifier] =
+        systemKeyEquivalentMenus + [.preferences, .toolbar, .sidebar, .print]
+
+    private func releaseRemoteScreenSystemKeyEquivalents(_ builder: UIMenuBuilder) {
+        guard MenuShortcutState.shared.forwardsShortcutsToRemoteScreen else { return }
+        for identifier in Self.remoteScreenReleasedMenus {
+            guard let menu = builder.menu(for: identifier) else { continue }
+            builder.replace(menu: identifier, with: releasingPaneKeyEquivalents(menu))
+        }
+    }
+
+    private func releasingPaneKeyEquivalents(_ menu: UIMenu) -> UIMenu {
+        menu.replacingChildren(releasingPaneKeyEquivalents(menu.children))
+    }
+
+    private func releasingPaneKeyEquivalents(_ elements: [UIMenuElement]) -> [UIMenuElement] {
+        let remote = MenuShortcutState.shared.forwardsShortcutsToRemoteScreen
+        guard remote || MenuShortcutState.shared.releasesCommandShortcuts else { return elements }
+        return elements.map { element in
+            if let menu = element as? UIMenu {
+                return releasingPaneKeyEquivalents(menu)
+            }
+            guard let command = element as? UIKeyCommand, let action = command.action else { return element }
+            if remote {
+                if Self.remoteScreenKeptMenuActions.contains(action) { return element }
+            } else if !command.modifierFlags.contains(.command) || action == #selector(UIApplication.ghostty_systemCancel(_:)) {
+                return element
+            }
+            return commandWithoutKeyEquivalent(command, action: action)
+        }
+    }
     // NOTE: Menu shortcuts shown here are defaults. Actual keyboard input is handled
     // by KeybindCommandGenerator which respects user customizations from KeybindManager.
     // The menu display shows default shortcuts even when customized, but the actual
@@ -1206,12 +1300,16 @@ class CatalystAppDelegate: AppDelegate {
             modifierFlags: [.command]
         )
 
-        let newTab = UIKeyCommand(
-            title: String(localized: "Open Connections"),
-            action: #selector(UIApplication.ghostty_newTab(_:)),
-            input: "s",
-            modifierFlags: [.command]
-        )
+        // A focused file editor in the key window saves on ⌘S instead.
+        let newTab: UICommand = MenuShortcutState.shared.reservesForEditorSave(
+            input: MenuShortcutState.saveChordInput, modifiers: MenuShortcutState.saveChordModifiers)
+            ? UICommand(title: String(localized: "Open Connections"), action: #selector(UIApplication.ghostty_newTab(_:)))
+            : UIKeyCommand(
+                title: String(localized: "Open Connections"),
+                action: #selector(UIApplication.ghostty_newTab(_:)),
+                input: "s",
+                modifierFlags: [.command]
+            )
 
         let newWindow = UIKeyCommand(
             title: String(localized: "New Window"),
@@ -1246,18 +1344,36 @@ class CatalystAppDelegate: AppDelegate {
             keybind: .toggle_http_capture
         ))
         #endif
-        builder.replaceChildren(ofMenu: .newScene) { _ in sceneItems }
+        sceneItems.append(keybindMenuCommand(
+            title: String(localized: "Agent Inbox"),
+            action: #selector(UIApplication.menuToggleAgentInbox(_:)),
+            keybind: .toggle_agent_inbox
+        ))
+        sceneItems.append(keybindMenuCommand(
+            title: String(localized: "Git Diff"),
+            action: #selector(UIApplication.menuToggleGitDiff(_:)),
+            keybind: .toggle_git_diff
+        ))
+        sceneItems.append(keybindMenuCommand(
+            title: String(localized: "Image Gallery"),
+            action: #selector(UIApplication.menuToggleImageGallery(_:)),
+            keybind: .toggle_image_gallery
+        ))
+        builder.replaceChildren(ofMenu: .newScene) { _ in releasingPaneKeyEquivalents(sceneItems) }
     }
 
     /// A menu item carrying the action's current single-chord binding, unless
     /// that chord also starts a sequence that must reach KeySequenceTracker.
-    private func keybindMenuCommand(title: String, action: Selector, keybind: KeybindAction) -> UICommand {
+    private func keybindMenuCommand(title: String, action: Selector, keybind: KeybindAction,
+                                    attributes: UIMenuElement.Attributes = []) -> UICommand {
         if let sequence = KeybindManager.shared.sequence(for: keybind),
            !sequence.isSequence, let trigger = sequence.first,
-           !KeybindManager.shared.isSequencePrefix(trigger) {
-            return UIKeyCommand(title: title, action: action, input: trigger.uiKeyInput, modifierFlags: trigger.uiModifierFlags)
+           !KeybindManager.shared.isSequencePrefix(trigger),
+           !MenuShortcutState.shared.reservesForEditorSave(input: trigger.uiKeyInput, modifiers: trigger.uiModifierFlags) {
+            return UIKeyCommand(title: title, action: action, input: trigger.uiKeyInput,
+                                modifierFlags: trigger.uiModifierFlags, attributes: attributes)
         }
-        return UICommand(title: title, action: action)
+        return UICommand(title: title, action: action, attributes: attributes)
     }
 
     private func buildEditMenu(_ builder: UIMenuBuilder) {
@@ -1283,7 +1399,7 @@ class CatalystAppDelegate: AppDelegate {
         )
 
         let editMenu = UIMenu(title: "", options: .displayInline, children: [clearScreen, find, clipboardManager])
-        builder.insertChild(editMenu, atEndOfMenu: .edit)
+        builder.insertChild(releasingPaneKeyEquivalents(editMenu), atEndOfMenu: .edit)
     }
 
     private func buildViewMenuItems(_ builder: UIMenuBuilder) {
@@ -1335,11 +1451,10 @@ class CatalystAppDelegate: AppDelegate {
             modifierFlags: [.command, .shift]
         )
 
-        let toggleThemePicker = UIKeyCommand(
+        let toggleThemePicker = keybindMenuCommand(
             title: String(localized: "Toggle Theme Picker"),
             action: #selector(UIApplication.ghostty_toggleThemePicker(_:)),
-            input: "t",
-            modifierFlags: [.command, .shift]
+            keybind: .toggle_theme_picker
         )
 
         let toggleTransparency = UIKeyCommand(
@@ -1370,8 +1485,8 @@ class CatalystAppDelegate: AppDelegate {
             toggleTabBar, toggleGroupMode, toggleBackgroundEffect, toggleThemePicker, toggleTransparency, toggleTitleBar, toggleAutoRedact
         ])
 
-        builder.insertChild(fontGroup, atEndOfMenu: .view)
-        builder.insertChild(toggleGroup, atEndOfMenu: .view)
+        builder.insertChild(releasingPaneKeyEquivalents(fontGroup), atEndOfMenu: .view)
+        builder.insertChild(releasingPaneKeyEquivalents(toggleGroup), atEndOfMenu: .view)
     }
 
     private func buildTerminalMenu(_ builder: UIMenuBuilder) {
@@ -1527,13 +1642,29 @@ class CatalystAppDelegate: AppDelegate {
             sendEscape
         ])
 
+        // Floating panes (Rex, tmux 3.8), for the focused pane; disabled on any other.
+        let floatingGroup = UIMenu(title: "", options: .displayInline, children: [
+            UIMenu(title: String(localized: "Floating Panes"), image: UIImage(systemName: "macwindow.on.rectangle"), children: [
+                UICommand(title: String(localized: "New Floating Pane"),
+                          action: #selector(Ghostty.TerminalView.menuNewFloatingPane(_:))),
+                UICommand(title: String(localized: "Float or Dock Pane"),
+                          action: #selector(Ghostty.TerminalView.menuFloatPane(_:))),
+                UICommand(title: String(localized: "Minimize or Show Floating Pane"),
+                          action: #selector(Ghostty.TerminalView.menuToggleFloatingPaneMinimized(_:))),
+                UICommand(title: String(localized: "Minimize or Show All Floating Panes"),
+                          action: #selector(Ghostty.TerminalView.menuToggleAllFloatingPanesMinimized(_:))),
+                UICommand(title: String(localized: "Show Minimized Floating Panes"),
+                          action: #selector(Ghostty.TerminalView.menuShowFloatingPanes(_:))),
+            ]),
+        ])
+
         let terminalMenu = UIMenu(
             title: String(localized: "Terminal"),
             identifier: UIMenu.Identifier("com.rootshell.terminal"),
-            children: [splitCreateGroup, focusSplitGroup, splitManageGroup, scrollGroup, composeGroup, systemCancelGroup]
+            children: [splitCreateGroup, focusSplitGroup, splitManageGroup, floatingGroup, scrollGroup, composeGroup, systemCancelGroup]
         )
 
-        builder.insertSibling(terminalMenu, afterMenu: .view)
+        builder.insertSibling(releasingPaneKeyEquivalents(terminalMenu), afterMenu: .view)
     }
 
     private func buildShellMenu(_ builder: UIMenuBuilder) {
@@ -1609,7 +1740,7 @@ class CatalystAppDelegate: AppDelegate {
         )
         #endif
 
-        builder.insertSibling(shellMenu, afterMenu: .view)
+        builder.insertSibling(releasingPaneKeyEquivalents(shellMenu), afterMenu: .view)
     }
 
     private func buildTabsMenu(_ builder: UIMenuBuilder) {
@@ -1715,7 +1846,7 @@ class CatalystAppDelegate: AppDelegate {
             children: [navGroup, tabSelectGroup]
         )
 
-        builder.insertSibling(tabsMenu, afterMenu: .view)
+        builder.insertSibling(releasingPaneKeyEquivalents(tabsMenu), afterMenu: .view)
         // insertSibling reports nothing, and UIKit drops a whole menu whose key
         // equivalent a system menu owns. Without this the loss is invisible.
         if builder.menu(for: UIMenu.Identifier("com.rootshell.tabs")) == nil {
@@ -1774,8 +1905,18 @@ class CatalystAppDelegate: AppDelegate {
 
     // MARK: - Close and Quit Handling
 
+    /// Close names what it closes: the Settings window when that is in front.
+    override func validate(_ command: UICommand) {
+        super.validate(command)
+        guard command.action == #selector(handleClose(_:)) else { return }
+        command.title = SettingsWindowController.shared.isKey
+            ? String(localized: "Close Window")
+            : String(localized: "Close Tab")
+    }
+
     @objc private func handleClose(_ sender: Any?) {
         logger.info("CatalystAppDelegate.handleClose called")
+        if SettingsWindowController.shared.closeIfKey() { return }
         // Route to responder chain - TerminalView.closeSplit will handle it
         let handled = UIApplication.shared.sendAction(
             #selector(Ghostty.TerminalView.closeSplit(_:)),
@@ -1864,6 +2005,63 @@ class CatalystAppDelegate: AppDelegate {
 
 }
 
+// MARK: - Window notifications
+
+/// Waits for an AppKit window notification whose window passes `matches`,
+/// then runs `perform` once with that window, or with nil after `fallback`.
+@MainActor
+final class WindowNotificationWaiter {
+    /// Posted inside a new window's order-in, before anything draws, when it
+    /// opens as the key window.
+    static let orderedIn = ["NSWindowDidBecomeKeyNotification", "NSWindowDidBecomeMainNotification"]
+
+    private var observers: [NSObjectProtocol] = []
+    private let matches: (NSObject) -> Bool
+    private var perform: ((NSObject?) -> Void)?
+
+    init(
+        names: [String],
+        fallback: TimeInterval,
+        matches: @escaping (NSObject) -> Bool,
+        perform: @escaping (NSObject?) -> Void
+    ) {
+        self.matches = matches
+        self.perform = perform
+        for name in names {
+            let observer = NotificationCenter.default.addObserver(
+                forName: Notification.Name(name), object: nil, queue: nil
+            ) { [weak self] notification in
+                guard let window = notification.object as? NSObject else { return }
+                MainActor.assumeIsolated {
+                    guard let self, self.matches(window) else { return }
+                    self.fire(window)
+                }
+            }
+            observers.append(observer)
+        }
+        // Also keeps the waiter alive until it has run.
+        DispatchQueue.main.asyncAfter(deadline: .now() + fallback) { self.fire(nil) }
+    }
+
+    /// Stops waiting without running `perform`.
+    func cancel() {
+        perform = nil
+        removeObservers()
+    }
+
+    private func fire(_ window: NSObject?) {
+        removeObservers()
+        guard let perform else { return }
+        self.perform = nil
+        perform(window)
+    }
+
+    private func removeObservers() {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers = []
+    }
+}
+
 // MARK: - Scene Delegate
 
 /// Scene delegate for Catalyst windows. New (Cmd-N) windows are sized to the
@@ -1888,19 +2086,24 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// the same nil-session activation Cmd-N uses.
     static func openMainWindowIfNoneConnected() {
         let hasRegularScene = UIApplication.shared.connectedScenes.contains {
-            $0 is UIWindowScene && !isVisorScene($0)
+            $0 is UIWindowScene && !isAuxiliaryScene($0)
         }
         guard !hasRegularScene else { return }
         logger.info("[urlopen] no regular scene; requesting main window \(AppIntentCoordinator.sceneSnapshot(), privacy: .public)")
         UIApplication.shared.requestSceneSessionActivation(nil, userActivity: nil, options: nil, errorHandler: nil)
     }
 
-    /// The regular (non-visor) scene an external request should land in:
-    /// key window first, then the active one, then any.
+    /// A scene that is not a terminal window: the visor or Settings.
+    static func isAuxiliaryScene(_ scene: UIScene) -> Bool {
+        isVisorScene(scene) || SettingsWindowController.shared.owns(scene)
+    }
+
+    /// The regular (terminal window) scene an external request should land
+    /// in: key window first, then the active one, then any.
     static func preferredRegularScene() -> UIWindowScene? {
         let regularScenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .filter { !isVisorScene($0) }
+            .filter { !isAuxiliaryScene($0) }
         return regularScenes.first(where: { $0.keyWindow != nil })
             ?? regularScenes.first(where: { $0.activationState == .foregroundActive })
             ?? regularScenes.first
@@ -1914,7 +2117,7 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
         scene targetScene: UIWindowScene? = nil,
         uiKitActivationAlreadyRequested: Bool = false
     ) {
-        guard let scene = targetScene.flatMap({ isVisorScene($0) ? nil : $0 })
+        guard let scene = targetScene.flatMap({ isAuxiliaryScene($0) ? nil : $0 })
                 ?? preferredRegularScene() else {
             logger.info("External activation has no regular scene; opening a main window")
             UIApplication.shared.requestSceneSessionActivation(
@@ -1929,14 +2132,102 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
 
         logger.info("External activation surfacing regular scene")
+        bringToFront(scene, uiKitActivationAlreadyRequested: uiKitActivationAlreadyRequested)
+    }
+
+    /// Sets a window's frame. Catalyst skips the layout pass of every window
+    /// after the launch's first, drawing it blank or offset until it is
+    /// resized, so `forcingLayout` ends at the frame in two steps: one point
+    /// off, then the frame itself.
+    static func requestGeometry(
+        _ frame: CGRect,
+        for scene: UIWindowScene,
+        forcingLayout: Bool = false,
+        minimumHeight: CGFloat = minWindowSize.height
+    ) {
+        func request(_ frame: CGRect) {
+            scene.requestGeometryUpdate(UIWindowScene.GeometryPreferences.Mac(systemFrame: frame)) { error in
+                logger.warning("Window geometry update failed: \(error.localizedDescription)")
+            }
+        }
+        guard forcingLayout else {
+            request(frame)
+            return
+        }
+        // Prime one point away from the minimum: a height below it is
+        // rejected, the window never moves, and no layout pass follows.
+        var primed = frame
+        primed.size.height += frame.height - 1 >= minimumHeight ? -1 : 1
+        // The last step once AppKit has resized to the first, a turn later so
+        // the first's layout pass commits on its own. A window that does not
+        // exist yet posts nothing: the fixed wait stands in. Watching starts
+        // before the request, which AppKit may apply inside the call.
+        _ = WindowNotificationWaiter(
+            names: ["NSWindowDidResizeNotification"],
+            fallback: 0.05,
+            matches: { window in
+                // frameMatches allows 1.5 points, which takes the target, one
+                // point away, as well: the height must be the first step's.
+                guard mayBeWindow(window, of: scene),
+                      let height = (window.value(forKey: "frame") as? NSValue)?.cgRectValue.height
+                else { return false }
+                return abs(height - primed.height) < 0.5
+                    && WindowAccessor.frameMatches(window, systemFrame: primed)
+            }
+        ) { window in
+            if window != nil {
+                DispatchQueue.main.async { request(frame) }
+            } else {
+                request(frame)
+            }
+        }
+        request(primed)
+    }
+
+    /// Runs `body` once the scene's NSWindow is on screen: now if it already
+    /// is, as it is ordered in if not, or after `fallback` if no order-in
+    /// matches.
+    static func whenWindowOnScreen(
+        _ scene: UIWindowScene,
+        fallback: TimeInterval,
+        perform body: @escaping () -> Void
+    ) {
+        let isScenesWindow: (NSObject) -> Bool = {
+            mayBeWindow($0, of: scene)
+                && WindowAccessor.frameMatches($0, systemFrame: scene.effectiveGeometry.systemFrame)
+        }
+        let onScreen = WindowAccessor.applicationWindows().contains {
+            ($0.value(forKey: "isVisible") as? Bool) == true && isScenesWindow($0)
+        }
+        if onScreen {
+            body()
+            return
+        }
+        _ = WindowNotificationWaiter(
+            names: WindowNotificationWaiter.orderedIn,
+            fallback: fallback,
+            matches: isScenesWindow
+        ) { _ in body() }
+    }
+
+    /// False when the window carries another scene's claim, so a window of the
+    /// same frame cannot stand in for this scene's.
+    static func mayBeWindow(_ window: NSObject, of scene: UIWindowScene) -> Bool {
+        WindowAccessor.sceneSessionId(for: window).map { $0 == scene.session.persistentIdentifier } ?? true
+    }
+
+    /// Activates a connected scene and makes its window the key one.
+    static func bringToFront(_ scene: UIWindowScene, uiKitActivationAlreadyRequested: Bool = false) {
+        let window = WindowAccessor.nsWindow(forSceneSessionId: scene.session.persistentIdentifier)
+        // Without its NSWindow, UIKit activation is the only way to raise it.
         if !uiKitActivationAlreadyRequested
-            && scene.activationState != .foregroundActive {
+            && (scene.activationState != .foregroundActive || window == nil) {
             UIApplication.shared.requestSceneSessionActivation(
                 scene.session,
                 userActivity: nil,
                 options: nil,
                 errorHandler: { error in
-                    logger.error("External activation failed to activate scene: \(error.localizedDescription)")
+                    logger.error("Failed to activate scene: \(error.localizedDescription)")
                 }
             )
         }
@@ -1944,12 +2235,10 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
         // requestSceneSessionActivation alone can leave an AppKit window
         // miniaturized or hidden under Catalyst. Unhide the app and order the
         // NSWindow associated with this scene to the front as a backstop.
-        guard let nsApplicationClass = NSClassFromString("NSApplication") as? NSObject.Type,
-              let application = nsApplicationClass.value(forKey: "sharedApplication") as? NSObject,
-              let windows = application.value(forKey: "windows") as? [NSObject],
-              let window = windows.first(where: {
-                  WindowAccessor.sceneSessionId(for: $0) == scene.session.persistentIdentifier
-              }) else { return }
+        guard let window,
+              let nsApplicationClass = NSClassFromString("NSApplication") as? NSObject.Type,
+              let application = nsApplicationClass.value(forKey: "sharedApplication") as? NSObject
+        else { return }
 
         _ = application.perform(NSSelectorFromString("unhide:"), with: nil)
         if (window.value(forKey: "miniaturized") as? Bool) == true {
@@ -2008,6 +2297,11 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
             return
         }
         #endif
+
+        if SettingsWindowController.shared.adopt(windowScene, options: connectionOptions) {
+            // Sized and placed by its controller; never a terminal window.
+            return
+        }
 
         if Self.isVisorScene(scene, connectionOptions: connectionOptions) {
             // Visor manages its own geometry via VisorController.animateIn.
@@ -2118,6 +2412,12 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
     }
 
+    func sceneWillEnterForeground(_ scene: UIScene) {
+        guard let windowScene = scene as? UIWindowScene,
+              SettingsWindowController.shared.owns(scene) else { return }
+        SettingsWindowController.shared.prepareForDisplay(windowScene)
+    }
+
     func sceneDidBecomeActive(_ scene: UIScene) {
         guard let windowScene = scene as? UIWindowScene else { return }
         let isFirstActivation = !Self.hasActivatedAnyScene
@@ -2137,6 +2437,11 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
                 Self.openMainWindowIfNoneConnected()
             }
             #endif
+            return
+        }
+
+        if SettingsWindowController.shared.owns(scene) {
+            SettingsWindowController.shared.sceneDidBecomeActive(windowScene)
             return
         }
 
@@ -2182,12 +2487,12 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
         // floating overlay), and treating it as "another window" made a
         // Dock-click reopen after a visor toggle lose the stored origin.
         let hasOtherWindow = UIApplication.shared.connectedScenes.contains { other in
-            other !== windowScene && other is UIWindowScene && !Self.isVisorScene(other)
+            other !== windowScene && other is UIWindowScene && !Self.isAuxiliaryScene(other)
         }
 
         let origin: CGPoint
         if let storedOrigin = stored.origin, !hasOtherWindow,
-           let visibleOrigin = clampToVisibleScreen(origin: storedOrigin, size: stored.size, scene: windowScene) {
+           let visibleOrigin = Self.clampToVisibleScreen(origin: storedOrigin, size: stored.size, scene: windowScene) {
             origin = visibleOrigin
         } else {
             origin = currentFrame.origin
@@ -2208,7 +2513,7 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
     /// Returns an origin that keeps the window mostly on a visible screen, or nil if no
     /// screen contains a meaningful portion of the proposed frame (e.g. a saved position
     /// from a now-disconnected display).
-    private func clampToVisibleScreen(origin: CGPoint, size: CGSize, scene: UIWindowScene) -> CGPoint? {
+    static func clampToVisibleScreen(origin: CGPoint, size: CGSize, scene: UIWindowScene) -> CGPoint? {
         let proposed = CGRect(origin: origin, size: size)
         let screenBounds = scene.screen.bounds
         let intersection = proposed.intersection(screenBounds)
@@ -2219,6 +2524,11 @@ class CatalystSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     private func saveWindowGeometry(_ windowScene: UIWindowScene) {
+        // Settings keeps its own frame; a terminal window must not inherit it.
+        if SettingsWindowController.shared.owns(windowScene) {
+            SettingsWindowController.shared.saveFrame(of: windowScene)
+            return
+        }
         let frame = windowScene.effectiveGeometry.systemFrame
         guard frame.size.width >= Self.minWindowSize.width,
               frame.size.height >= Self.minWindowSize.height else { return }

@@ -290,7 +290,8 @@ nonisolated final class HerdrOutputRouter: @unchecked Sendable {
         guard started else { return }
         while true {
             let next: (OutputSink, Data?)? = lock.withLock {
-                guard let sink = sinks[attachId], var queue = queues[attachId] else {
+                // Taken out of the dictionary so removeFirst does not copy it.
+                guard let sink = sinks[attachId], var queue = queues.removeValue(forKey: attachId) else {
                     draining.remove(attachId)
                     return nil
                 }
@@ -427,8 +428,10 @@ nonisolated final class HerdrOutputRouter: @unchecked Sendable {
     /// is relative to the scrolling region, and setting DECOM homes the
     /// cursor, so it has to be positioned after the modes, in their terms.
     static func cursorPosition(for snapshot: HerdrControl.TerminalSnapshot) -> (row: Int, column: Int) {
-        var row = snapshot.cursor.y + 1
-        var column = snapshot.cursor.x + 1
+        // Server-supplied: clamp so `+ 1` can't trap on a hostile value.
+        let limit = Int(UInt16.max) - 1
+        var row = min(max(snapshot.cursor.y, 0), limit) + 1
+        var column = min(max(snapshot.cursor.x, 0), limit) + 1
         let state = snapshot.state_ansi
         guard state.contains("\u{1b}[?6h") else { return (row, column) }
         if let top = lastMargin(in: state, final: "r") {
@@ -592,6 +595,7 @@ final class HerdrPaneSession: TerminalSession {
     /// so a reply split across two pipe reads is reassembled before it is
     /// classified; the unfinished tail waits for the next read or 50 ms.
     func sendResponse(_ data: Data) {
+        defer { settleForwarding() }
         responseCarryFlush?.cancel()
         responseCarryFlush = nil
         var pending = responseCarry + data
@@ -607,6 +611,7 @@ final class HerdrPaneSession: TerminalSession {
                 let held = self.responseCarry
                 self.responseCarry = Data()
                 self.controller?.sendInput(from: self, held, automaticReply: false)
+                self.settleForwarding()
             }
         }
         guard !pending.isEmpty else { return }
@@ -632,6 +637,23 @@ final class HerdrPaneSession: TerminalSession {
     }
 
     private static let maxResponseCarryBytes = 64 * 1024
+
+    /// Waiting for input held in `responseCarry` to be sent on.
+    private var forwardingWaiters: [@MainActor () -> Void] = []
+
+    /// Calls back once all this session was given so far is with the
+    /// controller, held input included.
+    func whenInputIsForwarded(_ done: @escaping @MainActor () -> Void) {
+        forwardingWaiters.append(done)
+        settleForwarding()
+    }
+
+    private func settleForwarding() {
+        guard responseCarry.isEmpty, !forwardingWaiters.isEmpty else { return }
+        let waiters = forwardingWaiters
+        forwardingWaiters = []
+        for waiter in waiters { waiter() }
+    }
 
     func setSize(_ size: TerminalPTY.TerminalSize) throws {
         controller?.paneGridDidChange(self, rows: Int(size.rows), cols: Int(size.cols))

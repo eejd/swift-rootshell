@@ -5,11 +5,91 @@ import os
 @MainActor
 protocol TerminalResponsePipelineHost: AnyObject {
     var terminalResponseFd: Int32 { get }
+    var terminalResponseReceiptTracker: TerminalResponseReceiptTracker? { get }
     var terminalResponseReadQueue: DispatchQueue { get }
     var terminalResponseTmuxGatewayOwnerKey: Int { get }
     var terminalResponseHasTmuxController: Bool { get }
+    /// The session was given the bytes of a key typed at `sentBefore`, and of
+    /// all keys before it. Not for sessions that take the stamp themselves.
+    func terminalResponseDidSendTypedInput(sentBefore: UInt64)
+}
 
-    func terminalResponseShouldFilterSizeReports(for session: TerminalSession) -> Bool
+extension TerminalResponsePipelineHost {
+    var terminalResponseReceiptTracker: TerminalResponseReceiptTracker? { nil }
+    func terminalResponseDidSendTypedInput(sentBefore: UInt64) {}
+}
+
+/// Tracks response-pipe byte offsets and prediction timestamps so a receipt
+/// requested for an encoded key travels with the exact pipe read containing
+/// that key (never an earlier terminal reply) and acknowledges only that key's
+/// timestamp (never a newer prediction noted later on `@MainActor`).
+nonisolated final class TerminalResponseReceiptTracker: @unchecked Sendable {
+    private struct State {
+        var readBytes: UInt64 = 0
+        var claimedCount: UInt64 = 0
+        var deferredSentBefore: UInt64?
+        var deferredTargetQueuedCount: UInt64 = 0
+    }
+
+    let ringPointer: UnsafeMutablePointer<ghostty_prediction_receipt_ring_s>
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    init() {
+        let ptr = UnsafeMutablePointer<ghostty_prediction_receipt_ring_s>.allocate(capacity: 1)
+        memset(ptr, 0, MemoryLayout<ghostty_prediction_receipt_ring_s>.stride)
+        self.ringPointer = ptr
+    }
+
+    deinit {
+        ringPointer.deallocate()
+    }
+
+    /// If an earlier response-pipe key receipt is still unread from `responseFd`,
+    /// hold `sentBefore` until that pipe key drains so an immediate `@MainActor`
+    /// write never acknowledges `sentBefore` ahead of the older pipe key.
+    func deferIfPipeReceiptsPending(sentBefore: UInt64) -> Bool {
+        state.withLock { s in
+            let queuedCount = rootshell_receipt_ring_queued_count(ringPointer)
+            guard s.claimedCount < queuedCount else { return false }
+            s.deferredSentBefore = max(s.deferredSentBefore ?? 0, sentBefore)
+            s.deferredTargetQueuedCount = queuedCount
+            return true
+        }
+    }
+
+    /// Record `count` bytes read from `responseFd`. Returns the newest covered
+    /// prediction timestamp once those bytes finish draining any armed key write.
+    func noteBytesRead(_ count: Int) -> UInt64? {
+        guard count > 0 else { return nil }
+        return state.withLock { s in
+            s.readBytes &+= UInt64(count)
+            let writtenCount = rootshell_receipt_ring_written_count(ringPointer)
+            let cap = UInt64(GHOSTTY_PREDICTION_RECEIPT_RING_CAP)
+            var idx = max(s.claimedCount, writtenCount > cap ? writtenCount - cap : 0)
+            var matchedNotedNs: UInt64?
+            while idx < writtenCount {
+                var targetBytes: UInt64 = 0
+                var notedNs: UInt64 = 0
+                guard rootshell_receipt_ring_read_entry(ringPointer, idx, &targetBytes, &notedNs) else {
+                    idx &+= 1
+                    continue
+                }
+                if s.readBytes >= targetBytes {
+                    matchedNotedNs = max(matchedNotedNs ?? 0, notedNs)
+                    s.claimedCount = idx + 1
+                    idx &+= 1
+                } else {
+                    break
+                }
+            }
+            if let deferred = s.deferredSentBefore, s.claimedCount >= s.deferredTargetQueuedCount {
+                matchedNotedNs = max(matchedNotedNs ?? 0, deferred)
+                s.deferredSentBefore = nil
+                s.deferredTargetQueuedCount = 0
+            }
+            return matchedNotedNs
+        }
+    }
 }
 
 /// Owns Ghostty response-pipe monitoring for a terminal session.
@@ -23,7 +103,6 @@ final class TerminalResponsePipeline {
     private weak var host: TerminalResponsePipelineHost?
 
     private var responseReadSource: DispatchSourceRead?
-    private var sizeReportCarryOver = Data()
     private var gatewayReportFilterState: GatewayReportFilterState = .ground
     private let gatewayFastPath = TerminalResponseGatewayFastPath()
 
@@ -35,7 +114,7 @@ final class TerminalResponsePipeline {
     /// pastes ride this path as send-keys commands) and corrupts the stateful
     /// `gatewayReportFilterState` machine.
     private enum ResponseEvent: Sendable {
-        case chunk(Data)
+        case chunk(Data, receiptSentBefore: UInt64?)
         case end(pendingPaste: Data?)
     }
 
@@ -54,13 +133,15 @@ final class TerminalResponsePipeline {
         // Chunks read but not yet dispatched are dropped here. cancel() runs
         // only at teardown or right before adopting a new session, where late
         // delivery to the old/new session would be wrong anyway.
+        // Invalidate the fast-path generation BEFORE cancelling the source so
+        // an already-executing read handler cannot deliver into a subsequent session.
+        gatewayFastPath.invalidateSession()
         responseConsumerTask?.cancel()
         responseConsumerTask = nil
         responseEventContinuation?.finish()
         responseEventContinuation = nil
         responseReadSource?.cancel()
         responseReadSource = nil
-        sizeReportCarryOver.removeAll(keepingCapacity: true)
         gatewayReportFilterState = .ground
     }
 
@@ -104,11 +185,44 @@ final class TerminalResponsePipeline {
             queue: host.terminalResponseReadQueue
         )
         responseReadSource = source
-        sizeReportCarryOver.removeAll()
         gatewayReportFilterState = .ground
 
         let coalescer = TerminalResponsePasteCoalescer()
+        let receiptTracker = host.terminalResponseReceiptTracker
         let gatewayFastPath = self.gatewayFastPath
+        var sessionFastWrite: (@Sendable (Data) -> Void)?
+        #if targetEnvironment(macCatalyst)
+        if let catalyst = session as? CatalystLocalShellSession {
+            sessionFastWrite = catalyst.makeNonisolatedInputSink()
+        }
+        #endif
+        let directWrite: (@Sendable (Data, UInt64?) -> Void)?
+        if let citadel = session as? CitadelSSHSession, citadel.usesPTY {
+            directWrite = citadel.makeNonisolatedResponseInputSink()
+            if sessionFastWrite == nil {
+                sessionFastWrite = citadel.makeNonisolatedInputSink()
+            }
+        } else if let trzsz = session as? TrzszSession {
+            let sink = trzsz.makeNonisolatedInputSink()
+            directWrite = { [weak self] data, receiptSentBefore in
+                sink(data)
+                guard let receiptSentBefore else { return }
+                Task { @MainActor in self?.host?.terminalResponseDidSendTypedInput(sentBefore: receiptSentBefore) }
+            }
+            if sessionFastWrite == nil {
+                sessionFastWrite = sink
+            }
+        } else {
+            directWrite = nil
+        }
+        // Rebind gateway fastWrite too when a surviving tmux controller spans a
+        // reconnect, so keystrokes never keep routing to the old stopped session.
+        let sessionGeneration = gatewayFastPath.beginSession(
+            directWrite: directWrite,
+            gatewayFastWrite: sessionFastWrite,
+            hasTmuxGateway: host.terminalResponseHasTmuxController,
+            gatewayOwnerKey: host.terminalResponseTmuxGatewayOwnerKey
+        )
 
         // Single ordered consumer: yields from the read queue are FIFO, and
         // one task dispatches them, so chunk order (and the stateful report
@@ -121,8 +235,8 @@ final class TerminalResponsePipeline {
             for await event in events {
                 guard let self else { return }
                 switch event {
-                case .chunk(let data):
-                    self.dispatch(data, to: session)
+                case .chunk(let data, let receiptSentBefore):
+                    self.dispatch(data, receiptSentBefore: receiptSentBefore, to: session)
                 case .end(let pendingPaste):
                     self.flushAndCancel(pendingPaste: pendingPaste, session: session)
                     return
@@ -130,7 +244,7 @@ final class TerminalResponsePipeline {
             }
         }
 
-        source.setEventHandler { [coalescer, gatewayFastPath, continuation] in
+        source.setEventHandler { [coalescer, receiptTracker, gatewayFastPath, sessionGeneration, continuation] in
             let bufferSize = 4096
             let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: bufferSize)
             defer { buffer.deallocate() }
@@ -139,17 +253,21 @@ final class TerminalResponsePipeline {
                 let bytesRead = read(responseFd, buffer, bufferSize)
 
                 if bytesRead > 0 {
+                    let hitSentBefore = receiptTracker?.noteBytesRead(bytesRead)
                     let data = Data(bytes: buffer, count: bytesRead)
-                    guard let toDispatch = coalescer.accept(chunk: data) else {
+                    guard let (toDispatch, receiptSentBefore) = coalescer.accept(chunk: data, receiptSentBefore: hitSentBefore) else {
                         continue
                     }
 
-                    if gatewayFastPath.dispatchIfConfigured(toDispatch) {
+                    switch gatewayFastPath.dispatch(toDispatch, receiptSentBefore: receiptSentBefore, generation: sessionGeneration) {
+                    case .handled:
+                        continue
+                    case .stale:
+                        return
+                    case .fallbackToMainActor:
+                        continuation.yield(.chunk(toDispatch, receiptSentBefore: receiptSentBefore))
                         continue
                     }
-
-                    continuation.yield(.chunk(toDispatch))
-                    continue
                 }
 
                 if bytesRead == 0 {
@@ -182,7 +300,7 @@ final class TerminalResponsePipeline {
         source.resume()
     }
 
-    private func dispatch(_ data: Data, to session: TerminalSession?) {
+    private func dispatch(_ data: Data, receiptSentBefore: UInt64?, to session: TerminalSession?) {
         guard let session else { return }
         guard let host else { return }
         let data = (session as? HerdrPaneSession)?.consumeParserGridReports(data) ?? data
@@ -205,31 +323,34 @@ final class TerminalResponsePipeline {
             return
         }
 
-        if host.terminalResponseShouldFilterSizeReports(for: session) {
-            guard let filtered = Self.filterSizeReports(
-                from: data,
-                carryOver: &sizeReportCarryOver
-            ) else {
+        if let pane = session as? HerdrPaneSession {
+            pane.sendResponse(data)
+            if let receiptSentBefore { host.terminalResponseDidSendTypedInput(sentBefore: receiptSentBefore) }
+        } else if let pane = session as? HerdrCorePaneSession {
+            pane.sendResponse(data)
+            if let receiptSentBefore { host.terminalResponseDidSendTypedInput(sentBefore: receiptSentBefore) }
+        } else if let pane = session as? RexPaneSession {
+            pane.sendResponse(data)
+        } else if let ssh = session as? CitadelSSHSession {
+            ssh.sendResponseInput(data, receiptSentBefore: receiptSentBefore)
+        } else {
+            #if !targetEnvironment(macCatalyst)
+            if let local = session as? LocalShellSession,
+               case .sshSession = local.sessionMode,
+               let ssh = local.embeddedSSHSession as? CitadelSSHSession,
+               ssh.isRunning {
+                ssh.sendResponseInput(data, receiptSentBefore: receiptSentBefore)
                 return
             }
-            session.sendInput(filtered)
-        } else if let pane = session as? HerdrPaneSession {
-            sizeReportCarryOver.removeAll(keepingCapacity: true)
-            pane.sendResponse(data)
-        } else {
-            sizeReportCarryOver.removeAll(keepingCapacity: true)
+            #endif
             session.sendInput(data)
+            if let receiptSentBefore { host.terminalResponseDidSendTypedInput(sentBefore: receiptSentBefore) }
         }
     }
 
     private func flushAndCancel(pendingPaste: Data?, session: TerminalSession?) {
         if let pendingPaste, let session {
             session.sendInput(pendingPaste)
-        }
-        if let session, !sizeReportCarryOver.isEmpty {
-            let remaining = sizeReportCarryOver
-            sizeReportCarryOver.removeAll()
-            session.sendInput(remaining)
         }
         cancel()
     }
@@ -289,98 +410,59 @@ final class TerminalResponsePipeline {
             state = .ground
         }
     }
-
-    nonisolated static func filterSizeReports(
-        from data: Data,
-        carryOver: inout Data
-    ) -> Data? {
-        let sizeReportParams: Set<Int> = [4, 6, 8, 48]
-
-        var input: Data
-        if carryOver.isEmpty {
-            input = data
-        } else {
-            input = carryOver
-            input.append(data)
-            carryOver.removeAll(keepingCapacity: true)
-        }
-
-        return input.withUnsafeBytes { rawBuffer -> Data? in
-            guard let bytes = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
-                return nil
-            }
-            let count = rawBuffer.count
-
-            var result = Data()
-            result.reserveCapacity(count)
-            var i = 0
-
-            while i < count {
-                if bytes[i] == 0x1B {
-                    if i + 1 >= count {
-                        carryOver.append(bytes[i])
-                        i += 1
-                        continue
-                    }
-                    if bytes[i + 1] == 0x5B {
-                        let seqStart = i
-                        i += 2
-
-                        var firstParam = 0
-                        var parsingFirstParam = true
-
-                        while i < count && bytes[i] >= 0x30 && bytes[i] <= 0x3F {
-                            if parsingFirstParam {
-                                if bytes[i] >= 0x30 && bytes[i] <= 0x39 {
-                                    firstParam = firstParam * 10 + Int(bytes[i] - 0x30)
-                                } else {
-                                    parsingFirstParam = false
-                                }
-                            }
-                            i += 1
-                        }
-
-                        if i >= count {
-                            carryOver.append(Data(bytes: bytes + seqStart, count: count - seqStart))
-                            break
-                        }
-
-                        if bytes[i] >= 0x40 && bytes[i] <= 0x7E {
-                            let finalByte = bytes[i]
-                            i += 1
-
-                            if finalByte == 0x74 && sizeReportParams.contains(firstParam) {
-                                continue
-                            }
-
-                            result.append(bytes + seqStart, count: i - seqStart)
-                        } else {
-                            result.append(bytes + seqStart, count: i - seqStart)
-                        }
-                    } else {
-                        result.append(bytes[i])
-                        i += 1
-                    }
-                } else {
-                    let next = rawBuffer.firstOffset(of: 0x1B, in: i..<count) ?? count
-                    result.append(bytes + i, count: next - i)
-                    i = next
-                }
-            }
-
-            return result.isEmpty ? nil : result
-        }
-    }
 }
 
 private final class TerminalResponseGatewayFastPath: @unchecked Sendable {
+    enum DispatchResult {
+        case handled
+        case fallbackToMainActor
+        case stale
+    }
+
     private let lock = NSLock()
+    private var activeGeneration: UInt64 = 0
+    private var gatewayActive = false
     private var fastWrite: (@Sendable (Data) -> Void)?
+    private var directWrite: (@Sendable (Data, UInt64?) -> Void)?
     private var ownerKey = 0
     private var filterState: TerminalResponsePipeline.GatewayReportFilterState = .ground
 
+    func beginSession(
+        directWrite: (@Sendable (Data, UInt64?) -> Void)?,
+        gatewayFastWrite: (@Sendable (Data) -> Void)?,
+        hasTmuxGateway: Bool,
+        gatewayOwnerKey: Int
+    ) -> UInt64 {
+        lock.lock()
+        activeGeneration &+= 1
+        let generation = activeGeneration
+        self.directWrite = directWrite
+        if hasTmuxGateway {
+            self.gatewayActive = true
+            self.fastWrite = gatewayFastWrite
+            self.ownerKey = gatewayOwnerKey
+            self.filterState = .ground
+        } else {
+            self.gatewayActive = false
+            self.fastWrite = nil
+            self.ownerKey = 0
+            self.filterState = .ground
+        }
+        lock.unlock()
+        return generation
+    }
+
+    func invalidateSession() {
+        lock.lock()
+        activeGeneration &+= 1
+        self.directWrite = nil
+        self.fastWrite = nil
+        lock.unlock()
+    }
+
     func configure(fastWrite: (@Sendable (Data) -> Void)?, ownerKey: Int) {
         lock.lock()
+        self.gatewayActive = true
         self.fastWrite = fastWrite
         self.ownerKey = ownerKey
         self.filterState = .ground
@@ -389,6 +471,7 @@ private final class TerminalResponseGatewayFastPath: @unchecked Sendable {
 
     func clear() {
         lock.lock()
+        gatewayActive = false
         fastWrite = nil
         ownerKey = 0
         filterState = .ground
@@ -401,44 +484,64 @@ private final class TerminalResponseGatewayFastPath: @unchecked Sendable {
         lock.unlock()
     }
 
-    func dispatchIfConfigured(_ data: Data) -> Bool {
+    func dispatch(_ data: Data, receiptSentBefore: UInt64?, generation: UInt64) -> DispatchResult {
         lock.lock()
-        guard let fastWrite else {
+        guard generation == activeGeneration else {
             lock.unlock()
-            return false
+            return .stale
         }
 
-        let filtered = TerminalResponsePipeline.stripTerminalReports(
-            from: data,
-            state: &filterState
-        )
-        let ownerKey = self.ownerKey
-        lock.unlock()
+        if gatewayActive {
+            guard let fastWrite else {
+                lock.unlock()
+                return .fallbackToMainActor
+            }
 
-        if ownerKey != 0 {
-            TmuxDebugLogger.shared.noteGatewayBytes(
-                owner: ownerKey,
-                raw: data.count,
-                filtered: filtered.count
+            let filtered = TerminalResponsePipeline.stripTerminalReports(
+                from: data,
+                state: &filterState
             )
+            let ownerKey = self.ownerKey
+            lock.unlock()
+
+            if ownerKey != 0 {
+                TmuxDebugLogger.shared.noteGatewayBytes(
+                    owner: ownerKey,
+                    raw: data.count,
+                    filtered: filtered.count
+                )
+            }
+            if !filtered.isEmpty {
+                fastWrite(filtered)
+            }
+            return .handled
         }
-        if !filtered.isEmpty {
-            fastWrite(filtered)
+
+        if let directWrite {
+            lock.unlock()
+            directWrite(data, receiptSentBefore)
+            return .handled
         }
-        return true
+
+        lock.unlock()
+        return .fallbackToMainActor
     }
 }
 
 /// Re-joins a bracketed paste (`\e[200~...\e[201~`) across pipe reads.
-private final class TerminalResponsePasteCoalescer: @unchecked Sendable {
+nonisolated final class TerminalResponsePasteCoalescer: @unchecked Sendable {
     private var buffer = Data()
     private var inProgress = false
+    private var pendingReceiptSentBefore: UInt64?
 
     private static let maxBufferBytes = 4 * 1024 * 1024
     private static let startMarker: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x30, 0x7e]
     private static let endMarker: [UInt8] = [0x1b, 0x5b, 0x32, 0x30, 0x31, 0x7e]
 
-    func accept(chunk: Data) -> Data? {
+    func accept(chunk: Data, receiptSentBefore: UInt64? = nil) -> (data: Data, receiptSentBefore: UInt64?)? {
+        if let receiptSentBefore {
+            pendingReceiptSentBefore = max(pendingReceiptSentBefore ?? 0, receiptSentBefore)
+        }
         if inProgress {
             // Earlier bytes were already searched, so rescan only the tail a
             // marker could straddle plus the new chunk.
@@ -446,15 +549,19 @@ private final class TerminalResponsePasteCoalescer: @unchecked Sendable {
             buffer.append(chunk)
             if buffer.firstOffset(of: Self.endMarker, from: searchFrom) != nil {
                 let complete = buffer
+                let carrySentBefore = pendingReceiptSentBefore
                 buffer = Data()
                 inProgress = false
-                return complete
+                pendingReceiptSentBefore = nil
+                return (complete, carrySentBefore)
             }
             if buffer.count > Self.maxBufferBytes {
                 let salvage = buffer
+                let carrySentBefore = pendingReceiptSentBefore
                 buffer = Data()
                 inProgress = false
-                return salvage
+                pendingReceiptSentBefore = nil
+                return (salvage, carrySentBefore)
             }
             return nil
         }
@@ -465,7 +572,9 @@ private final class TerminalResponsePasteCoalescer: @unchecked Sendable {
             return nil
         }
 
-        return chunk
+        let carrySentBefore = pendingReceiptSentBefore
+        pendingReceiptSentBefore = nil
+        return (chunk, carrySentBefore)
     }
 
     func flushPending() -> Data? {
@@ -473,6 +582,7 @@ private final class TerminalResponsePasteCoalescer: @unchecked Sendable {
         let pending = buffer
         buffer = Data()
         inProgress = false
+        pendingReceiptSentBefore = nil
         return pending
     }
 }

@@ -11,6 +11,40 @@ import NIOCore
 import NIOSSH
 import OSLog
 
+/// The SSH connection that spawned mosh-server, kept alive so the remote-port
+/// pill can run its scan and open loopback forwards. Mosh itself carries no
+/// exec or forwarding channel; this side connection is the only way to reach
+/// the host after the mosh transport takes over.
+@MainActor
+final class MoshControlConnection {
+    let client: SSHClient
+    private let jumpClient: SSHClient?
+    private var portForwardManager: PortForwardManager?
+
+    init(client: SSHClient, jumpClient: SSHClient?) {
+        self.client = client
+        self.jumpClient = jumpClient
+    }
+
+    /// The same SSH client hosts both the scan probes and the ad hoc forwards.
+    func forwarding(create: Bool) -> PortForwardManager? {
+        if let portForwardManager { return portForwardManager }
+        guard create else { return nil }
+        let manager = PortForwardManager(client: client, config: .none)
+        portForwardManager = manager
+        return manager
+    }
+
+    func close() async {
+        if let portForwardManager {
+            await portForwardManager.stopAllForwards()
+            self.portForwardManager = nil
+        }
+        try? await client.close()
+        try? await jumpClient?.close()
+    }
+}
+
 /// Spawns mosh-server on a remote host via SSH
 ///
 /// Flow:
@@ -75,6 +109,10 @@ final class MoshServerSpawner {
 
     /// Jump client reference for cleanup
     private var jumpClient: SSHClient?
+
+    /// The live SSH connection left open after mosh-server starts. The mosh
+    /// session takes ownership; a later spawn replaces and closes the old one.
+    private(set) var controlConnection: MoshControlConnection?
 
     /// Bootstrap SSH negotiated algorithms (captured before SSH closes)
     private(set) var negotiatedKeyExchange: String?
@@ -148,13 +186,34 @@ final class MoshServerSpawner {
 
         // Execute via SSH using the resolved host
         // mosh-server with -s will read SSH_CONNECTION and bind to this interface
-        let output = try await executeSSHCommand(command, config: sshConfig, resolvedHost: resolvedHost)
+        let (output, client) = try await executeSSHCommand(
+            command, config: sshConfig, resolvedHost: resolvedHost
+        )
 
         // Update state
         delegate?.spawner(self, didChangeState: .spawningServer)
 
-        // Parse the MOSH CONNECT response
-        let (port, key) = try MoshBase64Key.parseServerResponse(output)
+        // Parse the MOSH CONNECT response. A parse failure is a spawn failure:
+        // the client is not useful without a session key.
+        let port: Int
+        let key: MoshBase64Key
+        do {
+            (port, key) = try MoshBase64Key.parseServerResponse(output)
+        } catch {
+            try? await client.close()
+            try? await jumpClient?.close()
+            throw error
+        }
+
+        // The mosh transport carries no exec channel, so keep this SSH
+        // connection for the remote-port scan and ad hoc forwards. A repeated
+        // spawn (resume fallback) replaces the previous one.
+        if let previous = controlConnection {
+            controlConnection = nil
+            Task { await previous.close() }
+        }
+        controlConnection = MoshControlConnection(client: client, jumpClient: jumpClient)
+        jumpClient = nil
 
         Self.logger.info("Mosh-server spawned on port \(port)")
 
@@ -178,18 +237,27 @@ final class MoshServerSpawner {
     ///   - command: The command to execute
     ///   - config: SSH configuration
     ///   - resolvedHost: The pre-resolved IP address to connect to
-    private func executeSSHCommand(_ command: String, config: SSHConfig, resolvedHost: String) async throws -> String {
+    private func executeSSHCommand(_ command: String, config: SSHConfig, resolvedHost: String) async throws -> (output: String, client: SSHClient) {
         // Create the SSH client using Citadel
         let client = try await createSSHClient(config: config, resolvedHost: resolvedHost)
+        let jump = jumpClient
+        var keepClient = false
         defer {
-            Task {
-                try? await client.close()
-                try? await self.jumpClient?.close()
+            if !keepClient {
+                Task {
+                    try? await client.close()
+                    try? await jump?.close()
+                }
             }
         }
 
-        // Capture negotiated algorithms before SSH closes
-        if let algos = try? await client.getNegotiatedAlgorithms() {
+        // Capture negotiated algorithms before SSH closes. The snapshot taken at
+        // auth completion saves an event-loop hop before the exec channel opens.
+        var negotiatedAlgos = client.negotiatedAlgorithms
+        if negotiatedAlgos == nil {
+            negotiatedAlgos = try? await client.getNegotiatedAlgorithms()
+        }
+        if let algos = negotiatedAlgos {
             self.negotiatedKeyExchange = algos.keyExchange
             self.negotiatedHostKey = algos.hostKey
             self.negotiatedCipher = algos.cipher
@@ -258,7 +326,8 @@ final class MoshServerSpawner {
             }
         }
 
-        return stdout
+        keepClient = true
+        return (stdout, client)
     }
 
     /// Creates an SSH client for command execution
@@ -309,7 +378,7 @@ final class MoshServerSpawner {
             var jumpSettings = SSHClientSettings(
                 host: jumpConnectHost,
                 port: jumpHost.port,
-                authenticationMethod: { jumpAuth },
+                authenticationMethod: { jumpAuth.method },
                 hostKeyValidator: SSHConnectionHelper.buildHostKeyValidator(
                     for: jumpHost.host,
                     port: jumpHost.port,
@@ -325,12 +394,25 @@ final class MoshServerSpawner {
             }
             let jumpClientConnection: SSHClient
             do {
-                jumpClientConnection = try await SSHClient.connect(on: jumpChannel, settings: jumpSettings)
+                jumpClientConnection = try await jumpAuth.connect(on: jumpChannel, settings: jumpSettings)
             } catch {
                 try? await jumpChannel.close()
                 throw error
             }
             self.jumpClient = jumpClientConnection
+
+            let lastHop = try await SSHConnectionHelper.jumpThrough(
+                config.extraJumpHosts ?? [], from: jumpClientConnection,
+                auth: { hop in
+                    self.delegate?.spawner(self, didChangeState: .connectingSSH(host: hop.host, isJumpHost: true))
+                    return try await self.buildAuthMethod(for: hop)
+                },
+                hostKeyValidator: { hop, hopNumber in
+                    SSHConnectionHelper.buildHostKeyValidator(
+                        for: hop.host, port: hop.port, label: "[Jump Host \(hopNumber)]", onValidation: onHostKeyValidation
+                    )
+                }
+            ).last ?? jumpClientConnection
 
             delegate?.spawner(self, didChangeState: .connectingToTarget(host: config.host))
 
@@ -352,7 +434,7 @@ final class MoshServerSpawner {
             targetSettings.onUserAuthBanner = { [authBannerBuffer = self.authBannerBuffer] message, _ in
                 authBannerBuffer.append(message)
             }
-            return try await jumpClientConnection.jump(to: targetSettings)
+            return try await lastHop.jump(to: targetSettings)
         }
 
         // Direct connection using pre-resolved IP
@@ -394,11 +476,8 @@ final class MoshServerSpawner {
     private func buildAuthMethod(for config: SSHConfig) async throws -> SSHAuthenticationMethod {
         var authMethod = config.authMethod
         if case .savedPassword = authMethod {
-            let connectionKey = "\(config.host):\(config.port):\(config.username)"
-            guard let password = try? KeychainManager.shared.loadSSHPassword(
-                connectionKey: connectionKey,
-                authRequirement: .none,
-                context: nil
+            guard let password = try? await SSHPasswordManager.shared.loadPassword(
+                host: config.host, port: config.port, username: config.username
             ) else {
                 throw MoshError.sshConnectionFailed(reason: "Saved password not found in keychain")
             }
@@ -415,23 +494,19 @@ final class MoshServerSpawner {
     }
 
     /// Builds authentication method for jump host config, resolving savedPassword inline from keychain
-    private func buildAuthMethod(for jumpHost: SSHConfig.JumpHostConfig) async throws -> SSHAuthenticationMethod {
-        var authMethod = jumpHost.authMethod
-        if case .savedPassword = authMethod {
-            let connectionKey = "\(jumpHost.host):\(jumpHost.port):\(jumpHost.username)"
-            guard let password = try? KeychainManager.shared.loadSSHPassword(
-                connectionKey: connectionKey,
-                authRequirement: .none,
-                context: nil
+    private func buildAuthMethod(for jumpHost: SSHConfig.JumpHostConfig) async throws -> SSHAuthAttempt {
+        var resolved = jumpHost
+        if case .savedPassword = resolved.authMethod {
+            guard let password = try? await SSHPasswordManager.shared.loadPassword(
+                host: jumpHost.host, port: jumpHost.port, username: jumpHost.username
             ) else {
                 throw MoshError.sshConnectionFailed(reason: "Jump host saved password not found")
             }
-            authMethod = .password(password)
+            resolved.authMethod = .password(password)
         }
+        // The JumpHostConfig overload also tries the hop's fallback keys.
         return try await SSHConnectionHelper.buildAuthMethod(
-            username: jumpHost.username,
-            authMethod: authMethod,
-            sessionName: "[Jump Host] \(jumpHost.displayName)",
+            for: resolved,
             onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge
         )
     }

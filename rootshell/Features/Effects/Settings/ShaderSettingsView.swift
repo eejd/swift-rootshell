@@ -123,14 +123,14 @@ struct ShaderSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         showingImportNameSheet = false
                         pendingImportURL = nil
                         importName = ""
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Import") {
+                    PanelBarButton.confirm("Import") {
                         performImport()
                     }
                     .disabled(importName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -196,9 +196,10 @@ struct ShaderSettingsView: View {
     // MARK: - Delete
 
     private func deleteCustomShaders(at offsets: IndexSet) {
-        for index in offsets {
-            let shader = shaderManager.customShaders[index]
-            shaderManager.deleteCustomShader(id: shader.id)
+        let shaders = shaderManager.customShaders
+        let ids = offsets.filter { shaders.indices.contains($0) }.map { shaders[$0].id }
+        for id in ids {
+            shaderManager.deleteCustomShader(id: id)
         }
     }
 }

@@ -5,6 +5,7 @@
 //  Created by Kit Knox / Rootshell LLC on 11/16/25.
 //
 
+import RootshellEffects
 import SwiftUI
 import Combine
 import GhosttyKit
@@ -15,7 +16,6 @@ import UIKit
 
 @main
 struct RootShellApp: App {
-    @StateObject private var ghosttyApp = Ghostty.App()
     // `locationManager` and `notificationManager` are intentionally NOT
     // @StateObject. The App body never reads any of their properties, so
     // holding them as observable would invalidate the App's scene list on
@@ -27,10 +27,10 @@ struct RootShellApp: App {
     // 18:28:55 crash, stack `assignWithCopy for WindowSceneList`). The
     // singletons are kept alive by their `.shared` static, so we just need
     // a non-observing reference.
-    @StateObject private var appearanceManager = AppearanceManager.shared
-    #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
-    @State private var liveActivityManager = LiveActivityManager.shared
-    #endif
+    //
+    // The terminal runtime, AppearanceManager and LiveActivityManager are
+    // created by `LaunchReadiness`, never here: App-level state is built
+    // before any protected-data guard runs.
 
     #if !targetEnvironment(macCatalyst) && !os(visionOS)
     @Setting(Settings.Window.fullScreenMode) private var fullScreenModeEnabled
@@ -50,6 +50,15 @@ struct RootShellApp: App {
     @MainActor private static var didRunAppStartupTasks = false
 
     init() {
+        EffectEnvironment.configure(
+            intervalScale: { PowerManager.shared.effectIntervalScale },
+            isScrolling: { TerminalScrollActivity.isActive },
+            makeTextTracker: { TextRegionTracker() }
+        )
+        #if !CHINA_BUILD
+        SolarWeatherBridge.install()
+        #endif
+
         let appInit = LaunchSignposts.begin("launch.appInit")
         defer { LaunchSignposts.end("launch.appInit", appInit) }
 
@@ -61,28 +70,9 @@ struct RootShellApp: App {
         // doesn't fold the `_ =` access away.
         _ = AppIconManager.shared.selectedVariant
 
-        // Guard against background launches before device unlock.
-        // These singletons read UserDefaults in init() and have didSet observers
-        // that write values back — if defaults are empty (encrypted), they overwrite
-        // the real settings with zeros/nils.
-        guard ProtectedDataGuard.isAvailable else { return }
-
-        // Initialize FontManager early to register the selected font
-        // before Ghostty surfaces try to use it (full catalog loads on a worker)
-        _ = FontManager.shared
-
-        // Initialize RemoteSessionTracker early to ensure notification observer
-        // is set up before any MainView instances post notifications
-        _ = RemoteSessionTracker.shared
-
-        // Initialize LiveActivityManager early for session tracking
-        #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
-        _ = LiveActivityManager.shared
-        #endif
-
-        // Initialize DayNightThemeManager early so it can apply the correct
-        // theme on launch and begin observing system appearance changes
-        _ = DayNightThemeManager.shared
+        // Unlocked launch: warms the early singletons and creates the terminal
+        // runtime now. Locked launch: holds both until AppDelegate's unlock work.
+        _ = LaunchReadiness.shared
 
         // Notification categories and LocationDiaryManager are started from the
         // once-per-launch WindowGroup `.task` — they are not needed before first paint.
@@ -90,16 +80,25 @@ struct RootShellApp: App {
 
     var body: some Scene {
         WindowGroup(id: "main-terminal") {
-            DuoSceneHost { MainView() }
-                .overlay { MCPApprovalOverlay() }
-                .environmentObject(ghosttyApp)
-                .preferredColorScheme(appearanceManager.colorScheme)
-                .statusBarStyleForTerminalTheme()
-                .immersiveChromeForFullScreen()
-                .fullScreenLaunchNotice()
-                .alwaysOnDisplay()
+            LaunchGate { ghosttyApp in
+                DuoSceneHost { MainView() }
+                    .overlay { MCPApprovalOverlay() }
+                    .environmentObject(ghosttyApp)
+                    .modifier(AppearanceColorSchemeModifier())
+                    .modifier(SoftScrollEdgeEffectModifier())
+                    .statusBarStyleForTerminalTheme()
+                    .immersiveChromeForFullScreen()
+                    .fullScreenLaunchNotice()
+                    .alwaysOnDisplay()
+            }
                 .task {
-                    guard ProtectedDataGuard.isAvailable else { return }
+                    #if DEBUG
+                    AgentInboxStore.shared.seedDemoIfRequested()
+                    #endif
+                    // A locked launch runs this once the unlock work has primed settings,
+                    // without waiting for foreground activation on background launches.
+                    await LaunchReadiness.shared.waitUntilSettingsReady()
+                    await ProtectedDataGuard.waitUntilAvailable()
 
                     // App-level startup work: run ONCE per launch, not on every
                     // window. SwiftUI runs this `.task` per window; re-running
@@ -108,6 +107,16 @@ struct RootShellApp: App {
                     // window open and made new windows slow.
                     guard !Self.didRunAppStartupTasks else { return }
                     Self.didRunAppStartupTasks = true
+                    #if DEBUG && ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+                    if ProcessInfo.processInfo.environment["ROOTSHELL_TEST_HELIX_WORKSPACE"] == "1" {
+                        Task { await HelixWorkspaceTest.run() }
+                    }
+                    #endif
+                    #if DEBUG && ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst) && !CHINA_BUILD
+                    if ProcessInfo.processInfo.environment["ROOTSHELL_TEST_DEVTOOLS"] == "1" {
+                        Task.detached { await WasmToolTests.run() }
+                    }
+                    #endif
                     LaunchSignposts.event("app.startupTask.begin")
 
                     // Bring back the VPN a reboot or app update took down, early
@@ -133,13 +142,16 @@ struct RootShellApp: App {
                     _ = LocationDiaryManager.shared
                     #endif
 
-                    // Re-check day/night theme now that the window exists and
+                    // Re-check day/night theme once the window exists and
                     // Ghostty.App is subscribed to themeDidChange. The initial
                     // check in DayNightThemeManager.init() runs before any
                     // window is available, so it can't detect dark mode.
-                    DayNightThemeManager.shared.recheckAppearance()
+                    LaunchReadiness.shared.whenReady {
+                        DayNightThemeManager.shared.recheckAppearance()
+                    }
 
-                    // Restore bookmarked external folder access and symlinks
+                    // Restore bookmarked external folder access and symlinks.
+                    // Resolution runs off main; local shells wait for it.
                     #if !targetEnvironment(macCatalyst)
                     BookmarkedLocationsManager.shared.syncOnLaunch()
                     #endif
@@ -158,6 +170,11 @@ struct RootShellApp: App {
                     // maintenance on every platform. The gate has a one-second
                     // fallback for launches without a successful terminal session.
                     await LaunchMaintenanceGate.shared.wait()
+
+                    #if canImport(DeclaredAgeRange) && APPSTORE && !CHINA_BUILD
+                    // Own task: a system sheet must not hold up the work below.
+                    Task { await AgeSignalRequester.requestIfRequired() }
+                    #endif
 
                     // Check current authorization status without requesting
                     await NotificationManager.shared.updateAuthorizationStatus()
@@ -187,6 +204,10 @@ struct RootShellApp: App {
                     LaunchSignposts.event("app.startupTask.end")
                 }
                 .onOpenURL { url in
+                    // Live Activity inbox rows and the inbox itself.
+                    if PushNotificationRouter.handleLiveActivityURL(url) {
+                        return
+                    }
                     // Handle rootshell://vpn/connect/<profileID>
                     if url.scheme == "rootshell" && url.host == "vpn",
                        url.pathComponents.count >= 2 && url.pathComponents[1] == "connect",
@@ -194,9 +215,10 @@ struct RootShellApp: App {
                        let profileID = UUID(uuidString: url.pathComponents[2]) {
                         #if !CHINA_BUILD
                         // Always navigate to the VPN view so the user sees connection status
-                        NotificationCenter.default.post(name: .vpnIntentReceived, object: nil)
+                        AppIntentCoordinator.shared.depositVPNNavigation()
                         Task {
-                            await VPNManager.shared.handleWidgetConnectRequest(profileID: profileID)
+                            await LaunchReadiness.shared.waitUntilSettingsReady()
+                            _ = await VPNManager.shared.handleWidgetConnectRequest(profileID: profileID)
                         }
                         #else
                         _ = profileID
@@ -205,8 +227,16 @@ struct RootShellApp: App {
                     // Handle rootshell://vpn/settings
                     else if url.scheme == "rootshell" && url.host == "vpn" {
                         #if !CHINA_BUILD
-                        NotificationCenter.default.post(name: .vpnIntentReceived, object: nil)
+                        AppIntentCoordinator.shared.depositVPNNavigation()
                         #endif
+                    }
+                    // rootshell://rex/local opens the Rex server on this Mac.
+                    else if url.scheme == "rootshell" && (url.host == "rex" || url.host == "rootplex") {
+                        let endpoint: RexEndpoint = url.host == "rootplex" ? .localRootplex : .localSocket(path: nil)
+                        if url.pathComponents.dropFirst().first == "local", endpoint.isAvailable {
+                            AppIntentCoordinator.shared.depositURLRequest(
+                                .openRex(endpoint), source: "app.onOpenURL")
+                        }
                     }
                     // Handle ssh:// and ssh: URLs
                     else if let components = SSHURLParser.parse(url) {
@@ -227,10 +257,7 @@ struct RootShellApp: App {
                     guard let offer = TrzszTransferReceiver.Offer(activity: activity) else {
                         return
                     }
-                    NotificationCenter.default.post(
-                        name: .trzszTransferOfferReceived,
-                        object: offer
-                    )
+                    AppIntentCoordinator.shared.depositTransferOffer(offer)
                 }
                 #if !targetEnvironment(macCatalyst)
                 // iOS: use UIKit activation notifications for app activation sync.
@@ -248,6 +275,10 @@ struct RootShellApp: App {
                     DispatchQueue.global(qos: .utility).async {
                         UserDefaultsBackup.saveSnapshot()
                     }
+
+                    // A locked launch's first activation can precede readable defaults;
+                    // the startup task covers VPN and CloudKit once settings are primed.
+                    guard LaunchReadiness.shared.isSettingsReady else { return }
 
                     // Capture the lifecycle background epoch at activation
                     // observe time. Every deferred closure below re-reads the
@@ -346,8 +377,10 @@ struct RootShellApp: App {
         // select the first WindowGroup as the default launch scene, and the
         // visor intentionally starts hidden until explicitly summoned.
         WindowGroup(id: "visor") {
-            VisorContentView()
-                .environmentObject(ghosttyApp)
+            LaunchGate { ghosttyApp in
+                VisorContentView()
+                    .environmentObject(ghosttyApp)
+            }
                 .onContinueUserActivity("com.rootshell.visor") { _ in }
         }
         .handlesExternalEvents(matching: ["visor-terminal"])
@@ -359,9 +392,11 @@ struct RootShellApp: App {
         // when presentation mode is set to .window
         // Uses UIViewController wrapper for proper keyboard shortcut handling
         WindowGroup(id: "ai-agent") {
-            AIAgentWindowControllerRepresentable()
-                .preferredColorScheme(appearanceManager.colorScheme)
-                .ignoresSafeArea()
+            LaunchGate { _ in
+                AIAgentWindowControllerRepresentable()
+                    .modifier(AppearanceColorSchemeModifier())
+                    .ignoresSafeArea()
+            }
         }
         #if targetEnvironment(macCatalyst)
         .defaultSize(width: 500, height: 700)
@@ -369,5 +404,18 @@ struct RootShellApp: App {
         .windowResizability(.contentSize)
         #endif
 
+        #if targetEnvironment(macCatalyst)
+        // The Mac Settings window. Only `SettingsWindowController` opens it,
+        // and it keeps to one instance.
+        WindowGroup(id: SettingsWindowController.sceneID) {
+            LaunchGate { ghosttyApp in
+                SettingsWindowView()
+                    .environmentObject(ghosttyApp)
+                    .modifier(AppearanceColorSchemeModifier())
+                    .modifier(SoftScrollEdgeEffectModifier())
+            }
+        }
+        .handlesExternalEvents(matching: [SettingsWindowController.eventIdentifier])
+        #endif
     }
 }

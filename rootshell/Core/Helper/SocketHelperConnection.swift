@@ -15,13 +15,18 @@ class SocketHelperConnection {
     /// In-app Tailscale's loopback proxy for curl and friends, when turned on.
     nonisolated static var extraShellEnvironment: [String: String]? {
         #if !CHINA_BUILD
-        TailnetRouting.shared.state.shellProxyEnvironment
+        TailnetRouting.shared.state.shellProxy.environment
         #else
         nil
         #endif
     }
 
     private static let inspectionQueue = DispatchQueue(label: "com.rootshell.helper.inspection", qos: .utility)
+    // Each command owns a socket and blocks while streaming its output.
+    // Keep the shell-control queue free even when several probes are slow.
+    private static let commandQueue = DispatchQueue(
+        label: "com.rootshell.helper.command", qos: .userInitiated, attributes: .concurrent
+    )
     private static let ioQueue = DispatchQueue(label: "com.rootshell.helper.socket", qos: .userInitiated)
 
     // MARK: - Public Interface
@@ -38,6 +43,13 @@ class SocketHelperConnection {
         paneToken: String? = nil,
         recoveryAttachment: LocalMultiplexerAttachment? = nil
     ) async throws -> CreateShellResponse {
+        var environment = Self.extraShellEnvironment ?? [:]
+        #if targetEnvironment(macCatalyst)
+        if enableShellIntegration, SettingsStore.shared.value(Settings.SessionRestore.localShellHistory),
+           let paneToken, let id = UUID(uuidString: paneToken) {
+            environment["ROOTSHELL_HISTORY_DIR"] = LocalShellHistory.prepare(id, shell: shell)
+        }
+        #endif
         let request = CreateShellRequest(
             rows: rows,
             cols: cols,
@@ -51,7 +63,9 @@ class SocketHelperConnection {
             termType: TerminalTypeSettings.local,
             paneToken: paneToken,
             recoveryAttachment: recoveryAttachment,
-            extraEnvironment: Self.extraShellEnvironment
+            extraEnvironment: environment.isEmpty ? nil : environment,
+            // TerminalSessionController skips the startup command when the reply reports a fallback.
+            fallsBackToHomeDirectory: true
         )
         let payload = try JSONEncoder().encode(request)
 
@@ -125,6 +139,11 @@ class SocketHelperConnection {
         _ = try await sendCommand(.ping)
     }
 
+    /// Pings the helper and returns its audit token: its pid and login session.
+    func pingPeer() async throws -> audit_token_t? {
+        try await exchange(.ping).peerToken
+    }
+
     /// Executes a command with streaming output
     /// - Parameters:
     ///   - command: Shell command to execute
@@ -151,7 +170,7 @@ class SocketHelperConnection {
         )
 
         return try await withCheckedThrowingContinuation { continuation in
-            Self.ioQueue.async {
+            Self.commandQueue.async {
                 do {
                     let result = try Self.executeCommandSync(
                         socketPath: socketPath,
@@ -265,6 +284,11 @@ class SocketHelperConnection {
     // MARK: - Private Implementation
 
     private func sendCommand(_ command: SocketCommand, payload: Data? = nil) async throws -> SocketResponse {
+        try await exchange(command, payload: payload).response
+    }
+
+    /// The response plus the kernel's audit token for the listening process.
+    private func exchange(_ command: SocketCommand, payload: Data? = nil) async throws -> (response: SocketResponse, peerToken: audit_token_t?) {
         guard let socketPath = AppGroupHelper.commandSocketPath else {
             throw SocketHelperError.noAppGroupContainer
         }
@@ -274,13 +298,13 @@ class SocketHelperConnection {
             let queue = command == .inspectLocalMultiplexers ? Self.inspectionQueue : Self.ioQueue
             queue.async {
             do {
-                let response = try Self.sendCommandSync(socketPath: socketPath, command: command, payload: payload)
-                if let helperPID = response.helperPID {
+                let result = try Self.sendCommandSync(socketPath: socketPath, command: command, payload: payload)
+                if let helperPID = result.response.helperPID {
                     #if STANDALONE
                     HelperConnection.recordHelperProcessID(helperPID)
                     #endif
                 }
-                continuation.resume(returning: response)
+                continuation.resume(returning: result)
             } catch {
                 continuation.resume(throwing: error)
             }
@@ -288,7 +312,7 @@ class SocketHelperConnection {
         }
     }
 
-    private static func sendCommandSync(socketPath: String, command: SocketCommand, payload: Data?) throws -> SocketResponse {
+    private static func sendCommandSync(socketPath: String, command: SocketCommand, payload: Data?) throws -> (response: SocketResponse, peerToken: audit_token_t?) {
         // Create socket
         let sock = socket(AF_UNIX, SOCK_STREAM, 0)
         guard sock >= 0 else {
@@ -329,6 +353,10 @@ class SocketHelperConnection {
             throw SocketHelperError.connectionFailed(errno)
         }
 
+        var token = audit_token_t()
+        var tokenLength = socklen_t(MemoryLayout<audit_token_t>.size)
+        let peerToken = getsockopt(sock, SOL_LOCAL, LOCAL_PEERTOKEN, &token, &tokenLength) == 0 ? token : nil
+
         // Send request
         let request = SocketRequest(command: command, payload: payload)
         let requestData = try SocketMessage.encode(request)
@@ -343,7 +371,7 @@ class SocketHelperConnection {
             throw SocketHelperError.commandFailed(response.error ?? "Unknown error")
         }
 
-        return response
+        return (response, peerToken)
     }
 }
 

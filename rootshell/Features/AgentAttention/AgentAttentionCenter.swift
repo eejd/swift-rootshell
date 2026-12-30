@@ -191,23 +191,40 @@ final class AgentAttentionCenter {
     @ObservationIgnored private var remoteHomes: [String: String] = [:]
 
     @ObservationIgnored private var schedulerTask: Task<Void, Never>?
+    @ObservationIgnored private var visibilityTask: Task<Void, Never>?
     @ObservationIgnored private var scheduledWakeDeadline: Date?
     @ObservationIgnored private var scanDeadlines = AgentAttentionDeadlineQueue<UUID>()
     @ObservationIgnored private var livenessDeadlines = AgentAttentionDeadlineQueue<UUID>()
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var programIconsTask: Task<Void, Never>?
     @ObservationIgnored private var stateChangeSeq: UInt64 = 0
     @ObservationIgnored private var started = false
     @ObservationIgnored private var foregroundActive = true
     @ObservationIgnored private var coreEventsEnabled = false
     @ObservationIgnored private var wasEnabled = false
     @ObservationIgnored private var burstScansRemaining = 0
+    /// Due work waits until here while the user scrolls a terminal.
+    @ObservationIgnored private var scrollHoldUntil: Date?
+    /// When the current run of scroll deferrals began; bounds the wait.
+    @ObservationIgnored private var scrollHoldStartedAt: Date?
+    /// Live UI rollup publish deferred while a scroll hold was active; drained by `runDueWork`.
+    @ObservationIgnored private var pendingScrollHoldPublish = false
+    /// Records whether any monitor transition already routed while UI rollups were held.
+    @ObservationIgnored private var pendingScrollHoldTransitionsChanged = false
 
     private enum Tuning {
         /// Heavy-read budget per deadline firing, app-wide.
         static let maxScansPerWake = 3
         static let burstScansPerWake = 8
         static let initialBurstScans = 40
-        static let overflowDelay: TimeInterval = 0.05
+        /// A wake stops scanning once it has held the main thread this long.
+        static let scanTimeBudget: TimeInterval = 0.002
+        static let overflowDelay: TimeInterval = 0.02
+        static let busyRetryDelay: TimeInterval = 0.05
+        /// Quiet time after the last scroll frame before work resumes.
+        static let scrollHold: TimeInterval = 0.25
+        /// Longest a continuous scroll may defer due work.
+        static let maxScrollHold: TimeInterval = 1.5
         static let contentQuiescence: TimeInterval = 0.075
         static let selectedInterval: TimeInterval = 0.9
         static let activeBackgroundInterval: TimeInterval = 2.0
@@ -273,9 +290,33 @@ final class AgentAttentionCenter {
                 AgentAttentionCenter.shared.visibilityDidChange()
             }
         }
-        observers = [foreground, background, keyWindow]
+        let scrollActivity = NotificationCenter.default.addObserver(
+            forName: TerminalScrollActivity.didChange, object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                AgentAttentionCenter.shared.scrollActivityDidChange()
+            }
+        }
+        observers = [foreground, background, keyWindow, scrollActivity]
+        let changes = SettingsStore.shared.changes()
+        programIconsTask = Task { @MainActor in
+            for await change in changes where change.contains(Settings.Tabs.programIcons.name) {
+                Self.refreshForegroundProgramCards()
+            }
+        }
         foregroundActive = !Ghostty.isAppBackgrounded
         reconcileEnabledCategories()
+    }
+
+    /// Running cards follow Show Program Icons, from any settings source.
+    private static func refreshForegroundProgramCards() {
+        for model in TmuxWindowRegistry.allTabsModels() {
+            for tab in model.tabs {
+                for terminal in tab.splitTree.terminalLeaves {
+                    terminal.refreshForegroundProgramCard()
+                }
+            }
+        }
     }
 
     /// Immediate agent-switch application. This is called directly by the
@@ -423,15 +464,27 @@ final class AgentAttentionCenter {
 
     func visibilityDidChange() {
         guard started, wasEnabled else { return }
-        refreshVisibleRepositoryFacts(now: Date())
-        seenPass()
-        publish(now: Date())
+        // Coalesce off the synchronous `selectedTabID.didSet` path so rapid
+        // tab switches don't rescan every window/pane or fire remote git
+        // probes for tabs the user only passed through.
+        visibilityTask?.cancel()
+        visibilityTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(160))
+            guard !Task.isCancelled, let self, self.started, self.wasEnabled, self.foregroundActive else { return }
+            self.visibilityTask = nil
+            let now = Date()
+            self.refreshVisibleRepositoryFacts(now: now)
+            self.seenPass()
+            self.publish(now: now)
+        }
     }
 
     private func applicationDidEnterBackground() {
         foregroundActive = false
         schedulerTask?.cancel()
         schedulerTask = nil
+        visibilityTask?.cancel()
+        visibilityTask = nil
         scheduledWakeDeadline = nil
         setCoreEventsEnabled(false)
     }
@@ -457,6 +510,27 @@ final class AgentAttentionCenter {
         seenPass()
         publish(now: now)
         if topologyChanged { notifyAggregateConsumers() }
+        rescheduleTimer()
+    }
+
+    /// Called once `Ghostty.isAppBackgroundedAtomic` flips false on resume so
+    /// UI rollups skipped or held while the presentation gate was shut flush once.
+    func foregroundPresentationGateDidOpen() {
+        guard started, foregroundActive, !Ghostty.isAppBackgroundedAtomic else { return }
+        let now = Date()
+        guard wasEnabled, AgentAttentionSettings.anyDetectionEnabled else {
+            publishPresentationRollups(now: now)
+            return
+        }
+        if scrollHoldEnd(now: now) != nil {
+            if scrollHoldStartedAt == nil {
+                scrollHoldStartedAt = now
+            }
+            pendingScrollHoldPublish = true
+            rescheduleTimer()
+            return
+        }
+        publishUIRollups(now: now, transitionsChanged: false)
         rescheduleTimer()
     }
 
@@ -486,6 +560,57 @@ final class AgentAttentionCenter {
         scheduleScan(monitor, reasonDelay: Tuning.contentQuiescence)
     }
 
+    /// The user is scrolling a terminal (any pane). Scans and publishes
+    /// wait for a pause so they never land inside a scroll frame.
+    func noteUserScrolling() {
+        guard wasEnabled else { return }
+        scrollHoldUntil = Date().addingTimeInterval(Tuning.scrollHold)
+    }
+
+    /// Where a scroll in progress pushes due work to, or nil to run now.
+    private func scrollHoldEnd(now: Date) -> Date? {
+        if TerminalScrollActivity.isActive {
+            let extended = now.addingTimeInterval(Tuning.scrollHold)
+            if let existing = scrollHoldUntil {
+                if extended > existing { scrollHoldUntil = extended }
+            } else {
+                scrollHoldUntil = extended
+            }
+        }
+        guard let until = scrollHoldUntil, now < until else { return nil }
+        if let started = scrollHoldStartedAt,
+           now.timeIntervalSince(started) >= Tuning.maxScrollHold {
+            return nil
+        }
+        return until
+    }
+
+    private func scrollActivityDidChange() {
+        guard canScheduleWork, !TerminalScrollActivity.isActive else { return }
+        let now = Date()
+        let settleTarget = now.addingTimeInterval(0.05)
+        if let until = scrollHoldUntil, until > settleTarget {
+            scrollHoldUntil = settleTarget
+            rescheduleTimer()
+        }
+    }
+
+    private func publishRespectingScrollHold(now: Date) {
+        let transitionsChanged = routeMonitorTransitions(now: now)
+        guard canScheduleWork, scrollHoldEnd(now: now) != nil else {
+            publishUIRollups(now: now, transitionsChanged: transitionsChanged)
+            return
+        }
+        if scrollHoldStartedAt == nil {
+            scrollHoldStartedAt = now
+        }
+        pendingScrollHoldPublish = true
+        if transitionsChanged {
+            pendingScrollHoldTransitionsChanged = true
+        }
+        rescheduleTimer()
+    }
+
     /// The shell reported a new working directory (OSC 7). Free evidence: it
     /// is pushed to us whether or not an agent is running, so it is recorded
     /// ungated. Only the out-of-band probes are gated on an identified agent.
@@ -494,7 +619,7 @@ final class AgentAttentionCenter {
         guard canScheduleWork, let monitor = monitors[terminal.uuid] else { return }
         guard resolveReportedProject(for: monitor) else { return }
         applyCachedRepoFacts(to: monitor)
-        publish(now: Date())
+        publishRespectingScrollHold(now: Date())
         // The agent moved to a directory we may know nothing about, so its
         // repository facts need resolving. Unprobed paths only — an already
         // answered one costs nothing here.
@@ -579,7 +704,7 @@ final class AgentAttentionCenter {
     @discardableResult
     private func hideRepositoryFacts(from monitor: AgentPaneMonitor) -> Bool {
         guard let project = monitor.project else { return false }
-        guard project.source == .osc7 || project.source == .herdr else {
+        guard project.source == .osc7 || project.source == .herdr || project.source == .rex else {
             // A tmux/direct probe supplied the directory itself, so it is
             // command-derived too. Drop it, then recover any free OSC 7 value
             // that may have arrived while the stronger answer was installed.
@@ -647,7 +772,7 @@ final class AgentAttentionCenter {
                 requestedHosts.insert(hostKey)
             }
         }
-        if changed { publish(now: now) }
+        if changed { publishRespectingScrollHold(now: now) }
     }
 
     /// Records the pane's own reported directory as its project.
@@ -674,6 +799,23 @@ final class AgentAttentionCenter {
                     label: label,
                     branch: nil,
                     source: .herdr
+                )
+            )
+        }
+        if terminal.isRexPane {
+            // This surface is local too, whatever carries the server. The
+            // server knows the block's directory even when its shell reports
+            // none, and the host is the server's, not this pane's.
+            guard let controller = RexController.controller(for: terminal),
+                  let path = terminal.rexWorkingDirectory.map(AgentProjectPath.normalize),
+                  let label = AgentProjectPath.label(forPath: path) else { return false }
+            return monitor.noteProject(
+                AgentProjectIdentity(
+                    hostKey: controller.projectHostKey(for: terminal),
+                    path: path,
+                    label: label,
+                    branch: nil,
+                    source: .rex
                 )
             )
         }
@@ -839,7 +981,8 @@ final class AgentAttentionCenter {
         let paneToken: String? = {
             guard monitor.project == nil,
                   monitor.terminal?.tmuxPaneBinding == nil,
-                  monitor.terminal?.herdrPaneBinding == nil else { return nil }
+                  monitor.terminal?.herdrPaneBinding == nil,
+                  monitor.terminal?.rexPaneBinding == nil else { return nil }
             // Inside a raw multiplexer `noteProject` rejects every directory,
             // so whatever the token lookup finds (the multiplexer client's cwd)
             // would be discarded. Asking anyway is pure remote cost. (#565)
@@ -1031,7 +1174,7 @@ final class AgentAttentionCenter {
         if !repositoryNeedsRefresh {
             changed = applyCachedRepoFacts(to: monitor) || changed
         }
-        if changed { publish(now: Date()) }
+        if changed { publishRespectingScrollHold(now: Date()) }
 
         // Then ALWAYS make sure repository facts follow, whoever set the
         // directory. Bailing out when another source won the race left that
@@ -1109,7 +1252,7 @@ final class AgentAttentionCenter {
             else { continue }
             changed = applyCachedRepoFacts(to: monitor) || changed
         }
-        if changed { publish(now: Date()) }
+        if changed { publishRespectingScrollHold(now: Date()) }
         return rejectedSupersededAnswer
     }
 
@@ -1117,6 +1260,9 @@ final class AgentAttentionCenter {
     /// tmux -CC or herdr pane rides its gateway's session.
     private func sessionOwner(for monitor: AgentPaneMonitor) -> Ghostty.TerminalView? {
         guard let terminal = monitor.terminal else { return nil }
+        // No pane is connected to a Rex server reached by tailnet or pairing:
+        // a command run for it would answer about this device instead.
+        if let rex = RexController.controller(for: terminal), !rex.reachesHostThroughPane(terminal) { return nil }
         return TerminalConnectionOwner.resolve(for: terminal)
     }
 
@@ -1183,7 +1329,7 @@ final class AgentAttentionCenter {
             changed = applyCachedRepoFacts(to: monitor) || changed
             touched.append(monitor)
         }
-        if changed { publish(now: Date()) }
+        if changed { publishRespectingScrollHold(now: Date()) }
 
         // Only now do these panes have directories to ask about, so this is
         // the earliest point a branch lookup can be made. Requesting it at
@@ -1221,7 +1367,7 @@ final class AgentAttentionCenter {
             )
         )
         changed = applyCachedRepoFacts(to: monitor) || changed
-        if changed { publish(now: Date()) }
+        if changed { publishRespectingScrollHold(now: Date()) }
         if monitor.agent != nil {
             _ = requestRepositoryFacts(for: monitor)
         }
@@ -1260,7 +1406,7 @@ final class AgentAttentionCenter {
         guard ghostty_surface_try_is_alternate_active(surface, &altActive) else {
             scanDeadlines.schedule(
                 terminal.uuid,
-                at: Date().addingTimeInterval(Tuning.overflowDelay)
+                at: Date().addingTimeInterval(Tuning.busyRetryDelay)
             )
             rescheduleTimer()
             return
@@ -1293,6 +1439,17 @@ final class AgentAttentionCenter {
         scheduleScan(monitor, reasonDelay: Tuning.resizeSettleDelay)
     }
 
+    /// A pane's Running card appeared or went away. Only the tab rollups
+    /// follow it: the card is presentation, with no monitor or inbox state.
+    func foregroundProgramCardDidChange() {
+        let now = Date()
+        if canScheduleWork {
+            publishRespectingScrollHold(now: now)
+        } else {
+            publishPresentationRollups(now: now)
+        }
+    }
+
     func noteProgressChanged(terminal: Ghostty.TerminalView) {
         let now = Date()
         let phase: OSCProgressActivity.Phase?
@@ -1322,7 +1479,7 @@ final class AgentAttentionCenter {
         }
 
         if change == .semantic {
-            publish(now: now)
+            publishRespectingScrollHold(now: now)
         }
     }
 
@@ -1363,7 +1520,7 @@ final class AgentAttentionCenter {
         // An OSC 7501 program outranks herdr while it has records.
         guard !programStatusPanes.contains(monitor.paneUUID) else {
             if refreshProject(for: monitor, now: now) {
-                publish(now: now)
+                publishRespectingScrollHold(now: now)
                 return true
             }
             return false
@@ -1380,7 +1537,7 @@ final class AgentAttentionCenter {
         // for panes never visited/rendered and after an early probe failure.
         let projectChanged = refreshProject(for: monitor, now: now)
         if changed || projectChanged {
-            publish(now: now)
+            publishRespectingScrollHold(now: now)
             return true
         }
         return false
@@ -1413,11 +1570,11 @@ final class AgentAttentionCenter {
                 let hadMessage = monitor.promptSummary != nil || monitor.failureSummary != nil
                 monitor.notePromptSummary(nil)
                 monitor.noteFailureSummary(nil)
-                if !applyHerdrReport(herdr, to: monitor), hadMessage { publish(now: Date()) }
+                if !applyHerdrReport(herdr, to: monitor), hadMessage { publishRespectingScrollHold(now: Date()) }
                 return
             }
             let now = Date()
-            if monitor.releaseExternalReport(now: now) { publish(now: now) }
+            if monitor.releaseExternalReport(now: now) { publishRespectingScrollHold(now: now) }
             return
         }
         let name = app.flatMap { $0.isEmpty ? nil : $0 }
@@ -1461,7 +1618,7 @@ final class AgentAttentionCenter {
             seq: nextSeq
         )
         if changed || messageChanged {
-            publish(now: now)
+            publishRespectingScrollHold(now: now)
         }
     }
 
@@ -1477,6 +1634,13 @@ final class AgentAttentionCenter {
         if let report = pendingProgramStatus.removeValue(forKey: monitor.paneUUID) {
             applyProgramReport(report, to: monitor)
         }
+    }
+
+    /// A title arrived, before coalescing. Output that only sets the title
+    /// raises no content edge, so this keeps it counting as pane activity.
+    func noteTitleActivity(terminal: Ghostty.TerminalView) {
+        guard wasEnabled, let monitor = monitors[terminal.uuid] else { return }
+        monitor.noteActivity()
     }
 
     /// Title change from the terminal (already coalesced at 75ms).
@@ -1501,7 +1665,7 @@ final class AgentAttentionCenter {
                 resetProjectForNewAgent(monitor)
                 requestProjectIfNeeded(for: monitor)
                 scheduleScan(monitor, reasonDelay: Tuning.contentQuiescence)
-                publish(now: now)
+                publishRespectingScrollHold(now: now)
             }
             return
         }
@@ -1515,7 +1679,7 @@ final class AgentAttentionCenter {
             let changed = monitor.applyClassification(classification, now: now, seq: nextSeq)
             scheduleFollowups(for: monitor, now: now)
             if changed {
-                publish(now: now)
+                publishRespectingScrollHold(now: now)
             }
         }
         scheduleScan(monitor, reasonDelay: Tuning.contentQuiescence)
@@ -1537,7 +1701,7 @@ final class AgentAttentionCenter {
                 viewedNow: monitor.isViewedNow(),
                 now: now
             )
-            publish(now: now)
+            publishRespectingScrollHold(now: now)
             return
         }
         // Capture BEFORE: `commandFinished` clears an active agent, and an
@@ -1551,7 +1715,7 @@ final class AgentAttentionCenter {
             viewedNow: monitor.isViewedNow(),
             now: now
         )
-        publish(now: now)
+        publishRespectingScrollHold(now: now)
         guard accepted else { return }
 
         // OSC 133 does not include the command text, so every completion is
@@ -1584,7 +1748,7 @@ final class AgentAttentionCenter {
         for model in TmuxWindowRegistry.allTabsModels() {
             for tab in model.tabs {
                 for pane in tab.splitTree {
-                    guard let row = pane.presentation.agentRow else { continue }
+                    guard let row = pane.presentation.agentRow, !row.isForegroundProgram else { continue }
                     counts[row.status, default: 0] += 1
                 }
             }
@@ -1747,14 +1911,27 @@ final class AgentAttentionCenter {
 
     private func rescheduleTimer() {
         guard canScheduleWork else { return }
-        let next = [scanDeadlines.nextDeadline, livenessDeadlines.nextDeadline]
+        let now = Date()
+        let holdEnd = scrollHoldEnd(now: now)
+        let pendingPublishDeadline: Date? = (pendingScrollHoldPublish && !Ghostty.isAppBackgroundedAtomic)
+            ? (holdEnd ?? now)
+            : nil
+        let next = [scanDeadlines.nextDeadline, livenessDeadlines.nextDeadline, pendingPublishDeadline]
             .compactMap { $0 }
             .min()
-        guard let next else {
+        guard var next else {
             schedulerTask?.cancel()
             schedulerTask = nil
             scheduledWakeDeadline = nil
             return
+        }
+        if let holdEnd, next < holdEnd {
+            // A wake already inside the hold re-checks it when it fires.
+            if schedulerTask != nil, let scheduled = scheduledWakeDeadline,
+               scheduled <= holdEnd {
+                return
+            }
+            next = holdEnd
         }
         if schedulerTask != nil, scheduledWakeDeadline == next {
             return
@@ -1777,46 +1954,67 @@ final class AgentAttentionCenter {
         guard canScheduleWork else { return }
         let now = Date()
 
+        if scrollHoldEnd(now: now) != nil {
+            if scrollHoldStartedAt == nil { scrollHoldStartedAt = now }
+            rescheduleTimer()
+            return
+        }
+        // Still scrolling past the cap: one scan, then defer again.
+        let scrolling = (scrollHoldUntil.map { now < $0 } ?? false) || TerminalScrollActivity.isActive
+        scrollHoldStartedAt = nil
+
         var dueScans = scanDeadlines.takeDue(at: now)
         dueScans.sort { lhs, rhs in
             guard let left = monitors[lhs], let right = monitors[rhs] else {
                 return monitors[lhs] != nil
             }
-            if left.wantsStateConfirmationScan != right.wantsStateConfirmationScan {
-                return left.wantsStateConfirmationScan
+            // One scan per hold cycle: rotate by age alone, or a busy
+            // selected pane would take every slot until the scroll ends.
+            if !scrolling {
+                if left.wantsStateConfirmationScan != right.wantsStateConfirmationScan {
+                    return left.wantsStateConfirmationScan
+                }
+                let leftSelected = isSelectedTabPane(left)
+                if leftSelected != isSelectedTabPane(right) { return leftSelected }
             }
-            let leftSelected = isSelectedTabPane(left)
-            if leftSelected != isSelectedTabPane(right) { return leftSelected }
             return left.lastScanAt < right.lastScanAt
         }
 
-        let budget = burstScansRemaining > 0
-            ? Tuning.burstScansPerWake
+        let budget = scrolling ? 1
+            : burstScansRemaining > 0 ? Tuning.burstScansPerWake
             : Tuning.maxScansPerWake
-        let selected = dueScans.prefix(budget)
-        if burstScansRemaining > 0 {
-            burstScansRemaining = max(0, burstScansRemaining - selected.count)
-        }
-        for paneUUID in selected {
-            guard let monitor = monitors[paneUUID] else { continue }
-            guard scan(monitor, now: now) else {
-                // Terminal mutex contended (a heavy parse in flight): no
-                // state moved, so retry after the overflow delay instead of
-                // treating the pane as scanned.
+        let scanStart = ProcessInfo.processInfo.systemUptime
+        var taken = 0
+        for paneUUID in dueScans {
+            // Count and time both bound the wake; the rest follow shortly.
+            let overTime = taken > 0
+                && ProcessInfo.processInfo.systemUptime - scanStart >= Tuning.scanTimeBudget
+            guard taken < budget, !overTime else {
                 scanDeadlines.schedule(
                     paneUUID,
                     at: now.addingTimeInterval(Tuning.overflowDelay)
                 )
                 continue
             }
+            taken += 1
+            guard let monitor = monitors[paneUUID] else { continue }
+            guard scan(monitor, now: now) else {
+                // Terminal mutex contended (a heavy parse in flight): no
+                // state moved, so retry shortly instead of treating the
+                // pane as scanned.
+                scanDeadlines.schedule(
+                    paneUUID,
+                    at: now.addingTimeInterval(Tuning.busyRetryDelay)
+                )
+                // It stays the oldest; don't let it hold the scroll slot.
+                if scrolling { taken -= 1 }
+                continue
+            }
             monitor.updateLivenessEdges(now: now)
             scheduleFollowups(for: monitor, now: now)
         }
-        for paneUUID in dueScans.dropFirst(budget) {
-            scanDeadlines.schedule(
-                paneUUID,
-                at: now.addingTimeInterval(Tuning.overflowDelay)
-            )
+        if burstScansRemaining > 0 {
+            burstScansRemaining = max(0, burstScansRemaining - taken)
         }
 
         for paneUUID in livenessDeadlines.takeDue(at: now) {
@@ -1925,6 +2123,34 @@ final class AgentAttentionCenter {
     /// Blocking here is not an option: a sustained output flood can hold the
     /// mutex for long stretches, and a parked main thread is what turned
     /// into the 0x8BADF00D watchdog kills on build 131.
+    /// An OSC 7501 hold ends with a clear, a prompt mark or the shell back
+    /// in the foreground. A pane with none of those (plain SSH, no shell
+    /// integration) keeps an exited agent's last report forever, and agy
+    /// reports idle as it quits. So an idle hold whose agent's chrome has
+    /// left the primary screen for a few scans is dropped like a prompt
+    /// would drop it. Working and blocked holds are left alone: an agent's
+    /// chrome can be hard to see mid-task, and those it must clear itself.
+    private func releaseProgramStatusLeftBehind(
+        _ monitor: AgentPaneMonitor, terminal: Ghostty.TerminalView, surface: ghostty_surface_t, lines: [String]
+    ) {
+        guard programStatusPanes.contains(monitor.paneUUID), let agent = monitor.agent,
+              !terminal.followsForegroundProgram,
+              terminal.programStatusRecords.summary?.state == .idle else {
+            monitor.noteProgramStatusAgentPresent()
+            return
+        }
+        var altActive = false
+        guard ghostty_surface_try_is_alternate_active(surface, &altActive) else { return }
+        let input = AgentDetectionInput(
+            lines: lines, oscTitle: terminal.sessionProvidedTitle ?? "", altScreenActive: altActive)
+        // A full-screen agent holding the alt screen is still up.
+        if altActive || AgentDetectionManifest.bundled.agentStillPresent(agent, in: input) {
+            monitor.noteProgramStatusAgentPresent()
+        } else if monitor.noteProgramStatusAgentAbsent() {
+            terminal.dropProgramStatusLeftBehind("\(agent.id) gone from the screen")
+        }
+    }
+
     private func scan(_ monitor: AgentPaneMonitor, now: Date) -> Bool {
         // herdr owns identity and state, but not claude's background-agent
         // list: the screen read below only feeds the fleet.
@@ -1954,6 +2180,8 @@ final class AgentAttentionCenter {
         if herdrOwned {
             let input = AgentDetectionInput(lines: (text ?? "").components(separatedBy: "\n"))
             noteFleet(monitor, input: input, now: now)
+            releaseProgramStatusLeftBehind(monitor, terminal: terminal, surface: surface, lines: input.lines)
+            if let agent = monitor.agent { terminal.noteAgentRows(input.lines, agentID: agent.id) }
             return true
         }
 
@@ -2030,6 +2258,9 @@ final class AgentAttentionCenter {
             resetProjectForNewAgent(monitor)
             requestProjectIfNeeded(for: monitor)
         }
+        if let agent = monitor.agent {
+            terminal.noteAgentRows(lines, agentID: agent.id)
+        }
         guard let agent = monitor.agent, !monitor.inStartupGrace else { return true }
 
         // A blocker in a LIVE region outranks any OSC title. Claude keeps
@@ -2045,12 +2276,12 @@ final class AgentAttentionCenter {
         // of those beat a working title would turn stale transcript text
         // into "Needs input". transcript_viewer (1000, skipStateUpdate)
         // also still outranks the blockers inside this pass.
-        let screenOnly = manifest.classify(agent: agent, input: input, excludingOSCRegions: true)
+        let (screenOnly, full) = manifest.classifyScreenAndFull(agent: agent, input: input)
         let liveBlocker = screenOnly.visibleBlocker
             && AgentDetectionRegions.isLiveAnchored(screenOnly.matchedRuleRegion)
         let classification = liveBlocker || monitor.stableState == .blocked
             ? screenOnly
-            : manifest.classify(agent: agent, input: input)
+            : full
 
         // Which rule claims this screen, on rule-id change only. This is
         // the single most informative line when a pane reads the wrong
@@ -2260,11 +2491,12 @@ final class AgentAttentionCenter {
     private static let screenElapsedRegex = #/\((?:(\d+)h )?(?:(\d+)m )?(\d+)s(?: [·•]|\))/#
     private static func screenElapsed(in lines: [String]) -> TimeInterval? {
         for line in lines.reversed() {
-            guard let match = line.firstMatch(of: screenElapsedRegex) else { continue }
-            let hours = match.output.1.flatMap { Double($0) } ?? 0
-            let minutes = match.output.2.flatMap { Double($0) } ?? 0
-            let seconds = Double(match.output.3) ?? 0
-            return hours * 3600 + minutes * 60 + seconds
+            guard line.utf8.contains(UInt8(ascii: "(")),
+                  let match = line.firstMatch(of: screenElapsedRegex),
+                  let elapsed = AgentElapsedFormat.screenTimer(
+                      hours: match.output.1, minutes: match.output.2, seconds: match.output.3)
+            else { continue }
+            return elapsed
         }
         return nil
     }
@@ -2308,6 +2540,14 @@ final class AgentAttentionCenter {
     /// onto TabModel, transitions feed the notification router, and one
     /// revision bump covers aggregate consumers.
     private func publish(now: Date) {
+        let transitionsChanged = routeMonitorTransitions(now: now)
+        publishUIRollups(now: now, transitionsChanged: transitionsChanged)
+    }
+
+    /// Non-observable transition pass: updates `monitor.lastPublishedEvent` and
+    /// feeds `AgentAttentionNotificationRouter` immediately so scrolling never
+    /// collapses `nil -> working -> blocked` into `nil -> blocked`.
+    private func routeMonitorTransitions(now: Date) -> Bool {
         var changed = false
         var reconciled = false
 
@@ -2388,14 +2628,26 @@ final class AgentAttentionCenter {
         // Deadlines armed above land after this publish pass, so the timer
         // has to be re-read for them.
         if reconciled { rescheduleTimer() }
+        return changed
+    }
 
-        // Model writes follow the app-wide rule: no @Observable mutations
-        // while backgrounded (watchdog). Transitions above still flow so
-        // background notifications fire; the foreground catch-up pass
-        // catches the models up.
-        guard !Ghostty.isAppBackgroundedAtomic else { return }
+    /// Model writes follow the app-wide rule: no @Observable mutations
+    /// while backgrounded (watchdog), and deferred during active scroll holds.
+    private func publishUIRollups(now: Date, transitionsChanged: Bool) {
+        guard !Ghostty.isAppBackgroundedAtomic else {
+            if transitionsChanged {
+                pendingScrollHoldTransitionsChanged = true
+            }
+            return
+        }
 
-        changed = updatePresentationRollups(now: now) || changed
+        pendingScrollHoldPublish = false
+        let deferredTransitionsChanged = pendingScrollHoldTransitionsChanged
+        pendingScrollHoldTransitionsChanged = false
+
+        let changed = updatePresentationRollups(now: now)
+            || transitionsChanged
+            || deferredTransitionsChanged
 
         if changed {
             revision &+= 1
@@ -2434,7 +2686,6 @@ final class AgentAttentionCenter {
                 var statuses: [AgentAttentionStatus] = []
                 var bestRow: AgentRowState?
                 var focusedAgentID: String?
-                var agentPaneIDs: [UUID] = []
                 // Same pane the tab title follows.
                 let titlePane = tab.focusedPane ?? tab.splitTree.first
                 for terminal in tab.splitTree.terminalLeaves {
@@ -2466,11 +2717,11 @@ final class AgentAttentionCenter {
                         statuses.append(status)
                     }
                     let agentRow = terminal.presentation.agentRow
+                    terminal.noteAgentStatus(agentRow)
                     if terminal === titlePane {
                         focusedAgentID = agentRow?.agentID
                     }
                     if let agentRow {
-                        agentPaneIDs.append(terminal.uuid)
                         if bestRow == nil
                             || agentRow.status.attentionPriority > bestRow!.status.attentionPriority
                             || (agentRow.status.attentionPriority == bestRow!.status.attentionPriority
@@ -2478,10 +2729,6 @@ final class AgentAttentionCenter {
                             bestRow = agentRow
                         }
                     }
-                }
-                if tab.agentPaneIDs != agentPaneIDs {
-                    tab.agentPaneIDs = agentPaneIDs
-                    changed = true
                 }
                 let badge = statuses.isEmpty ? nil : AgentAttentionStatus.worst(of: statuses)
                 if tab.attentionBadge != badge {
@@ -2520,6 +2767,8 @@ final class AgentAttentionCenter {
         livenessDeadlines.removeAll()
         wasEnabled = false
         burstScansRemaining = 0
+        pendingScrollHoldPublish = false
+        pendingScrollHoldTransitionsChanged = false
         monitors.removeAll()
         AgentAttentionNotificationRouter.removeAll()
         for model in TmuxWindowRegistry.allTabsModels() {

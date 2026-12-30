@@ -27,6 +27,11 @@ extension MainView {
     /// Width reserved for action buttons (plus + settings)
     static let actionButtonsWidth: CGFloat = TabMetrics.tabBarHeight * 2
 
+    /// The Duo side rail carries its own new-tab and settings buttons.
+    var showsTabBarActions: Bool { !showsDuoSideRail }
+
+    var tabBarActionsWidth: CGFloat { showsTabBarActions ? Self.actionButtonsWidth : 0 }
+
     static let integratedMaximumTabWidth: CGFloat = 240
     static let catalystWindowDragWidth: CGFloat = 42
 
@@ -35,7 +40,7 @@ extension MainView {
     /// `TabBar`, where reading title/badge/health metadata does not invalidate
     /// `MainView.body`.
     func availableTabBarWidth(in geometry: GeometryProxy) -> CGFloat {
-        max(0, geometry.size.width - Self.actionButtonsWidth - tabBarLeadingPadding)
+        max(0, geometry.size.width - tabBarActionsWidth - tabBarLeadingPadding)
     }
 
     /// Width of the compact tab viewport. Capped tabs leave real flexible
@@ -52,15 +57,18 @@ extension MainView {
             0,
             geometry.size.width
                 - tabBarLeadingPadding
-                - Self.actionButtonsWidth
+                - tabBarActionsWidth
                 - integratedMinimumDragWidth
         )
-        if integratedTabsJoinCards {
-            // End the track at the terminal card so trailing columns (AI agent,
-            // file manager) scroll the selected tab back over the card it joins.
+        if topTabStyle == .integrated {
+            // End the track at the terminal so trailing columns (AI agent,
+            // file manager) scroll the selected tab back over the surface it
+            // joins.
             let columns = terminalRowColumns(width: geometry.size.width)
-            let cardMaxX = PaneCardStyle.gap + columns.docked + columns.terminal
-            capacity = min(capacity, max(0, cardMaxX - PaneCardStyle.cornerRadius - tabBarLeadingPadding))
+            let cardGap: CGFloat = roundedPanes ? PaneCardStyle.gap : 0
+            let corner: CGFloat = roundedPanes ? PaneCardStyle.cornerRadius : 0
+            let cardMaxX = cardGap + columns.docked + columns.terminal
+            capacity = min(capacity, max(0, cardMaxX - corner - tabBarLeadingPadding))
         }
         return min(preferred, capacity)
     }
@@ -71,12 +79,51 @@ extension MainView {
         roundedPanes && topTabStyle == .integrated
     }
 
-    /// Extra lead that starts Integrated tabs inside the terminal's first card,
-    /// past the pinned sidebar card and the card's corner.
+    /// Extra lead that starts Integrated tabs over the terminal, past the
+    /// pinned sidebar and, under Rounded Panes, the card's corner.
     func integratedCardLeadingInset(windowWidth: CGFloat) -> CGFloat {
-        guard integratedTabsJoinCards else { return 0 }
-        let cardMinX = PaneCardStyle.gap + dockedTabSidebarWidth(windowWidth: windowWidth)
-        return max(0, cardMinX + PaneCardStyle.cornerRadius - tabBarLeadingPadding)
+        guard topTabStyle == .integrated else { return 0 }
+        let cardMinX = (roundedPanes ? PaneCardStyle.gap : 0) + dockedTabSidebarWidth(windowWidth: windowWidth)
+        guard cardMinX > 0 else { return 0 }
+        let corner: CGFloat = roundedPanes ? PaneCardStyle.cornerRadius : 0
+        return max(0, cardMinX + corner - tabBarLeadingPadding)
+    }
+
+    /// The selected Integrated tab windows the terminal's background effect.
+    var integratedTabWindowsEffect: Bool {
+        topTabStyle == .integrated && showsHorizontalTabs
+            && effectManager.activeEffect != nil && visibleContentAllowsTerminalEffects
+    }
+
+    /// What the selected Integrated tab paints: the panes on screen beneath
+    /// it, or the full-size panel or exposé backdrop covering them.
+    func integratedTabSurfaceFill(theme: ResolvedTabBarTheme) -> IntegratedTabSurfaceFill? {
+        guard topTabStyle == .integrated else { return nil }
+        let style = integratedSurfaceStyle()
+        var override: Color?
+        if tabExpose.isActive {
+            override = style.color(for: effectiveThemeColors.flatMap { Color(hex: $0.background) } ?? theme.tabBarBackground)
+        } else if integratedTabCoversFullPanel {
+            override = resolvedSheetTheme().panelFill
+        }
+        // The terminal on screen lags the selection until its first frame.
+        let tabIDs: [UUID] = appTabSwipeState.map { [$0.sourceTabID, $0.targetTabID] }
+            ?? (tabsModel.displayedTabID ?? tabsModel.selectedTabID).map { [$0] } ?? []
+        return IntegratedTabSurfaceFill(
+            surface: integratedTabSurface,
+            tabIDs: tabIDs,
+            style: style,
+            override: override,
+            position: horizontalTabPosition)
+    }
+
+    private var integratedTabCoversFullPanel: Bool {
+        #if !CHINA_BUILD
+        if httpCaptureShowsOverlay && httpCapturePresentation == .full { return true }
+        #endif
+        if agentInboxShowsOverlay && agentInboxPresentation == .full { return true }
+        if gitDiffShowsOverlay && gitDiffPresentation == .full { return true }
+        return fileManagerShowsOverlay && fileManagerPresentation == .full
     }
 
     /// Rounded Panes: OSC progress runs along the terminal card's straight
@@ -100,19 +147,12 @@ extension MainView {
         guard showTabScopeMenu,
               tabsModel.orderProjection.mode != .flat,
               let title = tabsModel.orderProjection.activeScopeTitle else { return 0 }
-        #if canImport(UIKit)
-        let font = UIFont.systemFont(ofSize: 11, weight: .semibold)
-        return min(170, max(66, ceil((title as NSString).size(withAttributes: [.font: font]).width) + 46))
-        #else
-        return min(170, max(66, CGFloat(title.count * 7) + 46))
-        #endif
+        return tabScopeMenuSize.labelWidth(for: title)
     }
 
     var integratedMinimumDragWidth: CGFloat {
         #if targetEnvironment(macCatalyst)
-        return (usesTitlebarTabs || hideWindowTitleBar)
-            ? Self.catalystWindowDragWidth
-            : 0
+        return topTabBarAttachedToWindow ? Self.catalystWindowDragWidth : 0
         #else
         return 0
         #endif
@@ -135,8 +175,29 @@ extension MainView {
     /// Returns keyboard shortcut string for a tab at the given index
     /// Only returns shortcuts for tabs 1-9 when the setting is enabled
     func keyboardShortcut(for index: Int) -> String? {
-        guard showTabShortcutIndicators, index < 9 else { return nil }
-        return "⌘\(index + 1)"
+        showTabShortcutIndicators ? TabOrderRules.shortcutIndicator(at: index) : nil
+    }
+
+    /// The hidden-tab-bar switch HUD for the selected tab. Passes the
+    /// TabModel, not its title, so title changes don't invalidate MainView.body.
+    @ViewBuilder
+    func tabIndicatorOverlay(compact: Bool, theme: ResolvedTabBarTheme) -> some View {
+        if terminals.indices.contains(selectedTabIndex) {
+            // Position/count/shortcut reflect navigable tabs; hidden tmux
+            // windows are skipped, and grouped mode scopes this to the active group.
+            let visiblePosition = tabsModel.navigationIndex(of: terminals[selectedTabIndex].id)
+                ?? selectedTabIndex
+            TabIndicatorOverlay(
+                tab: terminals[selectedTabIndex],
+                allTabs: terminals,
+                currentIndex: visiblePosition,
+                totalCount: tabsModel.navigationTabs.count,
+                keyboardShortcut: keyboardShortcut(for: visiblePosition),
+                tmuxBadgePalette: TmuxTabBadgePalette(theme: theme),
+                terminalScheme: theme.terminalSurfaceScheme,
+                compact: compact
+            )
+        }
     }
 
     // MARK: - Tab Bar Content
@@ -190,6 +251,7 @@ extension MainView {
             availableWidth: availableWidth,
             style: topTabStyle,
             usesCompactSpacing: usesCompactTabSpacing,
+            position: horizontalTabPosition,
             selectedStyleRawValue: topTabStyleRawValueBinding,
             tabsModel: tabsModel,
             selectedTabIndex: Binding(
@@ -207,18 +269,12 @@ extension MainView {
             tabsLeadingInset: tabsLeadingInset,
             scopeMenuLeadingInset: scopeMenuLeadingInset,
             wigglingTabIds: $wigglingTabIds,
-            tabFrames: $tabFrames,
+            tabFrames: tabFrames,
             onCloseTab: { index in requestUserCloseTab(at: index) },
             onMoveTab: { from, to in moveTab(from: from, to: to) },
             onSelectTab: { index in
-                guard index != selectedTabIndex else { return }
-                if tabBarAnimationsDisabled || UIAccessibility.isReduceMotionEnabled {
-                    selectedTabIndex = index
-                } else {
-                    withAnimation(TabBar.selectionAnimation) {
-                        selectedTabIndex = index
-                    }
-                }
+                guard tabsModel.tabs.indices.contains(index) else { return }
+                applyTabSwitch(toTabID: tabsModel.tabs[index].id)
             },
             keyboardShortcut: { index in keyboardShortcut(for: index) },
             onTabHover: { id, isHovered in

@@ -15,11 +15,13 @@ import Synchronization
 
 nonisolated final class S3Connection: FileConnection {
     let session: S3Session
+    let principal: EditPrincipal
     private let isClosed = Mutex(false)
 
     init(provider: StorageProvider) throws {
         if let problem = provider.validationError { throw StorageError.misconfigured(problem) }
         session = S3Session(provider: provider)
+        principal = EditPrincipal(key: provider.principalIdentity)
     }
 
     var isActive: Bool { !isClosed.withLock { $0 } }
@@ -43,6 +45,37 @@ nonisolated final class S3Connection: FileConnection {
     }
 }
 
+/// Jittered retries, except for 501: servers without tagging or ACLs answer it
+/// permanently, and backing off four times stalls every rewrite for seconds.
+nonisolated struct S3RetryPolicy: RetryPolicy {
+    private let standard = RetryPolicyFactory.jitter().retryPolicy
+
+    func getRetryWaitTime(error: Error, attempt: Int) -> RetryStatus? {
+        if (error as? AWSErrorType)?.context?.responseCode == .notImplemented { return .dontRetry }
+        return standard.getRetryWaitTime(error: error, attempt: attempt)
+    }
+}
+
+/// Reverts Soto `S3Middleware`'s virtual-host rewrite for path-style custom gateways
+/// hosted under `*.amazonaws.com[.cn]` (such as Ceph RGW behind an AWS ALB/NLB).
+/// Installed via `S3.with(middleware:)`, so it runs after `S3Middleware` and before
+/// `SigningMiddleware`.
+nonisolated struct S3PathStyleFixupMiddleware: AWSMiddlewareProtocol {
+    let endpointHost: String
+
+    func handle(
+        _ request: AWSHTTPRequest,
+        context: AWSMiddlewareContext,
+        next: AWSMiddlewareNextHandler
+    ) async throws -> AWSHTTPResponse {
+        var request = request
+        if let fixed = S3KeyLogic.restorePathStyleURL(request.url, endpointHost: endpointHost) {
+            request.url = fixed
+        }
+        return try await next(request, context)
+    }
+}
+
 /// The AWSClient plus one S3 service per region. AWS rejects requests sent to
 /// the wrong region, so each bucket's region is looked up once and cached;
 /// every other provider has a single endpoint.
@@ -52,6 +85,12 @@ actor S3Session {
     nonisolated let defaultService: S3
     private var servicesByBucket: [String: S3] = [:]
     private var servicesByRegion: [String: S3] = [:]
+    /// Learned on the first edit save, so later saves send the spelling that works.
+    private(set) var conditionalPut = S3KeyLogic.ConditionalPut.quoted
+
+    func noteConditionalPut(_ style: S3KeyLogic.ConditionalPut) {
+        conditionalPut = style
+    }
 
     init(provider: StorageProvider) {
         self.provider = provider
@@ -63,7 +102,7 @@ actor S3Session {
                 secretAccessKey: provider.secretAccessKey.trimmingCharacters(in: .whitespacesAndNewlines),
                 sessionToken: provider.sessionToken.isEmpty ? nil : provider.sessionToken
             )
-        client = AWSClient(credentialProvider: credentials, retryPolicy: .jitter())
+        client = AWSClient(credentialProvider: credentials, retryPolicy: .init(retryPolicy: S3RetryPolicy()))
         defaultService = Self.makeService(client: client, provider: provider, region: provider.effectiveRegion)
     }
 
@@ -113,13 +152,13 @@ actor S3Session {
 
     private static func makeService(client: AWSClient, provider: StorageProvider, region: String) -> S3 {
         var options: AWSServiceConfig.Options = []
-        let endpoint = provider.resolvedEndpoint
+        let endpoint = provider.sdkEndpoint
         if endpoint != nil, provider.usesVirtualHost { options.insert(.s3ForceVirtualHost) }
         // Several S3-compatible servers mishandle Expect: 100-continue.
         if !provider.preset.isAWS { options.insert(.s3Disable100Continue) }
         // AWS signs with the bucket's own region; other endpoints may expect a fixed one.
         let signingRegion = endpoint == nil ? region : provider.effectiveSigningRegion
-        return S3(
+        let service = S3(
             client: client,
             region: SotoCore.Region(rawValue: signingRegion),
             endpoint: endpoint,
@@ -127,5 +166,11 @@ actor S3Session {
             timeout: .seconds(600),
             options: options
         )
+        if provider.needsPathStyleEndpointFixup,
+           let endpoint,
+           let host = URL(string: endpoint)?.host?.lowercased() {
+            return service.with(middleware: S3PathStyleFixupMiddleware(endpointHost: host))
+        }
+        return service
     }
 }

@@ -46,8 +46,15 @@ struct MainView: View {
     
     @Environment(\.duoLayout) var duoLayout
     @Environment(\.horizontalSizeClass) var workspaceSizeClass
+    @Setting(Settings.Tabs.duoTerminalWideView) var duoTerminalWideView
     @State var duoTabletopDisabled = false
     @State var duoTabletopAvailable = false
+    /// Flips to replace the Duo rail's tab item; see `noteDuoTabButtonMounted`.
+    @State var duoTabItemGeneration = 0
+    @State var duoTabButtonMounts = 0
+    /// Tab buttons visible and clear of the system items. See `DuoRailProbe`.
+    @State var duoTabButtonsInRail = 0
+    @State var duoRailFit = DuoRailFit()
     @EnvironmentObject var ghosttyApp: Ghostty.App
     @Environment(\.openWindow) var openWindow
     @Environment(\.dismissWindow) var dismissWindow
@@ -66,6 +73,10 @@ struct MainView: View {
     /// True while saved tabs are being restored; a URL open that lands
     /// meanwhile waits so it follows the restored tabs instead of preceding them.
     @State var restorationInFlight = false
+    /// Relays the joined Integrated tab's span to the split views' card rims.
+    @State var integratedTabJoin = IntegratedTabJoin()
+    @State var integratedTabSurface = IntegratedTabSurface()
+    @State var paneCardGaps = PaneCardGaps()
     @State var lifecycleScenePhase: ScenePhase = {
         switch UIApplication.shared.applicationState {
         case .active:
@@ -85,6 +96,8 @@ struct MainView: View {
     /// reads at property granularity, so a title change on one tab no longer
     /// invalidates sibling tabs or the surrounding chrome.
     @State var tabsModel = TabsModel()
+    /// Presenter mode on a connected display or AirPlay receiver.
+    @State var externalDisplay = ExternalDisplayPresentation()
 
     /// Source-compat shim. Most call sites use `terminals[i].xxx` (which works
     /// in-place because `TabModel` is a class) or array-mutating helpers like
@@ -114,12 +127,18 @@ struct MainView: View {
 
     @State var showSettings = false
     @State var showToolbarSettings = false
+    /// The toolbar, and where it was showing, when its settings key was pressed.
+    @State var toolbarSettingsContext = ToolbarContext.terminal
+    @State var toolbarSettingsSurface: ToolbarPreviewSurface?
     @State var settingsDestination: SettingsDestination?
     @State var showConnectionSidebar = false
+    @State var connectionSectionRequest: ConnectionSectionRequest?
     @State var connectionSidebarInitialTab: ConnectionSidebarTab = .lastUsed
     @State var showPasswordPromptSheet = false
     @State var passwordPromptProfile: ConnectionProfile?
     @State var passwordPromptSplitOption: SSHConnectionView.SplitOption = .newTab
+    /// Screen Sharing route the prompt opened for; its password is bound to it.
+    @State var passwordPromptRouteKey: String?
     @State var showKeyResolutionSheet = false
     @State var keyResolutionUnresolvedKeys: [UnresolvedKeyInfo] = []
     @State var keyResolutionConfig: SSHConfig?
@@ -140,6 +159,8 @@ struct MainView: View {
     /// User-requested pane close awaiting confirmation. The UUID preserves the
     /// original target if focus or tab selection changes while the dialog is up.
     @State var pendingClosePaneID: UUID?
+    /// Panes the confirmed close takes along: the rest of a floating group.
+    @State var pendingClosePaneCompanionIDs: [UUID] = []
     /// User-requested tab close awaiting confirmation.
     @State var pendingTabClose: PendingTabClose?
     @State var pendingNewTabRequest: NewTabRequest?
@@ -147,7 +168,7 @@ struct MainView: View {
     @State var muxDetachBanner: MuxDetachBannerState?
     @State var muxDetachBannerDismissTask: Task<Void, Never>?
     @State var unavailableNewTabRequest: NewTabRequest?
-    @State var authenticationRetryRequest: SSHAuthenticationRetryRequest?
+    @State var sshRetryRequest: SSHRetryRequest?
     @State var reconnectConfig: SSHConfig?
     /// Source-compat shim around `tabsModel.draggingTabID`.
     var draggingTab: TerminalTab? {
@@ -164,7 +185,7 @@ struct MainView: View {
     @State var tabHover = TabHoverController()
     /// Live thumbnail card while the pointer rests on a tab (see TabHoverPreviewController).
     @State var tabHoverPreview = TabHoverPreviewController()
-    @State var tabFrames: [UUID: CGRect] = [:]
+    @State var tabFrames = TabFramesStore()
 
     // Namespace for glass effect tab transitions (iOS 26+)
     @Namespace var tabNamespace
@@ -182,9 +203,6 @@ struct MainView: View {
     // YubiKey connection manager for PIN prompt handling
     var yubiKeyConnectionManager = YubiKeyConnectionManager.shared
 
-    // Surfaces the "insert / touch your YubiKey" overlay during SSH auth.
-    var hardwareKeyCoordinator = HardwareKeyActivityCoordinator.shared
-    
     // Theme-Aware UI toggle. Read by the sheet-theme helpers in
     // MainViewSheetTheme.swift; `private` would hide it from extensions
     // in other files.
@@ -205,11 +223,13 @@ struct MainView: View {
 
     // Tab bar visibility
     @Setting(Settings.Tabs.barHidden) var tabBarHidden
+    @Setting(Settings.Tabs.barPosition) var tabBarPosition
     @Setting(Settings.Tabs.showShortcutIndicators) var showTabShortcutIndicators
     @Setting(Settings.Tabs.barAnimationsDisabled) var tabBarAnimationsDisabled
     @Setting(Settings.Tabs.topTabStyle) var topTabStyle
     @Setting(Settings.Tabs.compactPillSpacing) var compactPillTabSpacing
     @Setting(Settings.Tabs.showScopeMenu) var showTabScopeMenu
+    @Setting(Settings.Tabs.scopeMenuSize) var tabScopeMenuSize
 
     /// Raw-value bridge for the shared tab components that still take `Binding<String>`.
     var topTabStyleRawValueBinding: Binding<String> {
@@ -259,16 +279,8 @@ struct MainView: View {
 
     // Credential requests from `rootshell-askpass`, presented one at a time.
     @State var askpassQueue: [RemoteAskpassRequest] = []
-    @State var showAskpassPrompt = false
     
     
-    // Search state change trigger - incremented to force re-render when search opens/closes
-    @State var searchStateVersion: Int = 0
-    @State var composeStateVersion: Int = 0
-    // Restoration state change trigger - incremented to force re-render when restoration state changes
-    // (TerminalView is a class, so @State doesn't observe its @Published properties)
-    @State var restorationVersion: Int = 0
-    @State var sessionDiscoveryVersion: Int = 0
     @State var windowSceneSessionID: String?
     @State var windowSafeAreaInsets: EdgeInsets = EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0)
     // Window-space bottom of the system status bar; 0 while it is hidden.
@@ -297,6 +309,9 @@ struct MainView: View {
     
     // Theme picker overlay state
     @State var showThemePickerOverlay = false
+    /// Latched while the picker is open when the HUD area is too short to fit
+    /// a selectable row (e.g. tabletop mode with bottom tabs), falling back to a sheet.
+    @State var themePickerUsesSheet = false
     @State var showQuickSettingsOverlay = false
     @State var showKeyboardChooser = false
     @State var connectionSheetAwaitsKeyboardChooser = false
@@ -315,6 +330,24 @@ struct MainView: View {
     @State var fileManagerSidebarIsDragging = false
     /// A Files-tab choice waiting for the connection sheet to finish dismissing.
     @State var pendingFileManagerOpen: (endpoint: FileEndpoint, presentation: PanelPresentation?)?
+
+    // Agent inbox panel: shares the trailing docked slot with the file manager.
+    @State var showAgentInbox = false
+    @State var agentInboxPresentation: PanelPresentation = SettingsStore.shared.value(Settings.AgentInbox.presentation)
+    @State var agentInboxSidebarWidth: CGFloat = CGFloat(SettingsStore.shared.value(Settings.AgentInbox.sidebarWidth))
+    @State var agentInboxSidebarIsDragging = false
+    /// Scope, filters, selection and undo, kept while the panel moves between hosts.
+    @State var agentInboxModel = AgentInboxPanelModel()
+
+    // Git diff panel: follows the focused pane. The store is created on first
+    // open and kept while hidden, so reopening shows the last diff at once.
+    @State var showGitDiff = false
+    @State var gitDiffStore: GitDiffStore?
+    @State var gitDiffPresentation: PanelPresentation = SettingsStore.shared.value(Settings.GitDiff.presentation)
+    /// The overlay (and the iPhone presentation) shows only its summary pill.
+    @State var gitDiffCollapsed: Bool = SettingsStore.shared.value(Settings.GitDiff.collapsed)
+    @State var gitDiffSidebarWidth: CGFloat = CGFloat(SettingsStore.shared.value(Settings.GitDiff.sidebarWidth))
+    @State var gitDiffSidebarIsDragging = false
 
     #if !CHINA_BUILD
     // HTTP capture panel: shares the trailing docked slot with the file manager.
@@ -343,6 +376,10 @@ struct MainView: View {
     @State var clipboardManagerKeyboardMode = false
 
     // Vertical tab sidebar state (toggled by the tab-switcher button/shortcut)
+    @State var didInitializeTabSidebar = false
+    // The floating switcher shares showingTabSwitcher but must never overwrite
+    // the window's docked layout during compact width or full-screen VNC.
+    @State var dockedTabSidebarVisible: Bool?
     @State var showingTabSwitcher = false
     @State var tabSidebarCollapsedGateways: Set<UUID> = TabSidebarCollapseStore.load()
     /// When pinned, the sidebar renders as a docked left column that shrinks
@@ -351,16 +388,16 @@ struct MainView: View {
     @Setting(Settings.Sidebar.pinned) var tabSidebarPinned
     /// Draws panes and docked columns as rounded cards; see PaneCardStyle.
     @Setting(Settings.Window.roundedPanes) var roundedPanes
+    @Setting(Settings.Window.showRemotePorts) var showRemotePorts
 
     /// When the floating (non-pinned) sidebar is open, auto-close it after the
     /// user selects a tab. Off by default (sidebar stays open until dismissed).
     /// No effect on phone/visionOS (those always dismiss) or in pinned/docked mode.
     @Setting(Settings.Sidebar.autoHideOnSelect) var tabSidebarAutoHideOnSelect
 
-    /// Mirror of the tab sidebar's control-density setting so the docked
-    /// column's resize floor (`TabSidebarLayout.dockedMinWidth`) widens when the
-    /// user switches to large controls (default: large on phone, compact else).
-    @Setting(Settings.Sidebar.largeControls) var tabSidebarLargeControls
+    /// Mirror of the tab sidebar's text size so the docked column's resize
+    /// floor (`TabSidebarLayout.dockedMinWidth`) widens as the text grows.
+    @Setting(Settings.Sidebar.textSize) var tabSidebarTextSize
 
     /// User-resizable width of the docked (pinned) tab sidebar column. Local
     /// `@State` drives layout live during a divider drag; the value is
@@ -400,6 +437,7 @@ struct MainView: View {
 
     // Connection info sheet state
     @State var connectionInfoToShow: ConnectionInfo?
+    @State var displayPickerPane: VNCPaneView?
     /// tmux session dashboard sheet (opened from a gateway/window tab's
     /// context menu). Carries the gateway's controller.
     @State var tmuxDashboardRequest: TmuxDashboardRequest?
@@ -408,6 +446,7 @@ struct MainView: View {
     // Trzsz transfer (Continuity Handoff) state
     @State var trzszTransferOriginRequest: TrzszTransferOriginRequest?
     @State var trzszTransferIncomingOffer: TrzszTransferReceiver.Offer?
+    @State var pendingTransferOfferAfterDismiss: TrzszTransferReceiver.Offer?
     
     #if !CHINA_BUILD
     // AI Agent state
@@ -448,6 +487,9 @@ struct MainView: View {
         // grow on structural events (tab add/remove, manual selection, sheet
         // visibility, theme picker, keyboard frame).
         LifecycleDebugLogger.shared.bumpBodyEvaluation()
+        // Resolve sheet styling once for this body evaluation and share it
+        // between the docked sidebar and the sheet/overlay modifier chain.
+        let sheetTheme = resolvedSheetTheme()
         let content = DuoWorkspaceGeometry(
             context: effectiveDuoLayout,
             headerHeight: showsHorizontalTabHeader ? TabMetrics.tabBarHeight : 0,
@@ -467,10 +509,11 @@ struct MainView: View {
             // theme and re-extract UIColor RGB components. See
             // `ResolvedTabBarTheme` doc for details.
             let resolvedTheme = resolvedTabBarTheme()
+            let tabRailInsets = showKeyboardChooser ? nil : workspace.tabRailInsets
             ZStack {
                 // Full-bleed backgrounds
                 fullBleedBackground(geometry: geometry, theme: resolvedTheme)
-                windowBackdrop(geometry: geometry, theme: resolvedTheme)
+                windowBackdrop()
 
                 VStack(spacing: 0) {
                     // Top toolbar spacer when tab bar is hidden (Catalyst only)
@@ -482,8 +525,9 @@ struct MainView: View {
                         }
                         .frame(height: TabMetrics.tabBarHeight)
                         .padding(workspace.headerInsets)
+                        .zIndex(externalDisplay.isPresenting ? 1 : 0)
                         .background {
-                            if duoLayout.placesHeaderBesideTopRegions
+                            if workspace.headerSharesTopBand
                                 && topTabStyle.usesStripLayout {
                                 // The controls avoid the camera column, but
                                 // the strip meets the full-width terminal.
@@ -504,7 +548,17 @@ struct MainView: View {
                     GeometryReader { terminalGeometry in
                         // The detach banner also covers the empty state after tmux prunes its tabs.
                         if ghosttyApp.readiness == .ready, !terminals.isEmpty {
-                            terminalAndSidebarContent(geometry: terminalGeometry, theme: resolvedTheme)
+                            terminalAndSidebarContent(
+                                geometry: terminalGeometry,
+                                theme: resolvedTheme,
+                                sheetTheme: sheetTheme,
+                                railInsets: workspace.terminalControlInsets,
+                                duoFrontSafeTop: duoLayout.extendsTerminalToVerticalEdges
+                                    ? max(windowSafeAreaInsets.top, workspace.safeAreaTop)
+                                    : 0
+                            )
+                        } else if restorationInFlight, terminals.isEmpty {
+                            RestoreStatus(title: nil, message: "Restoring tabs…") { EmptyView() }
                         } else if ghosttyApp.readiness == .ready, terminals.isEmpty, !windowClosingAfterTabTransfer {
                             // Empty state - shown when all tabs are closed
                             EmptyStateResponder(
@@ -521,15 +575,32 @@ struct MainView: View {
                             errorView
                         }
                     }
+                    .overlay {
+                        TabCloseEffectOverlay(tabsModel: tabsModel, isExposed: tabExpose.isActive)
+                    }
                     .overlay(alignment: .top) {
                         if ghosttyApp.readiness == .ready {
-                            muxDetachBannerOverlay
+                            muxDetachBannerOverlay.padding(workspace.terminalControlInsets)
                         }
                     }
                     .padding(workspace.terminalInsets)
+                    // The effect overflows into the selected Integrated tab, so
+                    // it paints over a bottom bar as it does over the header.
+                    .zIndex(showsBottomTabBar ? 1 : 0)
+                    if showsBottomTabBar {
+                        bottomTabBar(geometry: geometry, workspace: workspace, resolvedTheme: resolvedTheme)
+                    }
                     Color.clear.frame(height: workspace.lowerReservation)
                 }
                 .background(DuoInputRegionReporter(region: workspace.inputRegion, fold: workspace.fold))
+                .environment(\.terminalTopSafeEdge, terminalExtendsUnderTopSafeArea ? workspace.safeAreaTop : 0)
+                .environment(\.duoRailInsets, workspace.railInsets)
+                .onChange(of: BrowserRailLayout(
+                    pane: workspace.railInsets == .zero ? nil : focusedBrowserPane,
+                    insets: workspace.railInsets
+                ), initial: true) { old, new in
+                    new.apply(replacing: old)
+                }
                 .onChange(of: workspace.tabletopAvailable, initial: true) { _, available in
                     duoTabletopAvailable = available
                     if !available { duoTabletopDisabled = false }
@@ -548,19 +619,20 @@ struct MainView: View {
                         if windowSceneSessionID != newID {
                             windowSceneSessionID = newID
                             TerminalWindowRegistry.updateSceneSessionId(newID, for: windowId)
-                            #if targetEnvironment(macCatalyst)
-                            // The scene link is now resolvable — this is the
-                            // precise event the geometry restore was waiting for.
-                            // Apply once (no-ops if nothing is pending or already
-                            // applied, or if onAppear hasn't stashed yet — in
-                            // which case onAppear's own call will apply it).
                             if newID != nil {
+                                #if targetEnvironment(macCatalyst)
+                                // The scene link is now resolvable — this is the
+                                // precise event the geometry restore was waiting for.
+                                // Apply once (no-ops if nothing is pending or already
+                                // applied, or if onAppear hasn't stashed yet — in
+                                // which case onAppear's own call will apply it).
                                 tryApplyPendingGeometry()
                                 // A URL open targeted at this scene may have
                                 // been deposited before the link resolved.
                                 consumePendingIntentRequests()
+                                #endif
+                                consumePendingModalIntentRequests()
                             }
-                            #endif
                         }
                         if windowSafeAreaInsets.top != newInsets.top ||
                             windowSafeAreaInsets.leading != newInsets.leading ||
@@ -618,6 +690,13 @@ struct MainView: View {
                 )
                 #endif
 
+                #if !targetEnvironment(macCatalyst) && !os(visionOS)
+                if let tabRailInsets {
+                    duoTabRail(geometry: geometry, workspace: workspace,
+                               colorScheme: resolvedTheme.isLight ? .light : .dark)
+                        .padding(tabRailInsets)
+                }
+                #endif
             } // ZStack
 #if targetEnvironment(macCatalyst)
             .overlay(alignment: .top) {
@@ -629,25 +708,17 @@ struct MainView: View {
                 // Pass the TabModel (class reference, structural under Observation),
                 // not the title — keeps the title read inside the overlay's body
                 // so per-tab title mutations don't invalidate MainView.body.
-                if tabIndicator.isShowing && !showsHorizontalTabHeader && !showsDuoSideRail && terminals.indices.contains(selectedTabIndex) {
-                    // Position/count/shortcut reflect navigable tabs; hidden
-                    // tmux windows are skipped, and grouped mode scopes this
-                    // to the active group.
-                    let visiblePosition = tabsModel.navigationIndex(of: terminals[selectedTabIndex].id)
-                        ?? selectedTabIndex
-                    TabIndicatorOverlay(
-                        tab: terminals[selectedTabIndex],
-                        allTabs: terminals,
-                        currentIndex: visiblePosition,
-                        totalCount: tabsModel.navigationTabs.count,
-                        keyboardShortcut: keyboardShortcut(for: visiblePosition),
-                        tmuxBadgePalette: TmuxTabBadgePalette(theme: resolvedTheme)
-                    )
+                if tabIndicator.isShowing && !showsHorizontalTabs && tabRailInsets == nil
+                    && !tabIndicatorUsesPill {
+                    tabIndicatorOverlay(compact: false, theme: resolvedTheme)
                     // Center over the terminal, not the window: the docked
                     // (pinned) tab sidebar consumes the leading edge and the
                     // AI agent sidebar the trailing edge.
                     .padding(.leading, dockedTabSidebarWidth(windowWidth: geometry.size.width))
-                    .padding(.trailing, aiAgentSidebarCurrentWidth() + fileManagerSidebarCurrentWidth + httpCaptureDockedWidth)
+                    .padding(.trailing, aiAgentSidebarCurrentWidth() + fileManagerSidebarCurrentWidth + httpCaptureDockedWidth
+                        + agentInboxSidebarCurrentWidth + gitDiffSidebarCurrentWidth)
+                    // Display only: swipes that start on it must reach the terminal.
+                    .allowsHitTesting(false)
                     .transition(.opacity)
                 }
             }
@@ -659,9 +730,11 @@ struct MainView: View {
                 HealthPopoverOverlay(
                     hover: tabHover,
                     tabsModel: tabsModel,
-                    tabFrames: $tabFrames,
+                    tabFrames: tabFrames,
                     geometryWidth: geometry.size.width,
-                    enabled: sshHealthMonitoringEnabled,
+                    // Only titlebar tabs report frames; a bottom bar would read
+                    // ones left over from the top.
+                    enabled: sshHealthMonitoringEnabled && !showsBottomTabBar,
                     previews: tabHoverPreview
                 )
             }
@@ -672,37 +745,50 @@ struct MainView: View {
         .ignoresSafeArea(.keyboard)
 
         let sceneContent = applySceneModifiers(applyDuoChrome(content))
-        // Resolve sheet styling once for this body evaluation. Without this,
-        // each .themedSheet / sheet-aware modifier inside `applySheetModifiers`
-        // independently re-reads sheet theme + accent + color-scheme — 8+
-        // attachments × 3 properties = 30+ effectiveThemeColors walks per
-        // body. Combined with network-driven body invalidations
-        // (TabsModel.tabs, EffectManager.keyboardStateVersion,
-        // ThemeOverrideManager.tabOverrides), that workload is what
-        // FrontBoard's 10s foreground / 30s background scene-update budget
-        // catches in the 52 0x8BADF00D crash IPS files (varying frames; same
-        // root cause: MainView.body is too expensive).
-        let sheetTheme = resolvedSheetTheme()
         let sheetContent = applyKeyboardChooser(
             applySheetModifiers(sceneContent, sheetTheme: sheetTheme), sheetTheme: sheetTheme)
         let overlayContent = applyOverlayChangeHandlers(sheetContent)
         let alertContent = applyAlertModifiers(overlayContent)
+        let floating = selectedTabFloatingPanes
+        let canChoose = canChooseSelectedPaneToZoom
         return applyLifecycleHandlers(alertContent)
             .iPadVisor(ghosttyApp: ghosttyApp, windowID: windowId, modalPresented: isAnySheetPresented)
-            .focusedSceneValue(\.canChoosePaneToZoom, canChooseSelectedPaneToZoom)
+            .modifier(ExternalDisplayAccessoryModifier(
+                presentation: externalDisplay, tabsModel: tabsModel, windowId: windowId))
+            .focusedSceneValue(\.canToggleSplitZoom, tabsModel.selectedTab?.canTogglePaneZoom)
+            .focusedSceneValue(\.canChoosePaneToZoom, canChoose)
             .focusedSceneValue(\.canChoosePaneToSwap,
-                               canChooseSelectedPaneToZoom && terminals[selectedTabIndex].isTmuxWindow)
+                               canChoose
+                                && (terminals[selectedTabIndex].isTmuxWindow || terminals[selectedTabIndex].isRexWindow))
+            .focusedSceneValue(\.holdsFloatingPanes, floating != nil)
+            .focusedSceneValue(\.canFloatOrDockPane, floating.flatMap { controller in
+                let tab = terminals[selectedTabIndex]
+                return tab.focusedPane.flatMap { controller.floatAction(for: $0, in: tab) }
+            } != nil)
+            .focusedSceneValue(\.minimizesFloatingPanes, floating?.supportsMinimizingFloatingPanes == true)
+            .focusedSceneValue(\.opensFloatingPanes, floating.map {
+                $0.canOpenFloatingPane(in: terminals[selectedTabIndex])
+            } == true)
+    }
+
+    private var selectedTabFloatingPanes: (any FloatingPaneController)? {
+        guard !isAnySheetPresented, terminals.indices.contains(selectedTabIndex) else { return nil }
+        return FloatingPanes.controller(forTab: terminals[selectedTabIndex])
     }
 
     private var canChooseSelectedPaneToZoom: Bool {
         guard !isAnySheetPresented, terminals.indices.contains(selectedTabIndex) else { return false }
         let tab = terminals[selectedTabIndex]
-        guard !tab.paneMove.isPending, tab.splitTree.count > 1 else { return false }
+        guard !tab.paneMove.isPending, tab.focusedTerminal != nil,
+              tab.splitTree.terminalLeaves.count > 1 else { return false }
         if tab.isTmuxWindow {
             return TmuxController.controller(forWindowTab: tab)?.isActive == true
         }
         if let tabID = tab.herdrTabId {
             return HerdrController.controller(forTab: tab)?.canChoosePaneToZoom(tabID: tabID) == true
+        }
+        if tab.isRexWindow {
+            return RexController.controller(forTab: tab)?.isActive == true
         }
         return false
     }

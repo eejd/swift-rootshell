@@ -37,7 +37,8 @@ struct FileManagerLocation: Identifiable {
             .sorted { ($0.lastUsedAt ?? .distantPast) > ($1.lastUsedAt ?? .distantPast) }
         for profile in profiles {
             let host = "\(profile.sshConfig.username)@\(profile.sshConfig.host)"
-            let via = profile.sshConfig.jumpHost.map { String(localized: " via \($0.host)", comment: "File manager location picker: jump host suffix") } ?? ""
+            let jumpHosts = profile.sshConfig.jumpChain.map(\.host).joined(separator: " → ")
+            let via = jumpHosts.isEmpty ? "" : String(localized: " via \(jumpHosts)", comment: "File manager location picker: jump host suffix")
             let transport = profile.connectionProtocol == .trzsz ? " · tssh" : ""
             result.append(FileManagerLocation(
                 id: profile.id.uuidString, endpoint: .profile(profile.id), title: profile.name,
@@ -85,7 +86,7 @@ struct EndpointPickerSheet: View {
         NavigationStack {
             VStack(spacing: 0) {
                 HStack {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    Image(systemName: "magnifyingglass").themedDetail()
                     SidebarSearchField(
                         text: $query,
                         placeholder: String(localized: "Search locations", comment: "File manager location picker placeholder"),
@@ -103,6 +104,7 @@ struct EndpointPickerSheet: View {
                     .frame(height: 24)
                 }
                 .padding(10)
+                .themedSurface(.primary.opacity(0.06))
                 .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 .padding()
 
@@ -115,17 +117,18 @@ struct EndpointPickerSheet: View {
                                     VStack(alignment: .leading, spacing: 2) {
                                         Text(choice.title).foregroundStyle(.primary)
                                         if let detail = choice.detail {
-                                            Text(detail).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                            Text(detail).font(.caption).themedDetail().lineLimit(1)
                                         }
                                     }
                                     Spacer()
                                     if manager.pane(side).endpoint == choice.endpoint {
-                                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                                        Image(systemName: "checkmark").themedForeground(Color.accentColor)
                                     }
                                 }
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .themedSurface(index == cursor ? Color.accentColor.opacity(0.15) : sheetThemeColors?.rowBackground ?? .clear)
                             .listRowBackground(index == cursor ? Color.accentColor.opacity(0.15) : sheetThemeColors?.rowBackground)
                             .id(choice.id)
                         }
@@ -142,7 +145,7 @@ struct EndpointPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel", comment: "Cancel button"), action: onDismiss)
+                    PanelBarButton.close(title: String(localized: "Cancel", comment: "Cancel button"), action: onDismiss)
                 }
             }
             .onChange(of: query) { _, _ in cursor = 0 }
@@ -193,7 +196,7 @@ struct FileNameEntrySheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel", comment: "Cancel button"), action: onCancel)
+                    PanelBarButton.close(title: String(localized: "Cancel", comment: "Cancel button"), action: onCancel)
                         .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -278,7 +281,7 @@ struct FileInfoSheet: View {
                         .themedRow()
                         HStack {
                             Text(String(format: "%04o", mode & 0o7777)).font(.body.monospaced())
-                            Text(FileRowView.permissionsText(mode)).font(.body.monospaced()).foregroundStyle(.secondary)
+                            Text(FileRowView.permissionsText(mode)).font(.body.monospaced()).themedDetail()
                         }
                         .themedRow()
                     }
@@ -289,12 +292,12 @@ struct FileInfoSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Close", comment: "Close button"), action: onDismiss)
+                    PanelBarButton.close(title: String(localized: "Close", comment: "Close button"), action: onDismiss)
                         .keyboardShortcut(.cancelAction)
                 }
                 if entry.permissions != nil {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(String(localized: "Apply", comment: "File info: apply permissions")) {
+                        PanelBarButton.confirm(title: String(localized: "Apply", comment: "File info: apply permissions")) {
                             onApplyPermissions(mode & 0o7777)
                             onDismiss()
                         }
@@ -337,9 +340,9 @@ struct TransferConflictSheet: View {
                     .font(.headline)
                     .fixedSize(horizontal: false, vertical: true)
             } icon: {
-                Image(systemName: "doc.on.doc").foregroundStyle(.orange)
+                Image(systemName: "doc.on.doc").themedForeground(.orange)
             }
-            Text(question.job.title).font(.caption).foregroundStyle(.secondary)
+            Text(question.job.title).font(.caption).themedDetail()
             Toggle(String(localized: "Apply to all conflicts in this transfer", comment: "File transfer conflict option"), isOn: $applyToAll)
             HStack {
                 Button(String(localized: "Stop", comment: "File transfer conflict: cancel the job"), role: .cancel) {
@@ -357,7 +360,7 @@ struct TransferConflictSheet: View {
                 }
                 Button(String(localized: "Replace", comment: "File transfer conflict: overwrite")) { answer(.replace) }
                     .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.readableProminent)
             }
             .buttonStyle(.bordered)
         }
@@ -375,54 +378,117 @@ struct TransferConflictSheet: View {
 
 // MARK: - Shortcuts
 
+/// Every shortcut at a glance: two columns where they fit, one on a phone.
 struct FileManagerShortcutsSheet: View {
     let onDismiss: () -> Void
 
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
+
+    private static let twoColumnMinWidth: CGFloat = 600
+
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(FileManagerShortcut.Group.allCases, id: \.self) { group in
-                    Section(group.title) {
-                        ForEach(FileManagerShortcut.all.filter { $0.group == group }, id: \.command) { shortcut in
-                            HStack {
-                                Text(shortcut.title)
-                                Spacer()
-                                Text(shortcut.glyph)
-                                    .font(.callout.monospaced())
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(.fill.quaternary, in: RoundedRectangle(cornerRadius: 4))
+            GeometryReader { geometry in
+                ScrollView {
+                    Group {
+                        if geometry.size.width >= Self.twoColumnMinWidth {
+                            HStack(alignment: .top, spacing: 36) {
+                                column([.navigate, .view])
+                                column([.select, .transfer, .manage, .queue])
                             }
-                            .themedRow()
+                        } else {
+                            column([.navigate, .select, .transfer, .manage, .view, .queue])
                         }
                     }
-                }
-                Section {
-                    shortcutRow(
-                        String(localized: "Open or close the file manager", comment: "File manager shortcut list"),
-                        glyph: KeybindManager.shared.sequence(for: .toggle_file_manager)?.symbolDescription ?? "—"
-                    )
-                    .themedRow()
+                    .padding(.horizontal, 24)
+                    .padding(.vertical, 16)
                 }
             }
-            .themedList()
+            .background(sheetThemeColors?.background.ignoresSafeArea())
+            .background {
+                // Esc and ⌘/ close what ⌘/ opened; Return is on Done.
+                Group {
+                    Button("", action: onDismiss).keyboardShortcut(.cancelAction)
+                    Button("", action: onDismiss).keyboardShortcut("/", modifiers: .command)
+                }
+                .opacity(0)
+                .accessibilityHidden(true)
+            }
             .navigationTitle(String(localized: "Keyboard Shortcuts", comment: "File manager shortcuts sheet title"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(String(localized: "Done", comment: "Done button"), action: onDismiss)
+                    PanelBarButton.confirm(title: String(localized: "Done", comment: "Done button"), action: onDismiss)
                         .keyboardShortcut(.defaultAction)
                 }
             }
         }
+        .presentationSizing(.page)
     }
 
-    private func shortcutRow(_ title: String, glyph: String) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Text(glyph).font(.callout.monospaced()).foregroundStyle(.secondary)
+    private func column(_ groups: [FileManagerShortcut.Group]) -> some View {
+        VStack(alignment: .leading, spacing: 20) {
+            ForEach(groups, id: \.self) { group in
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(group.title)
+                        .font(.subheadline.weight(.semibold))
+                        .themedForeground(Color.accentColor)
+                        .accessibilityAddTraits(.isHeader)
+                    ForEach(FileManagerShortcut.all.filter { $0.group == group }, id: \.command) { shortcut in
+                        row(shortcut.title, keycaps: shortcut.keycaps, spoken: shortcut.glyph)
+                    }
+                    if group == .view, let sequence = KeybindManager.shared.sequence(for: .toggle_file_manager) {
+                        row(String(localized: "Open or close the file manager", comment: "File manager shortcut list"),
+                            keycaps: [Self.keycaps(sequence.symbolDescription)], spoken: sequence.symbolDescription)
+                    }
+                }
+            }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    /// "⇧⌘U" as a cap per modifier, then the rest.
+    private static func keycaps(_ symbols: String) -> [String] {
+        let modifiers = symbols.prefix { "⌃⌥⇧⌘".contains($0) }
+        let key = String(symbols.dropFirst(modifiers.count))
+        return modifiers.map { String($0) } + (key.isEmpty ? [] : [key])
+    }
+
+    private func row(_ title: String, keycaps: [[String]], spoken: String) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 12)
+            ForEach(Array(keycaps.enumerated()), id: \.offset) { index, caps in
+                if index > 0 {
+                    Text("or", comment: "File manager shortcut list: between two ways to press a shortcut")
+                        .font(.caption)
+                        .themedDetail()
+                }
+                HStack(spacing: 3) {
+                    ForEach(Array(caps.enumerated()), id: \.offset) { _, cap in keycap(cap) }
+                }
+            }
+            .fixedSize()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(title)
+        .accessibilityValue(spoken)
+    }
+
+    private func keycap(_ text: String) -> some View {
+        Text(verbatim: text)
+            .font(.system(size: text.count > 1 ? 12 : 14, weight: .medium))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 6)
+            .frame(minWidth: 25, minHeight: 24)
+            .themedSurface(Color.primary.opacity(0.10))
+            .background(Color.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1)
+            }
     }
 }
 
@@ -437,13 +503,14 @@ struct FileManagerPromptSheet: View {
 
     var body: some View {
         switch request {
-        case .keyboardInteractive(let challenge, let label):
+        case .keyboardInteractive(let challenge, let label, let round):
             KeyboardInteractivePromptView(
                 challenge: challenge,
                 sessionLabel: label,
                 onSubmit: { prompts.respond(.responses($0)) },
                 onCancel: { prompts.respond(.cancelled) }
             )
+            .id(round)
         case .keyResolution(let config, let keys, let profileID):
             KeyResolutionSheet(
                 unresolvedKeys: keys,
@@ -467,11 +534,11 @@ struct FileManagerPromptSheet: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button(String(localized: "Cancel", comment: "Cancel button")) { prompts.respond(.cancelled) }
+                        PanelBarButton.close(title: String(localized: "Cancel", comment: "Cancel button")) { prompts.respond(.cancelled) }
                             .keyboardShortcut(.cancelAction)
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button(String(localized: "Connect", comment: "Password prompt: connect")) { prompts.respond(.password(password)) }
+                        PanelBarButton.confirm(title: String(localized: "Connect", comment: "Password prompt: connect")) { prompts.respond(.password(password)) }
                             .keyboardShortcut(.defaultAction)
                             .disabled(password.isEmpty)
                     }
@@ -495,7 +562,7 @@ struct FileManagerPromptSheet: View {
                     Section {
                         Text(prompt.info.suffix(8).joined(separator: "\n"))
                             .font(.callout)
-                            .foregroundStyle(.secondary)
+                            .themedDetail()
                             .themedRow()
                     }
                 }
@@ -510,7 +577,7 @@ struct FileManagerPromptSheet: View {
                 } footer: {
                     if prompt.isRetry {
                         Text(String(localized: "Incorrect, try again.", comment: "sudo prompt: the previous answer was rejected"))
-                            .foregroundStyle(.red)
+                            .themedForeground(.red)
                     }
                 }
             }
@@ -519,11 +586,11 @@ struct FileManagerPromptSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Cancel", comment: "Cancel button")) { prompts.respond(.cancelled) }
+                    PanelBarButton.close(title: String(localized: "Cancel", comment: "Cancel button")) { prompts.respond(.cancelled) }
                         .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(String(localized: "Authenticate", comment: "sudo prompt: send the answer")) { prompts.respond(.password(password)) }
+                    PanelBarButton.confirm(title: String(localized: "Authenticate", comment: "sudo prompt: send the answer")) { prompts.respond(.password(password)) }
                         .keyboardShortcut(.defaultAction)
                         .disabled(password.isEmpty)
                 }

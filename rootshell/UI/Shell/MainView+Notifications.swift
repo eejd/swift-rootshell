@@ -72,6 +72,28 @@ final class MainViewObserverBag: @unchecked Sendable {
         track(NotificationCenter.default.addObserver(forName: name, object: nil, queue: queue, using: block))
     }
 
+    /// Delivers synchronously when posted on the main thread (eliminating an
+    /// `OperationQueue.main` turn on latency-critical paths like tab switching)
+    /// and hops to main otherwise.
+    func observeOnMainActorSync(
+        _ name: Notification.Name,
+        using block: @escaping @MainActor @Sendable (Notification) -> Void
+    ) {
+        observe(name, queue: nil) { notification in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    block(notification)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        block(notification)
+                    }
+                }
+            }
+        }
+    }
+
     func observeOnMainActor(
         _ name: Notification.Name,
         using block: @escaping @MainActor @Sendable (Notification) -> Void
@@ -91,6 +113,11 @@ extension MainView {
     /// drive the binding-based `SidePanelOverlay` directly, so there is no gate
     /// and no deferred flip — the toggle is instant, like the tab sidebar.
     func requestSettingsPresentation(destination: SettingsDestination? = nil) {
+        #if targetEnvironment(macCatalyst)
+        // The Mac has one Settings window of its own; nothing in this window
+        // is covered, so nothing here needs to yield.
+        SettingsWindowController.shared.show(destination)
+        #else
         if showConnectionSidebar {
             showConnectionSidebar = false
         }
@@ -107,6 +134,7 @@ extension MainView {
             showingTabSwitcher = false
         }
         showSettings = true
+        #endif
     }
 
     func setupNotificationObservers() {
@@ -115,6 +143,7 @@ extension MainView {
         // it without an intervening `onDisappear`). Drain the bag before
         // re-registering so a second call doesn't double up handlers.
         observerBag.removeAll()
+        setupTabTransferObservers()
 
         observerBag.observeOnMainActor(GhosttyCommandRouting.paneCommandNotification) { [self] notification in
             guard self.shouldHandleNotification(notification),
@@ -123,8 +152,8 @@ extension MainView {
                   let pane = self.terminals[self.selectedTabIndex].focusedPane
             else { return }
 
-            if command == .toggleMouseCapture, let vncPane = pane as? VNCPaneView {
-                vncPane.keyboardCapture.toggleCaptureMode()
+            if command == .toggleMouseCapture, let remotePane = pane as? any RemoteScreenPane {
+                remotePane.keyboardCapture.toggleCaptureMode()
                 return
             }
             guard let terminal = pane as? Ghostty.TerminalView else { return }
@@ -164,6 +193,15 @@ extension MainView {
             self.createSplit(direction: splitDirection)
         }
 
+        // Tab ids are unique across windows, so only the owning window acts.
+        setupBrowserObservers()
+
+        observerBag.observeOnMainActor(.newLocalFloatingPane) { [self] notification in
+            guard let tabID = notification.userInfo?[LocalFloatingPanes.tabIDKey] as? UUID,
+                  self.terminals.contains(where: { $0.id == tabID }) else { return }
+            self.createLocalFloatingPane(inTabWithID: tabID)
+        }
+
         observerBag.observeOnMainActor(.navigateSplit) { [self] notification in
             // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
             guard self.shouldHandleNotification(notification) else { return }
@@ -179,7 +217,9 @@ extension MainView {
             self.navigateSplit(direction: focusDirection)
         }
 
-        observerBag.observeOnMainActor(.closeSplit) { [self] notification in
+        // A Rex browser close must finish before the next queued action runs.
+        // Keyboard closes still defer below to get off the key-event stack.
+        observerBag.observeOnMainActorSync(.closeSplit) { [self] notification in
             Ghostty.logger.info("closeSplit notification received by window \(self.windowId)")
             // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
             guard self.shouldHandleNotification(notification) else {
@@ -193,30 +233,53 @@ extension MainView {
             let target = notification.object as? SplitPaneView
             let leaveMux = notification.userInfo?[MuxSessionDetach.leaveMuxSessionUserInfoKey] as? Bool ?? false
             if notification.userInfo?[GhosttyCommandRouting.userInitiatedCloseSplitKey] as? Bool == true {
-                self.requestUserCloseSplit(targeting: target)
+                // Off the key-event stack: the synchronous SwiftUI flush on tab
+                // removal overflows the main-thread stack beneath pressesBegan.
+                // Pin the pane now so a focus change or session end in between
+                // can't redirect the close to another pane.
+                guard let pane = target ?? (self.terminals.indices.contains(self.selectedTabIndex)
+                    ? self.terminals[self.selectedTabIndex].focusedPane : nil) else { return }
+                let companions = notification.userInfo?[GhosttyCommandRouting.closeSplitCompanionsKey]
+                    as? [SplitPaneView] ?? []
+                DispatchQueue.main.async {
+                    guard self.terminals.contains(where: { $0.splitTree.contains { $0 === pane } }) else { return }
+                    self.requestUserCloseSplit(targeting: pane, companions: companions)
+                }
             } else {
                 self.closeSplit(targeting: target, leaveMuxSession: leaveMux)
             }
         }
 
         observerBag.observeOnMainActor(.vncToggleFullScreen) { [self] notification in
-            guard let pane = notification.object as? VNCPaneView else { return }
+            guard let pane = notification.object as? any RemoteScreenPane else { return }
             guard self.shouldHandleNotification(notification) else { return }
             self.toggleVNCFullScreen(for: pane)
         }
 
         observerBag.observeOnMainActor(.vncEnterFullScreen) { [self] notification in
-            guard let pane = notification.object as? VNCPaneView else { return }
+            guard let pane = notification.object as? any RemoteScreenPane else { return }
             guard self.shouldHandleNotification(notification) else { return }
             self.automaticallyEnterVNCFullScreen(for: pane)
         }
 
+        observerBag.observeOnMainActor(.vncShowDisplayPicker) { [self] notification in
+            guard let pane = notification.object as? VNCPaneView,
+                  self.shouldHandleNotification(notification) else { return }
+            self.displayPickerPane = pane
+        }
+
         observerBag.observeOnMainActor(.vncShowConnectionInfo) { [self] notification in
-            guard let pane = notification.object as? VNCPaneView else { return }
+            guard let pane = notification.object as? any RemoteScreenPane else { return }
             guard self.shouldHandleNotification(notification) else { return }
             if let info = pane.connectionInfo {
                 self.connectionInfoToShow = info
             }
+        }
+
+        observerBag.observeOnMainActor(.vncPreDisconnectFailed) { [self] notification in
+            guard let pane = notification.object as? any RemoteScreenPane else { return }
+            guard self.shouldHandleNotification(notification) else { return }
+            self.revealPaneForPreDisconnectFailure(pane)
         }
 
         observerBag.observeOnMainActor(.toggleSplitZoom) { [self] notification in
@@ -241,6 +304,11 @@ extension MainView {
             let host = tab.focusedPane?.enclosingSplitHost
                 ?? tab.splitTree.terminalLeaves.compactMap(\.enclosingSplitHost).first
             host?.showPaneZoomPicker()
+        }
+
+        observerBag.observeOnMainActor(.togglePaneZoom) { [self] notification in
+            guard self.shouldHandleNotification(notification) else { return }
+            self.togglePaneZoom()
         }
 
         observerBag.observeOnMainActor(.choosePaneToSwap) { [self] notification in
@@ -299,18 +367,26 @@ extension MainView {
             #endif
         }
 
-        observerBag.observeOnMainActor(.previousTab) { [self] notification in
+        observerBag.observeOnMainActorSync(.previousTab) { [self] notification in
             // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
             guard self.shouldHandleNotification(notification) else { return }
+            if self.showConnectionSidebar {
+                self.connectionSectionRequest = ConnectionSectionRequest(command: .previous)
+                return
+            }
             if self.routeReservedVNCKeyboardShortcut(from: notification) { return }
-            self.previousTab()
+            self.previousTab(fromKeyboard: true)
         }
 
-        observerBag.observeOnMainActor(.nextTab) { [self] notification in
+        observerBag.observeOnMainActorSync(.nextTab) { [self] notification in
             // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
             guard self.shouldHandleNotification(notification) else { return }
+            if self.showConnectionSidebar {
+                self.connectionSectionRequest = ConnectionSectionRequest(command: .next)
+                return
+            }
             if self.routeReservedVNCKeyboardShortcut(from: notification) { return }
-            self.nextTab()
+            self.nextTab(fromKeyboard: true)
         }
 
         observerBag.observe(.appTabSwipeBegan, queue: nil) { [self] notification in
@@ -339,10 +415,14 @@ extension MainView {
             }
         }
 
-        observerBag.observeOnMainActor(.selectTab) { [self] notification in
+        observerBag.observeOnMainActorSync(.selectTab) { [self] notification in
             // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
             guard self.shouldHandleNotification(notification) else { return }
             guard let tabIndex = notification.userInfo?["tabIndex"] as? Int else { return }
+            if self.showConnectionSidebar {
+                self.connectionSectionRequest = ConnectionSectionRequest(command: .number(tabIndex))
+                return
+            }
             self.selectTab(at: tabIndex)
         }
 
@@ -397,53 +477,52 @@ extension MainView {
             self.scheduleMuxDetachBannerDismiss()
         }
 
+        observerBag.observeOnMainActor(.muxAutoStartDidFallback) { [self] notification in
+            guard let terminal = notification.object as? Ghostty.TerminalView, terminal.windowId == self.windowId,
+                  let type = notification.userInfo?["type"] as? MultiplexerType else { return }
+            self.muxDetachBanner = MuxDetachBannerState(
+                message: String(
+                    localized: "\(type.rawValue) was not found on the remote host. Started a normal shell.",
+                    comment: "Banner when multiplexer auto-start falls back to the user's shell"
+                ),
+                offer: nil
+            )
+            self.scheduleMuxDetachBannerDismiss()
+        }
+
         observerBag.observeOnMainActor(.increaseFontSize) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
+            if let browser = self.focusedBrowserPane { browser.stepZoom(1); return }
             guard terminals.indices.contains(selectedTabIndex),
                   let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
                   focusedTerminal.surface != nil
             else { return }
-            Ghostty.logger.info("Increasing font size for focused terminal")
-            if focusedTerminal.applyTmuxWindowFontSize(delta: 1) { return }
-            focusedTerminal.changeLocalFontSize(delta: 1)
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                focusedTerminal.updatePTYSize()
-            }
+            focusedTerminal.stepFontSize(larger: true)
         }
 
         observerBag.observeOnMainActor(.decreaseFontSize) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
+            if let browser = self.focusedBrowserPane { browser.stepZoom(-1); return }
             guard terminals.indices.contains(selectedTabIndex),
                   let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
                   focusedTerminal.surface != nil
             else { return }
-            Ghostty.logger.info("Decreasing font size for focused terminal")
-            if focusedTerminal.applyTmuxWindowFontSize(delta: -1) { return }
-            focusedTerminal.changeLocalFontSize(delta: -1)
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                focusedTerminal.updatePTYSize()
-            }
+            focusedTerminal.stepFontSize(larger: false)
         }
 
         observerBag.observeOnMainActor(.resetFontSize) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
+            if let browser = self.focusedBrowserPane { browser.setZoom(1); return }
             guard terminals.indices.contains(selectedTabIndex),
                   let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
                   focusedTerminal.surface != nil
             else { return }
-            Ghostty.logger.info("Resetting font size for focused terminal")
-            if focusedTerminal.resetTmuxWindowFontSize() { return }
-            focusedTerminal.resetLocalFontSize()
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                focusedTerminal.updatePTYSize()
-            }
+            focusedTerminal.resetPaneFontSize()
         }
 
         observerBag.observeOnMainActor(.startSearch) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
+            if let browser = self.focusedBrowserPane { browser.presentFind(); return }
             guard terminals.indices.contains(selectedTabIndex),
                   let focusedTerminal = terminals[selectedTabIndex].focusedTerminal
             else { return }
@@ -456,13 +535,21 @@ extension MainView {
             if self.routeReservedVNCKeyboardShortcut(from: notification) { return }
             // Immediate toggle (open AND close), mirroring the tab sidebar's
             // CMD-shift-\: the binding-driven SidePanelOverlay animates either
-            // way, so flip it directly.
+            // way, so flip it directly. The Mac's Settings window never sets
+            // `showSettings`, so there the chord opens it or brings it forward.
             if self.showSettings {
                 self.showSettings = false
             } else {
                 self.requestSettingsPresentation()
             }
         }
+
+        #if targetEnvironment(macCatalyst)
+        observerBag.observeOnMainActorSync(.reopenClosedTab) { [self] notification in
+            guard ClosedLocalTabs.shared.canReopen, self.shouldHandleNotification(notification) else { return }
+            self.reopenClosedTab()
+        }
+        #endif
 
         observerBag.observeOnMainActor(.duplicateTabWithSSH) { [self] notification in
             // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
@@ -586,6 +673,25 @@ extension MainView {
             self.setOverlayOwnsKeyboardForAllTerminals(true)
         }
 
+        observerBag.observeOnMainActor(.toggleAgentInbox) { [self] notification in
+            guard self.shouldHandleNotification(notification) else { return }
+            if !self.showAgentInbox, self.isSheetPresentedBesidesFloatingTabSidebar { return }
+            self.toggleAgentInbox()
+        }
+
+        observerBag.observeOnMainActor(.toggleImageGallery) { [self] notification in
+            // A pane named in the notification is `PaneImageCenter`'s to handle.
+            guard !(notification.object is Ghostty.TerminalView), self.shouldHandleNotification(notification) else { return }
+            self.tabsModel.selectedTab?.focusedTerminal?.toggleImageGallery()
+        }
+
+        observerBag.observeOnMainActor(.toggleGitDiff) { [self] notification in
+            guard self.shouldHandleNotification(notification) else { return }
+            // Another sheet owns the screen; closing the panel is always allowed.
+            if !self.showGitDiff, self.isSheetPresentedBesidesFloatingTabSidebar { return }
+            self.toggleGitDiff()
+        }
+
         observerBag.observeOnMainActor(.toggleFileManager) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
             // Another sheet owns the screen; the manager's own sheets are fine.
@@ -593,11 +699,21 @@ extension MainView {
             self.toggleFileManager()
         }
 
+        observerBag.observeOnMainActor(.revealInFileManager) { [self] notification in
+            guard self.shouldHandleNotification(notification),
+                  let terminal = notification.object as? Ghostty.TerminalView,
+                  let path = notification.userInfo?[Notification.Name.revealInFileManagerPathKey] as? String
+            else { return }
+            if !self.showFileManager, self.isSheetPresentedBesidesFloatingTabSidebar { return }
+            self.revealInFileManager(path, from: terminal)
+        }
+
         // Needs the VPN: not on China builds or the sandboxed Catalyst App Store build.
         #if !CHINA_BUILD && (!targetEnvironment(macCatalyst) || STANDALONE)
         observerBag.observeOnMainActor(.toggleHTTPCapture) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
             if !self.showHTTPCapture, self.isSheetPresentedBesidesFloatingTabSidebar { return }
+            if self.showHTTPCapture, notification.userInfo?[GhosttyCommandRouting.opensOnlyKey] as? Bool == true { return }
             self.toggleHTTPCapture()
         }
         #endif
@@ -641,18 +757,6 @@ extension MainView {
             self.advanceClipboardManagerCycle()
         }
 
-        observerBag.observeOnMainActor(.ghosttySearchStateChanged) { [self] notification in
-            // Handle both UIKeyCommand (with terminal) and SwiftUI Commands (nil object)
-            guard self.shouldHandleNotification(notification) else { return }
-            // Increment version to force SwiftUI re-render
-            self.searchStateVersion += 1
-        }
-
-        observerBag.observeOnMainActor(.ghosttyComposeStateChanged) { [self] notification in
-            guard self.shouldHandleNotification(notification) else { return }
-            self.composeStateVersion += 1
-        }
-
         observerBag.observeOnMainActor(.bellTriggered) { [self] notification in
             guard let terminalView = notification.object as? Ghostty.TerminalView else { return }
 
@@ -681,6 +785,12 @@ extension MainView {
             PushNotificationRouter.bindingsDidChange()
         }
         observerBag.observeOnMainActor(.herdrControlStateDidChange) { _ in
+            PushNotificationRouter.bindingsDidChange()
+        }
+        observerBag.observeOnMainActor(.rexPaneBindingsChanged) { _ in
+            PushNotificationRouter.bindingsDidChange()
+        }
+        observerBag.observeOnMainActor(.rexControllerDidEnd) { _ in
             PushNotificationRouter.bindingsDidChange()
         }
         PushNotificationRouter.bindingsDidChange()
@@ -720,8 +830,8 @@ extension MainView {
                   let pane = self.terminals[self.selectedTabIndex].focusedPane
             else { return }
 
-            if let vncPane = pane as? VNCPaneView {
-                vncPane.toggleBrightnessHUD()
+            if let remotePane = pane as? any RemoteScreenPane {
+                remotePane.toggleBrightnessHUD()
             } else if let terminalView = pane as? Ghostty.TerminalView {
                 terminalView.toggleBrightnessHUD()
             }
@@ -729,6 +839,11 @@ extension MainView {
 
         observerBag.observeOnMainActor(.showToolbarSettings) { [self] notification in
             guard self.shouldHandleNotification(notification) else { return }
+            // Open on the toolbar the key was pressed in, as it was showing there.
+            let source = (notification.object as? any RemoteScreenPane)?.keyboardToolbarContext
+                ?? (notification.object as? KeyboardToolbarView)?.context ?? .terminal
+            self.toolbarSettingsContext = source
+            self.toolbarSettingsSurface = notification.userInfo?[ToolbarPreviewSurface.userInfoKey] as? ToolbarPreviewSurface
             self.showToolbarSettings = true
         }
 
@@ -831,7 +946,7 @@ extension MainView {
     // MARK: - Window Filtering Helper
     
     /// Check if a TerminalView belongs to this window
-    private func belongsToThisWindow(_ pane: SplitPaneView?) -> Bool {
+    func belongsToThisWindow(_ pane: SplitPaneView?) -> Bool {
         guard let pane = pane else { return false }
 
         // Check if the pane exists in any of this window's tabs

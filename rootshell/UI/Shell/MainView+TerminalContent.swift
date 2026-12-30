@@ -6,6 +6,7 @@
 //  Extracted to help compiler type-checking and build parallelization.
 //
 
+import RootshellEffects
 import SwiftUI
 import GhosttyKit
 import os
@@ -19,22 +20,14 @@ extension MainView {
     /// it cannot safely cover a rendered split tree that includes a VNC pane.
     /// A zoomed node is the only node on screen and is therefore evaluated on
     /// its own; an unzoomed mixed tree disables the effect for the whole tab.
+    /// Floating cards are on screen over either, so they count too.
     func tabAllowsTerminalEffects(_ tab: TerminalTab) -> Bool {
-        guard let renderedNode = tab.splitTree.zoomed ?? tab.splitTree.root else {
+        let tree = tab.splitTree
+        guard let renderedNode = tree.zoomed ?? tree.root else {
             return false
         }
-
-        func containsOnlyTerminals(_ node: SplitTree<SplitPaneView>.Node) -> Bool {
-            switch node {
-            case .leaf(let pane):
-                return pane.asTerminal != nil
-            case .split(let split):
-                return containsOnlyTerminals(split.left)
-                    && containsOnlyTerminals(split.right)
-            }
-        }
-
-        return containsOnlyTerminals(renderedNode)
+        let shown = renderedNode.leaves() + tree.floating.flatMap { $0.node.leaves() }
+        return shown.allSatisfy { $0.asTerminal != nil }
     }
 
     /// Whether the single window-wide effect layer may be shown for every tab
@@ -68,138 +61,78 @@ extension MainView {
     }
 
     /// Returns the reconnection overlay if needed for the current focused terminal.
-    /// - Note: The `restorationVersion` check forces SwiftUI to re-evaluate when restoration state changes
-    ///   (TerminalView is a class, so @State doesn't observe its @Published properties)
     @ViewBuilder
     var reconnectionOverlay: some View {
-        // Note: restorationVersion check forces SwiftUI re-evaluation when state changes
-        let _ = restorationVersion
-        if terminals.indices.contains(selectedTabIndex),
-           let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
-           focusedTerminal.showsReconnectionOverlay {
-            ReconnectionOverlayView(
-                state: focusedTerminal.restorationState,
-                connectionConfig: focusedTerminal.connectionConfig,
-                onReconnect: {
-                    if focusedTerminal.isLiveDisconnectionOverlay {
-                        focusedTerminal.isLiveDisconnectionOverlay = false
-                        focusedTerminal.restorationState = .none
-                        focusedTerminal.manualReconnect()
-                    } else {
-                        TerminalRestorationReconnector.retryReconnection(for: focusedTerminal)
-                    }
-                },
-                onEnterPassword: { password in
-                    TerminalRestorationReconnector.handlePasswordEntry(for: focusedTerminal, password: password)
-                },
-                onClose: {
-                    NotificationCenter.default.post(
-                        name: .closeSplit,
-                        object: focusedTerminal,
-                        userInfo: ["windowId": windowId]
-                    )
-                }
-            )
-        }
-    }
-
-    /// Returns the YubiKey "insert / touch your key" overlay when a PIV signing
-    /// operation is waiting on the user. App-global: there is one physical key
-    /// and YubiKeySigner serialises all signing, so it renders over the focused
-    /// terminal regardless of which connection path triggered the sign. FIDO2
-    /// never reaches here — iOS shows its own system sheet for that.
-    @ViewBuilder
-    var hardwareKeyOverlay: some View {
-        // Persistent container so both insertion and removal animate: the
-        // transition only runs when the conditional lives inside a surviving
-        // view carrying an animation scoped to the driving value. The empty
-        // ZStack has no hit-testable content, so it never blocks the terminal.
-        let activity = hardwareKeyCoordinator.activity
-        ZStack {
-            if terminals.indices.contains(selectedTabIndex),
-               terminals[selectedTabIndex].focusedTerminal != nil,
-               let activity {
-                HardwareKeyPromptView(
-                    activity: activity,
-                    onCancel: {
-                        // Abort whichever phase we're in. Phase-aware so we don't
-                        // race the SDK by cancelling a pending connect AND tearing
-                        // down a connection at once (which surfaces "connection in
-                        // use"). The in-flight signWithPIV then throws and auth
-                        // fails cleanly.
-                        YubiKeyConnectionManager.shared.cancelCurrentOperation()
-                        hardwareKeyCoordinator.finishActivity()
-                    }
-                )
-            }
-        }
-        .animation(
-            UIAccessibility.isReduceMotionEnabled
-                ? .easeInOut(duration: 0.2)
-                : .spring(response: 0.38, dampingFraction: 0.8),
-            value: activity
-        )
-        .sensoryFeedback(trigger: activity?.phase) { _, newPhase in
-            // No .failed case: the coordinator never publishes failures (the
-            // session surfaces its own error), so only the touch prompt cues.
-            switch newPhase {
-            case .touchRequired: return .warning
-            default: return nil
-            }
-        }
+        TerminalReconnectionOverlayHost(
+            tabsModel: tabsModel, windowId: windowId, theme: resolvedSheetTheme(),
+            bottomClearanceProvider: overlayBottomClearance, onSSHRetry: handleSSHRetry)
     }
 
     /// Returns the search overlay if the focused terminal has search active.
     @ViewBuilder
-    func searchOverlay(searchStateVersion: Int) -> some View {
-        // Read searchStateVersion to trigger re-render when search state changes
-        let _ = searchStateVersion
-        if terminals.indices.contains(selectedTabIndex),
-           let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
-           let searchState = focusedTerminal.searchState {
-            // Hosted in a UIKit container so a native pan can drag it smoothly;
-            // a SwiftUI DragGesture fights the bar's TextField/buttons for touches.
-            // Dismissal honors the customizable start_search binding by answering the
-            // app's Find menu action (findInTerminal) while the bar is focused; Escape
-            // dismisses via a host UIKeyCommand.
-            DraggableHUDContainer(
-                dismissShortcuts: [.escape],
-                forwardsFindToggle: true,
-                onDismiss: { focusedTerminal.closeSearch() }
-            ) {
-                TerminalSearchOverlay(
-                    searchState: searchState,
-                    onSearch: { focusedTerminal.performSearch($0) },
-                    onNavigate: { focusedTerminal.navigateSearch(direction: $0) },
-                    onClose: { focusedTerminal.closeSearch() }
-                )
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
+    var searchOverlay: some View {
+        TerminalSearchOverlayHost(tabsModel: tabsModel)
     }
 
     /// Returns the theme picker overlay.
     @ViewBuilder
     func themePickerOverlayView(isPresented: Binding<Bool>) -> some View {
         if showThemePickerOverlay {
+            let theme = resolvedSheetTheme()
             // Hosted so glass + keyboard dismissal work on macOS (a plain SwiftUI
             // overlay let .onKeyPress steal the X-button click and got preempted by
-            // the app's Cmd-Shift-T menu shortcut). Draggable by its chrome; the pan
+            // the theme picker menu shortcut). Draggable by its chrome; the pan
             // yields to the theme list's scroll view. Dismissal via host UIKeyCommands.
-            DraggableHUDContainer(
-                dismissShortcuts: [.escape],
-                // Answer the app's toggle_theme_picker menu action while the picker is
-                // focused — that shortcut already honors KeybindManager remaps, and the
-                // terminal (its usual target) isn't reachable from the focused picker.
-                forwardsThemePickerToggle: true,
-                onDismiss: { isPresented.wrappedValue = false }
-            ) {
-                ThemePickerOverlay(
-                    isPresented: isPresented,
-                    windowId: windowId,
-                    currentTabId: terminals.indices.contains(selectedTabIndex) ? terminals[selectedTabIndex].id : nil,
-                    onThemeSelected: handleThemePickerSelection
+            // Measure the HUD's actual global frame against the docked keyboard so
+            // bottom tabs (which already lift this container above the keyboard)
+            // never subtract keyboard height twice. If the remaining height cannot
+            // fit even the ultra-compact bar plus one theme row (e.g. tabletop
+            // mode with bottom tabs), latch the sheet fallback instead.
+            GeometryReader { proxy in
+                let _ = effectManager.keyboardStateVersion
+                let keyboardClearance: CGFloat = (duoTabletopAvailable && !duoTabletopDisabled)
+                    ? 0
+                    : keyboardCoverage(of: proxy.frame(in: .global), window: nil)
+                let available = CGSize(
+                    width: proxy.size.width,
+                    height: max(0, proxy.size.height - keyboardClearance)
                 )
+                let needsSheet = themePickerUsesSheet
+                    || (available.height > 0 && available.height < ThemePickerOverlay.minimumHUDHeight)
+                ZStack {
+                    Color.clear
+                        .allowsHitTesting(false)
+                        .onChange(of: available.height, initial: true) { _, height in
+                            if height > 0, height < ThemePickerOverlay.minimumHUDHeight, !themePickerUsesSheet {
+                                themePickerUsesSheet = true
+                            }
+                        }
+
+                    if !needsSheet, available.height > 0 {
+                        DraggableHUDContainer(
+                            resizing: .themePicker,
+                            dismissShortcuts: [.escape],
+                            // Answer the app's toggle_theme_picker menu action while the picker is
+                            // focused — that shortcut already honors KeybindManager remaps, and the
+                            // terminal (its usual target) isn't reachable from the focused picker.
+                            forwardsThemePickerToggle: true,
+                            onDismiss: { isPresented.wrappedValue = false }
+                        ) {
+                            GeometryReader { geometry in
+                                ThemePickerOverlay(
+                                    style: .hud,
+                                    isPresented: isPresented,
+                                    windowId: windowId,
+                                    currentTabId: terminals.indices.contains(selectedTabIndex) ? terminals[selectedTabIndex].id : nil,
+                                    panelSize: geometry.size,
+                                    onThemeSelected: handleThemePickerSelection
+                                )
+                                .fileManagerTheme(theme)
+                            }
+                        }
+                        .padding(.bottom, keyboardClearance)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -210,6 +143,7 @@ extension MainView {
     @ViewBuilder
     func clipboardManagerOverlayView(isPresented: Binding<Bool>, keyboardMode: Binding<Bool>) -> some View {
         if showClipboardManager && UIDevice.current.userInterfaceIdiom != .phone {
+            let theme = resolvedSheetTheme()
             DraggableHUDContainer(
                 dismissShortcuts: [.escape],
                 // Answer the app's toggle_clipboard_manager menu action while the
@@ -228,6 +162,7 @@ extension MainView {
                     keyboardMode: keyboardMode,
                     pasteHandler: { text in pasteFromClipboardManager(text) }
                 )
+                .fileManagerTheme(theme.themeColors?.labels == nil ? .none : theme)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -266,55 +201,68 @@ extension MainView {
 
     /// Returns the compose overlay if the focused terminal has compose active.
     @ViewBuilder
-    func composeOverlay(composeStateVersion: Int) -> some View {
-        let _ = composeStateVersion
-        if terminals.indices.contains(selectedTabIndex),
-           let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
-           focusedTerminal.showComposeOverlay {
-            TerminalComposeOverlay(
-                initialText: focusedTerminal.composeText,
-                onSend: { text in
-                    focusedTerminal.sendComposedText(text)
-                    // Explicitly clear persisted text so future opens start empty.
-                    // Don't rely on onChange firing before onClose removes the overlay.
-                    focusedTerminal.composeText = ""
-                },
-                onClose: {
-                    // Restore first responder to terminal BEFORE removing overlay
-                    // so the keyboard transitions smoothly without bounce
-                    focusedTerminal.becomeFirstResponder()
-                    focusedTerminal.showComposeOverlay = false
-                    NotificationCenter.default.post(name: .ghosttyComposeStateChanged, object: focusedTerminal)
-                },
-                onTextChanged: { newText in
-                    focusedTerminal.composeText = newText
-                },
-                keyboardAccessory: focusedTerminal.shouldShowKeyboardToolbar ? focusedTerminal.keyboardAccessory : nil,
-                onTextViewCreated: { textView in
-                    focusedTerminal.activeComposeTextView = textView
-                }
-            )
-        }
+    var composeOverlay: some View {
+        TerminalComposeOverlayHost(tabsModel: tabsModel)
     }
 
-    /// The terminal overlays ZStack (search, reconnection, theme picker, compose).
+    /// The terminal overlays ZStack (reconnection, compose, full-size panels).
     @ViewBuilder
     func terminalOverlays() -> some View {
         Group {
-            // Search overlay for focused terminal
-            searchOverlay(searchStateVersion: searchStateVersion)
+            // The editor owns the retry controls while it is open.
+            if sshRetryRequest == nil {
+                reconnectionOverlay
+            }
 
-            // Reconnection overlay for restored sessions
-            reconnectionOverlay
-
-            // YubiKey insert/touch prompt during SSH auth
-            hardwareKeyOverlay
-
-            // tmux -CC window placeholder restored from disk, awaiting reconcile
-            tmuxReconnectingOverlay
+            multiplexerRestoreOverlay
 
             // Detach banner lives on MainView’s content area (not here) so it
             // still shows after tmux -CC prune empties every tab.
+
+            // Full-size panels stand in for the terminal column only
+            fileManagerOverlays(fullSize: true)
+
+            #if !CHINA_BUILD
+            httpCaptureOverlays(fullSize: true)
+            #endif
+
+            agentInboxOverlays(fullSize: true)
+
+            gitDiffOverlays(fullSize: true)
+
+            // Compose text overlay
+            composeOverlay
+
+            // Multiplexer session discovery overlay
+            sessionDiscoveryOverlay
+
+            #if os(visionOS)
+            // Floating button to toggle keyboard toolbar ornament
+            visionOSKeyboardToggle
+            #endif
+        }
+        .themeTint(sheetAccentColor)
+        .optionalColorSchemeEnvironment(sheetColorSchemeForSheets)
+    }
+
+    /// Draggable HUDs. Laid over the docked sidebar and the terminal column so
+    /// they can be dragged across both.
+    @ViewBuilder
+    func floatingHUDOverlays(theme: ResolvedTabBarTheme) -> some View {
+        Group {
+            // The front display's tab-switch pill, under the camera and
+            // clear of where swipes start.
+            if tabIndicatorUsesPill, tabIndicator.isShowing, !showsHorizontalTabs {
+                tabIndicatorOverlay(compact: true, theme: theme)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+
+            // Search overlay for focused terminal
+            searchOverlay
 
             if showQuickSettingsOverlay {
                 QuickSettingsHUD(isPresented: $showQuickSettingsOverlay)
@@ -329,11 +277,16 @@ extension MainView {
             }
 
             // File manager HUD, or the transfer pill while it is hidden
-            fileManagerOverlays()
+            fileManagerOverlays(fullSize: false)
 
             #if !CHINA_BUILD
-            httpCaptureOverlays()
+            httpCaptureOverlays(fullSize: false)
             #endif
+
+            agentInboxOverlays(fullSize: false)
+
+            // Git diff HUD, or its summary pill
+            gitDiffOverlays(fullSize: false)
 
             // Theme picker overlay
             themePickerOverlayView(isPresented: $showThemePickerOverlay)
@@ -356,18 +309,10 @@ extension MainView {
             }
             #endif
 
-            // Compose text overlay
-            composeOverlay(composeStateVersion: composeStateVersion)
-
-            // Multiplexer session discovery overlay
-            sessionDiscoveryOverlay(sessionDiscoveryVersion: sessionDiscoveryVersion)
-
-            #if os(visionOS)
-            // Floating button to toggle keyboard toolbar ornament
-            visionOSKeyboardToggle
-            #endif
+            // YubiKey insert/touch prompt, last so no panel or HUD hides it
+            HardwareKeyPromptOverlay()
         }
-        .tint(sheetAccentColor)
+        .themeTint(sheetAccentColor)
         .optionalColorSchemeEnvironment(sheetColorSchemeForSheets)
     }
 
@@ -393,35 +338,27 @@ extension MainView {
     }
     #endif
 
-    /// Overlay shown when the selected tab is a restored tmux -CC window
-    /// PLACEHOLDER still awaiting its reconcile (the gateway is reattaching the
-    /// live `tmux -CC` over tssh). Disappears automatically when the controller
-    /// adopts the placeholder (`awaitingTmuxReconcile` -> false, fills it with
-    /// live panes) or the resume watchdog removes the tab.
+    /// Keep the surrounding chrome interactive. Password and retry
+    /// prompts take precedence over passive progress for a carrying shell.
     @ViewBuilder
-    var tmuxReconnectingOverlay: some View {
-        if terminals.indices.contains(selectedTabIndex),
-           terminals[selectedTabIndex].awaitingTmuxReconcile {
-            let tab = terminals[selectedTabIndex]
-            if tab.splitTree.isEmpty {
-                tmuxReconnectRecoveryPanel(for: tab)
-            } else {
-                tmuxReconnectStatusPill
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    // Purely informational — never swallow touches. Without this
-                    // the overlay blocks gestures over the terminal area while a
-                    // restored tmux -CC window reconnects.
+    var multiplexerRestoreOverlay: some View {
+        if let tab = tabsModel.selectedTab,
+           tab.focusedTerminal?.state.showsReconnectionOverlay != true {
+            if tab.awaitingTmuxReconcile {
+                RestoreStatus(title: tab.title, message: "Reconnecting tmux…") {
+                    if tab.splitTree.isEmpty {
+                        tmuxReconnectActionButtons(for: tab, gatewayAvailable: tmuxReconnectGatewayTab(for: tab) != nil)
+                    }
+                }
+                .id(tab.id)
+                .allowsHitTesting(tab.splitTree.isEmpty)
+            } else if tabsModel.displayedTabID == nil,
+                      tabsModel.pendingProjection != nil {
+                RestoreStatus(title: tab.title, message: "Restoring session…") { EmptyView() }
+                    .id(tab.id)
                     .allowsHitTesting(false)
             }
         }
-    }
-
-    private var tmuxReconnectStatusPill: some View {
-        tmuxReconnectStatusRow
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: 400)
-            .bannerBackground()
     }
 
     /// Post-detach / already-attached / missing-mux banner. Hosted above both
@@ -456,7 +393,7 @@ extension MainView {
                     Button("Reconnect") {
                         reconnectFromMuxDetachBanner()
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.readableProminent)
                     .controlSize(.small)
                 }
                 Button {
@@ -480,36 +417,6 @@ extension MainView {
             .transition(.move(edge: .top).combined(with: .opacity))
             .animation(.easeInOut(duration: 0.2), value: muxDetachBanner)
         }
-    }
-
-    private var tmuxReconnectStatusRow: some View {
-        HStack(spacing: 8) {
-            ProgressView()
-                .controlSize(.small)
-            Text("Reconnecting tmux…")
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-    }
-
-    private func tmuxReconnectRecoveryPanel(for tab: TabModel) -> some View {
-        let gatewayTab = tmuxReconnectGatewayTab(for: tab)
-        return ZStack {
-            Color.clear
-                .allowsHitTesting(false)
-            VStack(spacing: 12) {
-                tmuxReconnectStatusRow
-                    .frame(maxWidth: 360, maxHeight: nil)
-
-                tmuxReconnectActionButtons(for: tab, gatewayAvailable: gatewayTab != nil)
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .bannerBackground()
-            .frame(maxWidth: 420)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func tmuxReconnectActionButtons(for tab: TabModel, gatewayAvailable: Bool) -> some View {
@@ -631,9 +538,9 @@ extension MainView {
     private func reconnectPlaceholderSwipeAction(for direction: SwipeDirection) -> TmuxReconnectSwipeFallbackView.Action {
         switch SwipeGestureManager.shared.binding(for: direction) {
         case .preset(.nextTab):
-            return .tabNavigation(nextTab)
+            return .tabNavigation({ nextTab() })
         case .preset(.previousTab):
-            return .tabNavigation(previousTab)
+            return .tabNavigation({ previousTab() })
         default:
             // Sequence/custom-key/multiplexer bindings need a live terminal
             // surface to receive bytes. Leave them disabled on empty placeholders
@@ -644,78 +551,30 @@ extension MainView {
 
     /// Returns the session discovery overlay if the focused terminal has discovered sessions.
     @ViewBuilder
-    func sessionDiscoveryOverlay(sessionDiscoveryVersion: Int) -> some View {
-        let _ = sessionDiscoveryVersion
-        if terminals.indices.contains(selectedTabIndex),
-           let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
-           let sessions = focusedTerminal.discoveredSessions,
-           // A manual run keeps the card for an empty result, so it can report back.
-           !sessions.isEmpty || focusedTerminal.sessionDiscoveryIsManual {
-            GeometryReader { geometry in
-                // This overlay shares the terminal's keyboard-ignoring host,
-                // but does not make the terminal's bottom safe-area escape.
-                let _ = effectManager.keyboardStateVersion
-                let bottomClearance = terminalBottomPadding(
-                    geometry: geometry,
-                    keyboardFrame: effectManager.keyboardFrame,
-                    keyboardHeight: effectManager.keyboardHeight,
-                    reservedBottomToolbarHeight: focusedTerminal.reservedKeyboardToolbarHeightAtBottom,
-                    accessoryFrame: focusedTerminal.keyboardAccessoryFrameInScreen,
-                    touchKeyboardFrame: focusedTerminal.dockedTouchKeyboardFrameInScreen,
-                    containerBottomSafeAreaExpansion: 0,
-                    terminalEffectsEnabled: false
-                )
-                SessionPickerOverlay(
-                    sessions: sessions,
-                    sessionTypes: focusedTerminal.discoveredSessionTypes,
-                    selectedIndex: focusedTerminal.sessionSelectionIndex,
-                    // The user invoking the command IS the intent, so skip the
-                    // "you've already typed" confirmation on a manual run.
-                    hasUserTyped: focusedTerminal.hasUserTyped && !focusedTerminal.sessionDiscoveryIsManual,
-                    placeholder: focusedTerminal.sessionDiscoveryPlaceholder,
-                    bottomClearance: bottomClearance,
-                    tmuxAttachMode: Binding(
-                        get: { focusedTerminal.tmuxDiscoveryAttachMode },
-                        set: { newValue in
-                            let resolvedValue = focusedTerminal.allowsTmuxControlDiscoveryAttach
-                                ? newValue
-                                : .regular
-                            focusedTerminal.tmuxDiscoveryAttachMode = resolvedValue
-                            if focusedTerminal.allowsTmuxControlDiscoveryAttach {
-                                TmuxAutoMode.persistedDiscoveryAttachMode = resolvedValue
-                            }
-                            NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: focusedTerminal)
-                        }
-                    ),
-                    allowsTmuxControlAttach: focusedTerminal.allowsTmuxControlDiscoveryAttach,
-                    herdrAttachMode: Binding(
-                        get: { focusedTerminal.herdrDiscoveryAttachMode },
-                        set: { newValue in
-                            let resolvedValue = focusedTerminal.allowsHerdrControlDiscoveryAttach
-                                ? newValue
-                                : .regular
-                            focusedTerminal.herdrDiscoveryAttachMode = resolvedValue
-                            if focusedTerminal.allowsHerdrControlDiscoveryAttach {
-                                HerdrAutoMode.persistedDiscoveryAttachMode = resolvedValue
-                            }
-                            NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: focusedTerminal)
-                        }
-                    ),
-                    allowsHerdrControlAttach: focusedTerminal.allowsHerdrControlDiscoveryAttach,
-                    onSelect: { session in
-                        focusedTerminal.attachToSession(session)
-                    },
-                    onChangeSelection: { index in
-                        focusedTerminal.sessionSelectionIndex = index
-                        NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: focusedTerminal)
-                    },
-                    onDismiss: {
-                        focusedTerminal.dismissSessionDiscovery()
-                        focusedTerminal.becomeFirstResponder()
-                    }
-                )
-            }
-        }
+    var sessionDiscoveryOverlay: some View {
+        TerminalSessionDiscoveryOverlayHost(tabsModel: tabsModel, bottomClearanceProvider: overlayBottomClearance)
+    }
+
+    /// How much of a terminal overlay the docked keyboard and toolbar cover.
+    private func overlayBottomClearance(_ geometry: GeometryProxy, _ focusedTerminal: Ghostty.TerminalView) -> CGFloat {
+        terminalBottomPadding(
+            geometry: geometry,
+            keyboardFrame: effectManager.keyboardFrame,
+            keyboardHeight: effectManager.keyboardHeight,
+            reservedBottomToolbarHeight: focusedTerminal.reservedKeyboardToolbarHeightAtBottom,
+            accessoryFrame: focusedTerminal.keyboardAccessoryFrameInScreen,
+            touchKeyboardFrame: focusedTerminal.dockedTouchKeyboardFrameInScreen,
+            containerBottomSafeAreaExpansion: 0,
+            terminalEffectsEnabled: false
+        )
+    }
+
+    /// Tabs whose split gaps the effect skips: those on screen, unless exposé
+    /// or a full-size panel stands in for them.
+    var effectGapTabIDs: [UUID] {
+        guard roundedPanes, !tabExpose.isActive, !fullPanelHidesTerminal else { return [] }
+        if let swipe = appTabSwipeState { return [swipe.sourceTabID, swipe.targetTabID] }
+        return tabsModel.displayedTabID.map { [$0] } ?? []
     }
 
     /// The effect overlay layer (ocean, CRT, etc.)
@@ -723,20 +582,35 @@ extension MainView {
     func effectOverlay(leadingExtension: CGFloat) -> some View {
         if effectManager.activeEffect != nil,
            visibleContentAllowsTerminalEffects {
+            // The selected Integrated tab is a window onto this same effect,
+            // which reaches through the tab row to draw there.
+            let topExtension = effectTopExtension
+            let bottomExtension = effectBottomExtension
             GeometryReader { geometry in
+                let _ = effectManager.keyboardStateVersion
+                let frame = geometry.frame(in: .global)
+                let effectFrame = CGRect(x: frame.minX - leadingExtension, y: frame.minY - topExtension,
+                                         width: frame.width + leadingExtension,
+                                         height: frame.height + topExtension + bottomExtension)
                 TerminalEffectView()
+                    .environment(\.terminalEffectBottomInset, effectBottomInset(in: effectFrame))
                     // GeometryReader keeps the widened effect out of the
                     // ZStack's layout calculation. The terminal therefore
-                    // retains its exact width while only the effect overflows
-                    // left across the docked sidebar.
-                    .frame(
-                        width: geometry.size.width + leadingExtension,
-                        height: geometry.size.height
-                    )
+                    // retains its exact frame while only the effect overflows
+                    // left across the docked sidebar and into the tab row.
+                    .frame(width: effectFrame.width, height: effectFrame.height)
                     // Rounded Panes: paint only the cards, never the gaps or
                     // the square corners around them
-                    .paneCardEffectClip(roundedPanes, sidebarWidth: leadingExtension)
-                    .offset(x: -leadingExtension)
+                    .modifier(TerminalEffectWindowClip(
+                        roundedPanes: roundedPanes,
+                        sidebarWidth: leadingExtension,
+                        topExtension: topExtension,
+                        bottomExtension: bottomExtension,
+                        origin: effectFrame.origin,
+                        join: topExtension > 0 || bottomExtension > 0 ? integratedTabJoin : nil,
+                        gaps: paneCardGaps,
+                        gapTabIDs: effectGapTabIDs))
+                    .offset(x: -leadingExtension, y: -topExtension)
                     // Use different blend mode for light vs dark themes
                     .blendMode(effectManager.isLightTheme ? .multiply : .plusLighter)
             }
@@ -751,8 +625,21 @@ extension MainView {
             // returning later. The controller flips `isActive` at progress
             // zero on both ends, where changing the stacking order is
             // visually lossless and does not recreate the effect view.
-            .zIndex(tabExpose.isActive ? 2 : 0)
+            // Text Above Effect keeps it beneath every glyph, the exposé's
+            // included; the exposé backdrop moves beneath it instead.
+            .zIndex(tabExpose.isActive && !effectManager.isTextAboveEffectActive ? 2 : 0)
         }
+    }
+
+    /// How far the effect reaches above the terminal to show through the
+    /// selected Integrated tab.
+    var effectTopExtension: CGFloat {
+        integratedTabWindowsEffect && !showsBottomTabBar ? TabMetrics.tabBarHeight : 0
+    }
+
+    /// How far it reaches below the terminal, for a bottom tab bar.
+    var effectBottomExtension: CGFloat {
+        integratedTabWindowsEffect && showsBottomTabBar ? TabMetrics.tabBarHeight : 0
     }
 
     /// Background fill when terminal is inset for ocean effect.
@@ -793,6 +680,43 @@ extension MainView {
         }
     }
 
+    /// How much of an effect drawn in `frame` (global space) the docked
+    /// keyboard and toolbar cover, from the same frames the terminal reserves.
+    func effectBottomInset(in frame: CGRect) -> CGFloat {
+        #if !os(visionOS) && !targetEnvironment(macCatalyst)
+        guard terminals.indices.contains(selectedTabIndex),
+              let pane = terminals[selectedTabIndex].focusedPane,
+              let window = pane.window else { return 0 }
+        // The terminal keeps its layout behind a sheet, but the keys are gone.
+        if KeyboardTracker.shared.isKeyboardHiddenByOverlay(in: window) { return 0 }
+        func localFrame(_ frame: CGRect) -> CGRect {
+            window.convert(frame, from: window.screen.coordinateSpace)
+        }
+        let bounds = window.bounds
+        let keyboard = pane.dockedTouchKeyboardFrameInScreen.map(localFrame)
+            ?? TerminalKeyboardGeometry.includingAccessory(
+                keyboard: localFrame(effectManager.keyboardFrame),
+                accessory: pane.keyboardAccessoryFrameInScreen.map(localFrame),
+                container: bounds)
+        // Docking is judged against the window, not this frame: a floating
+        // keyboard can span a narrow sidebar while the terminal ignores it.
+        let docked = keyboard.maxY >= bounds.maxY - 50
+            && TerminalKeyboardGeometry.overlapHeight(keyboard: keyboard, container: bounds) > 0
+        let keyboardCover = docked
+            ? TerminalKeyboardGeometry.overlapHeight(keyboard: keyboard, container: frame, requireFullWidth: false) : 0
+        // A latched toolbar-only reservation stands on the window's bottom edge.
+        let toolbarHeight = pane.reservedKeyboardToolbarHeightAtBottom
+        let toolbar = CGRect(x: bounds.minX, y: bounds.maxY - toolbarHeight, width: bounds.width, height: toolbarHeight)
+        let toolbarCover = TerminalKeyboardGeometry.overlapHeight(keyboard: toolbar, container: frame, requireFullWidth: false)
+        let cover = max(keyboardCover, toolbarCover)
+        // Keys sliding away with scrollback keep their frame, so take off what they uncover.
+        guard let slide = pane.asTerminal?.keyboardAccessoryController?.keyboardSlide, slide.reservedHeight > 0 else { return cover }
+        return cover * (1 - min(slide.exposedHeight / slide.reservedHeight, 1))
+        #else
+        return effectManager.keyboardOverlapHeight(in: frame)
+        #endif
+    }
+
     /// Calculates bottom padding for a terminal based on effects and keyboard.
     /// - Parameters:
     ///   - geometry: The geometry proxy for the terminal view
@@ -813,9 +737,35 @@ extension MainView {
         containerBottomSafeAreaExpansion: CGFloat,
         terminalEffectsEnabled: Bool
     ) -> CGFloat {
+        terminalBottomPadding(
+            containerFrame: geometry.frame(in: .global),
+            containerSafeAreaBottom: geometry.safeAreaInsets.bottom,
+            keyboardFrame: reportedKeyboardFrame,
+            keyboardHeight: keyboardHeight,
+            reservedBottomToolbarHeight: reservedBottomToolbarHeight,
+            accessoryFrame: accessoryFrame,
+            touchKeyboardFrame: touchKeyboardFrame,
+            containerBottomSafeAreaExpansion: containerBottomSafeAreaExpansion,
+            terminalEffectsEnabled: terminalEffectsEnabled)
+    }
+
+    /// `containerFrame` is in global space. `hostWindow` stands in for the
+    /// focused pane's window when the selected tab has no pane.
+    func terminalBottomPadding(
+        containerFrame: CGRect,
+        containerSafeAreaBottom: CGFloat,
+        keyboardFrame reportedKeyboardFrame: CGRect,
+        keyboardHeight: CGFloat,
+        reservedBottomToolbarHeight: CGFloat,
+        accessoryFrame: CGRect?,
+        touchKeyboardFrame: CGRect?,
+        containerBottomSafeAreaExpansion: CGFloat,
+        terminalEffectsEnabled: Bool,
+        hostWindow: UIWindow? = nil
+    ) -> CGFloat {
         #if !os(visionOS) && !targetEnvironment(macCatalyst)
-        let window = terminals.indices.contains(selectedTabIndex)
-            ? terminals[selectedTabIndex].focusedPane?.window : nil
+        let window = (terminals.indices.contains(selectedTabIndex)
+            ? terminals[selectedTabIndex].focusedPane?.window : nil) ?? hostWindow
         // SwiftUI's global space belongs to this window; notification and
         // accessory frames belong to its screen. Convert on every layout so
         // moved/resized windows and the upper tabletop region stay accurate.
@@ -823,7 +773,6 @@ extension MainView {
             guard let window else { return .zero }
             return window.convert(frame, from: window.screen.coordinateSpace)
         }
-        let containerFrame = geometry.frame(in: .global)
         let accessoryFrame = accessoryFrame.map(localFrame)
         let touchKeyboardFrame = touchKeyboardFrame.map(localFrame)
         // Use the notification's destination throughout the transition. The
@@ -868,7 +817,9 @@ extension MainView {
         let toolbarIntersectsContainer = accessoryFrame.map {
             TerminalKeyboardGeometry.overlapHeight(keyboard: $0, container: containerFrame) > 0
         } ?? window.map {
-            containerFrame.maxY >= $0.bounds.maxY - $0.safeAreaInsets.bottom - 2
+            // Cached insets: a live UIWindow.safeAreaInsets read here asks the
+            // hosting controllers for status-bar preferences, re-entering SwiftUI.
+            containerFrame.maxY >= $0.bounds.maxY - windowSafeAreaInsets.bottom - 2
         } ?? false
         let reservesBottomToolbar = reservedBottomToolbarHeight > 0 && toolbarIntersectsContainer
 
@@ -929,32 +880,35 @@ extension MainView {
 
         #else
         let keyboardFrame = reportedKeyboardFrame
-        let keyboardOffset = effectManager.keyboardOverlapHeight(in: geometry.frame(in: .global), keyboardFrame: keyboardFrame)
+        let keyboardOffset = effectManager.keyboardOverlapHeight(in: containerFrame, keyboardFrame: keyboardFrame)
         let rawKeyboardCoverage = keyboardOffset
         #endif
 
         var padding: CGFloat = 0
-        let hasOcean = terminalEffectsEnabled
+        let reservesOcean = terminalEffectsEnabled
             && effectManager.terminalBottomInsetFraction > 0
 
-        if hasOcean {
+        if reservesOcean {
+            // The ocean is a fraction of the effect's height, which reaches
+            // into the tab row for the Integrated tab.
+            let fraction = effectManager.terminalBottomInsetFraction
+            padding += effectTopExtension * fraction
+            // A bottom row holds the ocean's lowest stretch.
+            padding -= effectBottomExtension * (1 - fraction)
             #if !os(visionOS) && !targetEnvironment(macCatalyst)
             // `hasDockedKeyboard`, not raw `isDocked`: EffectManager calls any
             // full-width bottom-touching region over 100pt docked, which a drawer
             // row plus the reserved strip satisfies on its own.
             if reservesBottomToolbar && !hasDockedKeyboard {
-                // An accessory-only toolbar covers the ocean from the bottom
-                // up, but a single iPhone row can be shorter than the 8% ocean
-                // band. Keep the normal toolbar clearance, then reserve only
-                // the water still exposed above it. Expanded toolbars that
-                // cover the whole band naturally add no separate ocean gap.
-                let oceanHeight = geometry.size.height * effectManager.terminalBottomInsetFraction
-                let uncoveredOceanHeight = max(0, oceanHeight - rawKeyboardCoverage)
+                // Effects fit above an accessory-only toolbar too (see
+                // effectBottomInset), so the ocean band sits on top of it.
+                let toolbarCoverage = keyboardOffset - preservedKeyboardSafeAreaCompensation
+                let visibleHeight = max(0, containerFrame.height - toolbarCoverage)
                 padding += keyboardOffset
-                padding += uncoveredOceanHeight
+                padding += visibleHeight * effectManager.terminalBottomInsetFraction
             } else {
                 // Docked keyboard or no keyboard with ocean: add ocean gap
-                let visibleHeight = max(0, geometry.size.height - rawKeyboardCoverage)
+                let visibleHeight = max(0, containerFrame.height - rawKeyboardCoverage)
                 padding += visibleHeight * effectManager.terminalBottomInsetFraction
                 padding += rawKeyboardCoverage
                 padding += preservedKeyboardSafeAreaCompensation
@@ -962,24 +916,26 @@ extension MainView {
             #else
             // visionOS and Mac Catalyst do not have an undocked software
             // keyboard path, so only the standard ocean inset applies.
-            let visibleHeight = max(0, geometry.size.height - rawKeyboardCoverage)
+            let visibleHeight = max(0, containerFrame.height - rawKeyboardCoverage)
             padding += visibleHeight * effectManager.terminalBottomInsetFraction
             padding += rawKeyboardCoverage
             #endif
+            padding = max(0, padding)
         } else {
             #if os(visionOS)
-            // visionOS needs safe area padding when ocean is off
-            padding += geometry.safeAreaInsets.bottom
+            // visionOS needs safe area padding when the ocean reserves nothing
+            padding += containerSafeAreaBottom
             #endif
-            // Use reduced keyboard offset when no ocean (tighter spacing)
+            // Use reduced keyboard offset with no ocean space (tighter spacing)
             if keyboardOffset > 0 {
                 padding += keyboardOffset
             }
         }
 
         #if os(visionOS)
-        // Add clearance for the keyboard toolbar ornament when visible
-        if showKeyboardToolbar {
+        // Add clearance for the keyboard toolbar ornament when visible; a
+        // bottom tab bar takes it instead.
+        if showKeyboardToolbar && !showsBottomTabBar {
             padding += KeyboardSizes.iPad.toolbar.height
         }
         #endif
@@ -987,14 +943,20 @@ extension MainView {
         return padding
     }
 
+    enum TerminalTabsLayer: Equatable {
+        case content
+        /// Text Above Effect pane backgrounds, laid out exactly like the content.
+        case underlay
+    }
+
     /// The terminal tabs ForEach view.
     @ViewBuilder
-    func terminalTabsView(geometry: GeometryProxy, width: CGFloat) -> some View {
+    func terminalTabsView(geometry: GeometryProxy, width: CGFloat, layer: TerminalTabsLayer = .content) -> some View {
         // Read keyboard state directly to ensure SwiftUI tracks these dependencies
         let keyboardFrame = effectManager.keyboardFrame
         let keyboardHeight = effectManager.keyboardHeight
         let _ = effectManager.keyboardStateVersion // Force re-render on keyboard state changes
-        let _ = checkUniquePaneOwnership()
+        let _ = layer == .content ? checkUniquePaneOwnership() : ()
         // `inner` sits outside the container safe-area escape and `expanded`
         // inside it, so their height difference is the expansion UIKit granted
         // this pass. The escape lets the drawable extend into the home-indicator
@@ -1011,9 +973,15 @@ extension MainView {
                     width: width,
                     keyboardFrame: keyboardFrame,
                     keyboardHeight: keyboardHeight,
-                    containerBottomSafeAreaExpansion: max(0, expanded.size.height - inner.size.height)
+                    // Only the bottom escape; the top one is the surface's top inset.
+                    containerBottomSafeAreaExpansion: max(
+                        0, expanded.frame(in: .global).maxY - inner.frame(in: .global).maxY),
+                    layer: layer
                 )
             }
+            // The top escape lets scrollback fill the band above the grid,
+            // which ghostty_surface_set_top_inset keeps below the safe area.
+            .ignoresSafeArea(.container, edges: terminalExtendsUnderTopSafeArea ? .top : [])
             // A floating keyboard still reports a keyboard region the size of
             // the strip, which would otherwise cancel the escape.
             .ignoresSafeArea([.container, .keyboard], edges: (duoTabletopAvailable && !duoTabletopDisabled) || roundedPanes ? [] : .bottom)
@@ -1031,7 +999,8 @@ extension MainView {
                 width: width,
                 keyboardFrame: keyboardFrame,
                 keyboardHeight: keyboardHeight,
-                containerBottomSafeAreaExpansion: 0
+                containerBottomSafeAreaExpansion: 0,
+                layer: layer
             )
             #endif
         }
@@ -1052,148 +1021,144 @@ extension MainView {
         width: CGFloat,
         keyboardFrame: CGRect,
         keyboardHeight: CGFloat,
-        containerBottomSafeAreaExpansion: CGFloat
+        containerBottomSafeAreaExpansion: CGFloat,
+        layer: TerminalTabsLayer
     ) -> some View {
         // One measurement of the active pane's accessory for this layout pass;
         // existing keyboard notifications already invalidate the shared view.
-        let accessoryFrame = terminals.indices.contains(selectedTabIndex)
-            ? terminals[selectedTabIndex].focusedPane?.keyboardAccessoryFrameInScreen : nil
-        let touchKeyboardFrame = terminals.indices.contains(selectedTabIndex)
-            ? terminals[selectedTabIndex].focusedPane?.dockedTouchKeyboardFrameInScreen : nil
-        let selectedBottomToolbarHeight = terminals.indices.contains(selectedTabIndex)
-            ? (terminals[selectedTabIndex].focusedPane?.reservedKeyboardToolbarHeightAtBottom ?? 0)
-            : 0
+        // Uses `activeKeyboardToolbarPane` so a tab switch doesn't dip to 0
+        // during the frame between `selectedTabID` changing and the incoming
+        // pane acquiring first responder (or while rapid scrubbing settles).
+        #if !os(visionOS) && !targetEnvironment(macCatalyst)
+        let toolbarPane = activeKeyboardToolbarPane
+        let accessoryFrame = toolbarPane?.keyboardAccessoryFrameInScreen
+        let touchKeyboardFrame = toolbarPane?.dockedTouchKeyboardFrameInScreen
+        let selectedBottomToolbarHeight = toolbarPane?.reservedKeyboardToolbarHeightAtBottom ?? 0
+        // Bottom panes can draw through glass or into the area exposed by scrolling.
+        let allowsKeyboardUnderlap = toolbarPane?.allowsKeyboardUnderlap == true
+        #else
+        let accessoryFrame: CGRect? = nil
+        let touchKeyboardFrame: CGRect? = nil
+        let selectedBottomToolbarHeight: CGFloat = 0
+        let allowsKeyboardUnderlap = false
+        #endif
+        // Tabletop holds the toolbar and keyboard in a region below the fold, outside
+        // this container, so the band reaches on to the window's bottom edge. Not across
+        // a bottom tab bar, and only while a docked keyboard fills the region below the
+        // fold: a hardware keyboard's toolbar stays above it.
+        let tabletopUnderlap: CGFloat = {
+            #if !os(visionOS) && !targetEnvironment(macCatalyst)
+            guard allowsKeyboardUnderlap, duoTabletopAvailable, !duoTabletopDisabled, !showsBottomTabBar,
+                  let window = terminals[selectedTabIndex].focusedPane?.window else { return 0 }
+            let bottom = geometry.frame(in: .global).maxY
+            let lowerRegion = CGRect(x: window.bounds.minX, y: bottom + 1,
+                                     width: window.bounds.width, height: max(0, window.bounds.maxY - bottom - 1))
+            func fillsLowerRegion(_ frame: CGRect?) -> Bool {
+                guard let frame, !frame.isNull, !frame.isEmpty else { return false }
+                let local = window.convert(frame, from: window.screen.coordinateSpace)
+                return TerminalKeyboardGeometry.isDocked(keyboard: local, container: window.bounds)
+                    && !local.intersection(lowerRegion).isEmpty
+            }
+            // Drawer rows can make a toolbar-only region pass for a docked keyboard. The
+            // toolbar owns it only when it spans the reported frame, not when it rests
+            // apart below the fold over the system keys.
+            let toolbarOwnsKeyboardRegion: Bool = {
+                guard let accessoryFrame, !keyboardFrame.isNull, !keyboardFrame.isEmpty else { return false }
+                let toolbar = window.convert(accessoryFrame, from: window.screen.coordinateSpace)
+                let keyboard = window.convert(keyboardFrame, from: window.screen.coordinateSpace)
+                return toolbar.minY <= keyboard.minY + 2
+                    && toolbar.maxY >= keyboard.maxY - windowSafeAreaInsets.bottom - 2
+            }()
+            let systemKeyboardFills = !toolbarOwnsKeyboardRegion && fillsLowerRegion(keyboardFrame)
+            return fillsLowerRegion(touchKeyboardFrame) || systemKeyboardFills
+                ? max(0, window.bounds.maxY - bottom) : 0
+            #else
+            return 0
+            #endif
+        }()
+        let containerFrame = geometry.frame(in: .global)
+        let containerSafeAreaBottom = geometry.safeAreaInsets.bottom
+        let layoutSignature = TerminalTabSlotLayoutSignature(
+            containerFrame: containerFrame,
+            containerSafeAreaBottom: containerSafeAreaBottom,
+            keyboardFrame: keyboardFrame,
+            keyboardHeight: keyboardHeight,
+            accessoryFrame: accessoryFrame,
+            touchKeyboardFrame: touchKeyboardFrame,
+            containerBottomSafeAreaExpansion: containerBottomSafeAreaExpansion
+        )
+        // Presenting on an external display: the tabs lay out at its size and
+        // the stage, not each slot, keeps clear of the keyboard and toolbar.
+        let stageWidth = externalDisplay.stageSize?.width
+        let stageBottomInset: CGFloat = stageWidth == nil ? 0 : terminalBottomPadding(
+            containerFrame: containerFrame,
+            containerSafeAreaBottom: containerSafeAreaBottom,
+            keyboardFrame: keyboardFrame,
+            keyboardHeight: keyboardHeight,
+            reservedBottomToolbarHeight: selectedBottomToolbarHeight,
+            accessoryFrame: accessoryFrame,
+            touchKeyboardFrame: touchKeyboardFrame,
+            containerBottomSafeAreaExpansion: containerBottomSafeAreaExpansion,
+            terminalEffectsEnabled: false
+        )
         ZStack {
-            ForEach(Array(terminals.enumerated()), id: \.element.id) { index, tab in
-                if !tab.splitTree.isEmpty {
-                    let terminalEffectsEnabled = tabAllowsTerminalEffects(tab)
-                    let visualMetrics = appTabSwipeVisualMetrics(for: tab.id, width: width)
-                    let liveBottomToolbarHeight = tab.focusedPane?.reservedKeyboardToolbarHeightAtBottom ?? 0
-                    // A herdr tab can be claimed while it is not showing (Take
-                    // Control), and the size claimed is the size it lays out
-                    // at. Its own pane is not first responder, so borrow the
-                    // selected tab's reservation rather than reserving nothing,
-                    // or it claims several rows too tall and reflows twice.
-                    let hiddenBottomToolbarHeight: CGFloat =
-                        (tab.isHerdrWindow || tab.isHerdrGateway) ? selectedBottomToolbarHeight : 0
-                    // During an app-tab swipe both visible tabs must use the
-                    // same reservation. The target is not first responder yet,
-                    // so its live value is otherwise 0 and its viewport appears
-                    // taller beside the toolbar-shortened source tab.
-                    let reservedBottomToolbarHeight: CGFloat = appTabSwipeState?
-                        .reservedBottomToolbarHeight(for: tab.id)
-                        ?? ((index == selectedTabIndex || tab.id == tabsModel.displayedTabID)
-                            ? liveBottomToolbarHeight
-                            : hiddenBottomToolbarHeight)
-                    let bottomPadding = terminalBottomPadding(
-                        geometry: geometry,
-                        keyboardFrame: keyboardFrame,
-                        keyboardHeight: keyboardHeight,
-                        reservedBottomToolbarHeight: reservedBottomToolbarHeight,
-                        accessoryFrame: accessoryFrame,
-                        touchKeyboardFrame: touchKeyboardFrame,
-                        containerBottomSafeAreaExpansion: containerBottomSafeAreaExpansion,
-                        terminalEffectsEnabled: terminalEffectsEnabled
-                    )
-                    TerminalSplitTreeView(
-                        tree: tab.splitTree,
-                        onResize: { node, ratio in
-                            handleSplitResize(tabIndex: index, node: node, ratio: ratio)
-                        },
-                        onMove: { source, destination, zone in
-                            handlePaneMove(tabID: tab.id, source: source, destination: destination, zone: zone)
-                        },
-                        allowsPaneRearrangement: !tab.paneMove.isPending && !isAnySheetPresented
-                            && appTabSwipeState == nil && !tabExpose.isActive
-                            && tabsModel.fullScreenPaneID == nil,
-                        isActive: index == selectedTabIndex,
-                        focusedPane: tab.focusedPane,
-                        terminalEffectsEnabled: terminalEffectsEnabled,
-                        routesFocusedProgressToIntegratedEdge: topTabStyle == .integrated
-                            && showsHorizontalTabHeader
-                    )
-                    // NOTE: the tmux control-mode client size is NOT driven from here.
-                    // A tmux pane is a real ghostty surface, so its grid is recomputed
-                    // in the core (cell/font/inset-aware) on every resize/keyboard/font
-                    // change exactly like a normal surface, and the tmux backend relays
-                    // it; the viewer turns a single-pane window's resize into
-                    // `refresh-client -C`. Driving it from SwiftUI geometry here would
-                    // re-derive the grid in the wrong place and add a round trip.
-                    //
-                    // The id is scoped by tab. `structuralIdentity` alone compares
-                    // leaves by pane OBJECT identity, so two tabs holding the same
-                    // pane (a tmux move-pane before the source tab's layout heals)
-                    // gave sibling ForEach children an equal explicit id and SwiftUI
-                    // trapped in DisplayList.ViewUpdater.ViewCache with "repeated
-                    // view". Combining the stable tab UUID keeps the rebuild-on-
-                    // structure-change behavior the tmux reconcile depends on.
-                    .id(TabSplitTreeIdentity(tabID: tab.id, tree: tab.splitTree.structuralIdentity))
-                    .overlay(alignment: .top) {
-                        if let message = tab.paneMove.errorMessage {
-                            Text(message)
-                                .font(.callout)
-                                .padding(10)
-                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
-                                .padding(8)
-                                .allowsHitTesting(false)
-                                .accessibilityLabel(message)
-                        }
-                    }
-                    // Visibility keys off the lagging displayedTabID (not the
-                    // selection) so a freshly opened tab stays hidden, and the
-                    // previous tab stays on screen, until its renderer has
-                    // presented a first frame. Hit testing and isActive stay on
-                    // the selection: input must reach the new tab immediately.
-                    //
-                    // During an app-tab swipe, visual state deliberately diverges
-                    // from selected/displayed state: source and target are both
-                    // visible so they can slide beside each other, but input stays
-                    // on the current selected/source tab until release commits.
-                    .opacity(visualMetrics.opacity)
-                    .offset(x: visualMetrics.offsetX)
-                    .zIndex(visualMetrics.zIndex)
-                    .allowsHitTesting(index == selectedTabIndex && (appTabSwipeState == nil || tab.id == appTabSwipeState?.sourceTabID))
-                    .padding(.bottom, bottomPadding)
-                    // The safe-area escape moved up to the reader in
-                    // terminalTabsView that measures the expansion it grants.
-                    .transaction {
-                        if appTabSwipeState?.isSettling != true {
-                            $0.animation = nil
-                        }
-                    }
-                    // An animated close would fade a translucent tab over the
-                    // reveal backdrop. Hidden tabs are at opacity 0 anyway.
-                    .transition(.identity)
-                }
+            ForEach(terminals) { tab in
+                TerminalTabSlotView(
+                    tab: tab,
+                    layer: layer,
+                    width: stageWidth ?? width,
+                    appTabSwipeState: appTabSwipeState,
+                    selectedBottomToolbarHeight: selectedBottomToolbarHeight,
+                    allowsKeyboardUnderlap: allowsKeyboardUnderlap,
+                    tabletopUnderlap: stageWidth == nil ? tabletopUnderlap : 0,
+                    roundedPanes: roundedPanes,
+                    showsHorizontalTabs: showsHorizontalTabs,
+                    topTabStyle: topTabStyle,
+                    horizontalTabPosition: horizontalTabPosition,
+                    integratedTabsJoinCards: integratedTabsJoinCards,
+                    integratedTabJoin: integratedTabJoin,
+                    integratedTabSurface: integratedTabSurface,
+                    paneCardGaps: paneCardGaps,
+                    allowsPaneRearrangement: !tab.paneMove.isPending && !isAnySheetPresented
+                        && appTabSwipeState == nil && !tabExpose.isActive
+                        && tabsModel.fullScreenPaneID == nil,
+                    tabAllowsTerminalEffects: tabAllowsTerminalEffects(tab),
+                    layoutSignature: layoutSignature,
+                    presentsExternally: stageWidth != nil,
+                    computeBottomPadding: { reservedHeight, effectsEnabled in
+                        stageWidth != nil ? 0 : terminalBottomPadding(
+                            containerFrame: containerFrame,
+                            containerSafeAreaBottom: containerSafeAreaBottom,
+                            keyboardFrame: keyboardFrame,
+                            keyboardHeight: keyboardHeight,
+                            reservedBottomToolbarHeight: reservedHeight,
+                            accessoryFrame: accessoryFrame,
+                            touchKeyboardFrame: touchKeyboardFrame,
+                            containerBottomSafeAreaExpansion: containerBottomSafeAreaExpansion,
+                            terminalEffectsEnabled: effectsEnabled
+                        )
+                    },
+                    onMove: { source, destination, zone in
+                        handlePaneMove(tabID: tab.id, source: source, destination: destination, zone: zone)
+                    },
+                    tabMove: paneTabMove(for: tab),
+                    onZoom: { pane in
+                        guard tab.isSelectedInWindow else { return }
+                        togglePaneZoom(of: pane)
+                    },
+                    onFocusPane: { pane in focusSwipedPane(pane, in: tab) }
+                )
+                .equatable()
             }
         }
         // App-tab swipe views deliberately travel beyond their own bounds.
         // Clip at the expanded terminal viewport (which already includes the
         // bottom safe-area escape) so they cannot smear beneath the sidebar.
-        .clipped()
-    }
-
-    private func appTabSwipeVisualMetrics(for tabID: UUID, width: CGFloat) -> (opacity: Double, offsetX: CGFloat, zIndex: Double) {
-        guard let state = appTabSwipeState else {
-            return (tabID == tabsModel.displayedTabID ? 1 : 0, 0, tabID == tabsModel.displayedTabID ? 1 : 0)
-        }
-
-        let effectiveWidth = max(max(width, state.width), 1)
-        let translation: CGFloat = switch state.direction {
-        case .left:
-            min(0, max(-effectiveWidth, state.translationX))
-        case .right:
-            max(0, min(effectiveWidth, state.translationX))
-        }
-        let targetEntryOffset = state.direction == .left ? effectiveWidth : -effectiveWidth
-
-        if tabID == state.sourceTabID {
-            return (1, translation, 2)
-        }
-        if tabID == state.targetTabID {
-            return (1, translation + targetEntryOffset, 1)
-        }
-        return (0, 0, 0)
+        // Tabletop's underlap continues below it, past the fold.
+        .modifier(ExternalDisplayStageModifier(
+            presentation: externalDisplay, bottomInset: stageBottomInset,
+            bottomSafeArea: max(containerBottomSafeAreaExpansion, containerSafeAreaBottom),
+            showsControls: layer == .content, tabletopUnderlap: tabletopUnderlap))
     }
 
     /// A pane may be a leaf of exactly one tab's split tree. Two tabs sharing a
@@ -1222,21 +1187,53 @@ extension MainView {
         #endif
     }
 
+    /// A translucent full-size file manager or HTTP capture would show the
+    /// terminal through it. Exposé hides the panels and mirrors the terminal.
+    var fullPanelHidesTerminal: Bool {
+        guard transparencyManager.fullPanelIsTranslucent, !tabExpose.isActive else { return false }
+        #if !CHINA_BUILD
+        if httpCaptureShowsOverlay && httpCapturePresentation == .full { return true }
+        #endif
+        if gitDiffShowsOverlay && gitDiffPresentation == .full { return true }
+        if agentInboxShowsOverlay && agentInboxPresentation == .full { return true }
+        return fileManagerShowsOverlay && fileManagerPresentation == .full
+    }
+
     /// The main terminal content ZStack (terminals + effects + overlays).
     @ViewBuilder
     func terminalContentZStack(
         geometry: GeometryProxy,
         width: CGFloat,
+        railInsets: EdgeInsets,
         effectLeadingExtension: CGFloat
     ) -> some View {
+        let terminalOpacity: Double = fullPanelHidesTerminal ? 0 : 1
+        let textAboveEffect = effectManager.isTextAboveEffectActive
         ZStack {
             terminalBackgroundFill
+                .opacity(terminalOpacity)
             tabRevealBackdropFill
+                .opacity(terminalOpacity)
+            // Text Above Effect: pane backgrounds and the exposé backdrop,
+            // then the effect, then glyph-only terminals and exposé mirrors.
+            if textAboveEffect {
+                terminalTabsView(geometry: geometry, width: width, layer: .underlay)
+                    .opacity(terminalOpacity)
+                    .allowsHitTesting(false)
+                tabExposeBackdropHost(width: width)
+                effectOverlay(leadingExtension: effectLeadingExtension)
+            }
             terminalTabsView(geometry: geometry, width: width)
+                .opacity(terminalOpacity)
             tmuxReconnectingSwipeFallback
-            effectOverlay(leadingExtension: effectLeadingExtension)
+            if !textAboveEffect {
+                effectOverlay(leadingExtension: effectLeadingExtension)
+            }
             terminalOverlays()
                 .modifier(DuoControlClearance())
+                .padding(railInsets)
+                // A see-through exposé backdrop would show them.
+                .opacity(tabExpose.isActive ? 0 : 1)
             if tabTransferDropOverlayVisible {
                 Color.clear
                     .contentShape(Rectangle())
@@ -1292,7 +1289,7 @@ extension MainView {
     /// indicator HUD) that must center over the terminal, not the window.
     func dockedTabSidebarWidth(windowWidth: CGFloat) -> CGFloat {
         guard tabSidebarIsDocked else { return 0 }
-        let dockedMin = TabSidebarLayout.dockedMinWidth(largeControls: tabSidebarLargeControls)
+        let dockedMin = TabSidebarLayout.dockedMinWidth(textSize: tabSidebarTextSize)
         return min(max(tabSidebarDockedWidth, dockedMin), windowWidth * 0.5)
     }
 
@@ -1312,7 +1309,7 @@ extension MainView {
 
     var paneCardsEnterHomeIndicatorStrip: Bool {
         #if os(iOS) && !targetEnvironment(macCatalyst)
-        return roundedPanes && !isPhone
+        return roundedPanes && !isPhone && !showsBottomTabBar
         #else
         return false
         #endif
@@ -1323,18 +1320,32 @@ extension MainView {
         let aiSidebar: CGFloat
         let fileManager: CGFloat
         let httpCapture: CGFloat
+        let agentInbox: CGFloat
+        let gitDiff: CGFloat
         let terminal: CGFloat
     }
 
     /// Column widths for a content row `width` wide, after Rounded Panes' outer
     /// gaps. Shared with the header so it can find the terminal card.
+    /// How far a pill at the foot of the terminal area rises: that area ignores the
+    /// keyboard, so it clears the keyboard or the terminal's toolbar. A bottom tab bar
+    /// already lifts the whole column.
+    func pillKeyboardLift(above terminal: Ghostty.TerminalView?) -> CGFloat {
+        showsBottomTabBar ? 0 : max(effectManager.keyboardHeight, terminal?.reservedKeyboardToolbarHeightAtBottom ?? 0)
+    }
+
     func terminalRowColumns(width: CGFloat) -> TerminalRowColumns {
         let cardGap: CGFloat = roundedPanes ? PaneCardStyle.gap : 0
         let rowWidth = width - cardGap * 2
         let dockedWidth = dockedTabSidebarWidth(windowWidth: width)
         #if !CHINA_BUILD
-        let currentTabId = terminals.indices.contains(selectedTabIndex) ? terminals[selectedTabIndex].id : UUID()
-        let sidebarWidth = shouldShowAISidebar(currentTabId: currentTabId) ? aiAgentSidebarWidth : 0
+        let sidebarWidth: CGFloat = if !aiAgentSidebarVisibleTabs.isEmpty,
+                                       terminals.indices.contains(selectedTabIndex),
+                                       shouldShowAISidebar(currentTabId: terminals[selectedTabIndex].id) {
+            aiAgentSidebarWidth
+        } else {
+            0
+        }
         #else
         let sidebarWidth: CGFloat = 0
         #endif
@@ -1350,29 +1361,46 @@ extension MainView {
         #else
         let httpCaptureWidth: CGFloat = 0
         #endif
+        let agentInboxWidth = agentInboxShowsSidebar
+            ? min(agentInboxSidebarWidth, max(AgentInboxSidebarView.minWidth, rowWidth - dockedWidth - sidebarWidth - 320))
+            : 0
+        let gitDiffWidth = gitDiffShowsSidebar
+            ? min(gitDiffSidebarWidth, max(GitDiffSidebarView.minWidth, rowWidth - dockedWidth - sidebarWidth - 320))
+            : 0
         return TerminalRowColumns(
             docked: dockedWidth,
             aiSidebar: sidebarWidth,
             fileManager: fileManagerWidth,
             httpCapture: httpCaptureWidth,
-            terminal: rowWidth - sidebarWidth - dockedWidth - fileManagerWidth - httpCaptureWidth)
+            agentInbox: agentInboxWidth,
+            gitDiff: gitDiffWidth,
+            terminal: rowWidth - sidebarWidth - dockedWidth - fileManagerWidth - httpCaptureWidth - agentInboxWidth
+                - gitDiffWidth)
     }
 
     /// The complete terminal and AI sidebar content.
     @ViewBuilder
-    func terminalAndSidebarContent(geometry: GeometryProxy, theme: ResolvedTabBarTheme) -> some View {
-        let currentTabId = terminals.indices.contains(selectedTabIndex) ? terminals[selectedTabIndex].id : UUID()
+    func terminalAndSidebarContent(
+        geometry: GeometryProxy,
+        theme: ResolvedTabBarTheme,
+        sheetTheme: ResolvedSheetTheme,
+        railInsets: EdgeInsets,
+        duoFrontSafeTop: CGFloat = 0
+    ) -> some View {
         // Docked (pinned) tab sidebar: a left column that shrinks the terminal.
         // Available on both China and non-China builds.
         let docked = tabSidebarIsDocked
         let dockedWidth = dockedTabSidebarWidth(windowWidth: geometry.size.width)
-        let dockedSidebarTheme: ResolvedSheetTheme? = docked ? resolvedSheetTheme() : nil
+        let dockedSidebarTheme: ResolvedSheetTheme? = docked ? sheetTheme : nil
         // Rounded panes inset the whole row; columns divide what remains.
         let cardGap: CGFloat = roundedPanes ? PaneCardStyle.gap : 0
-        // Floating tabs leave slack under them in the header row, which already
-        // separates the cards, and Integrated tabs join the card below. Ledger
-        // fills the row and keeps the gap.
+        // Floating tabs leave slack beside the cards in the tab row, which
+        // already separates them, and Integrated tabs join the adjacent card.
+        // Ledger fills the row and keeps the gap.
         let cardTopGap: CGFloat = showsHorizontalTabHeader && topTabStyle != .ledger ? 0 : cardGap
+        let cardBottomGap: CGFloat = showsBottomTabBar
+            ? (topTabStyle != .ledger ? 0 : cardGap)
+            : (paneCardsEnterHomeIndicatorStrip || windowSafeAreaInsets.bottom < cardGap ? cardGap : 0)
         // Mac terminals draw their own translucent background, so the backdrop
         // is painted only around the cards (here and between splits), unless
         // the window backdrop shows there instead.
@@ -1385,61 +1413,134 @@ extension MainView {
         #endif
         let columns = terminalRowColumns(width: geometry.size.width)
         #if !CHINA_BUILD
-        let shouldShowSidebar = shouldShowAISidebar(currentTabId: currentTabId)
+        let currentTabId: UUID? = !aiAgentSidebarVisibleTabs.isEmpty && terminals.indices.contains(selectedTabIndex)
+            ? terminals[selectedTabIndex].id
+            : nil
+        let shouldShowSidebar = currentTabId.map { shouldShowAISidebar(currentTabId: $0) } ?? false
         #endif
         let sidebarWidth = columns.aiSidebar
         let fileManagerWidth = columns.fileManager
         let httpCaptureWidth = columns.httpCapture
+        let agentInboxWidth = columns.agentInbox
+        let gitDiffWidth = columns.gitDiff
         let terminalWidth = columns.terminal
+        let portsTerminal = showRemotePorts && terminals.indices.contains(selectedTabIndex)
+            ? terminals[selectedTabIndex].focusedPane?.asTerminal
+            : nil
+        // Otherwise the globe sits under the software keyboard on iPhone and cannot be tapped.
+        let portPillKeyboardLift = pillKeyboardLift(above: portsTerminal)
 
         HStack(spacing: 0) {
             if let dockedSidebarTheme {
-                dockedTabSidebar(geometry: geometry, theme: dockedSidebarTheme)
-                    .frame(width: dockedWidth)
-                    .transition(.move(edge: .leading))
-                    // Paint the docked column above the terminal content so an
-                    // effect spanning in from the terminal stays behind its
-                    // controls and resize divider.
-                    .zIndex(1)
+                let windowWidth = geometry.size.width
+                DockedTabSidebar {
+                    dockedTabSidebar(windowWidth: windowWidth, theme: dockedSidebarTheme)
+                }
+                .frame(width: dockedWidth)
+                .transition(.move(edge: .leading))
+                // Paint the docked column above the terminal content so an
+                // effect spanning in from the terminal stays behind its
+                // controls and resize divider.
+                .zIndex(1)
             }
 
             terminalContentZStack(
                 geometry: geometry,
                 width: terminalWidth,
+                railInsets: railInsets,
                 effectLeadingExtension: backgroundEffectIncludesPinnedSidebar
                     && backgroundSidebarEffectID == BackgroundEffectSelection.followTerminalID
                     ? dockedWidth
                     : 0
             )
+            .overlay(alignment: .bottomTrailing) {
+                if showRemotePorts, let portsTerminal {
+                    ListeningPortsPill(
+                        terminal: portsTerminal,
+                        onOpen: { preview in
+                            openPortPreview(preview)
+                        },
+                        // Leave room for the pill's own 12 pt side padding so a
+                        // long chip row scrolls instead of leaving the column.
+                        maxWidth: max(120, terminalWidth - railInsets.leading - railInsets.trailing - 24)
+                    )
+                    // Expanded/busy state belongs to one pane.
+                    .id(portsTerminal.uuid)
+                    .padding(.bottom, portPillKeyboardLift)
+                    .padding(railInsets)
+                    .opacity(tabExpose.isActive ? 0 : 1)
+                }
+            }
+            #if !targetEnvironment(macCatalyst) && !os(visionOS)
+            .overlay(alignment: .bottom) {
+                KeyboardPinHintHost(tabsModel: tabsModel)
+                    .modifier(trailingPanelBottomClearance(geometry))
+                    .padding(railInsets)
+                    .opacity(tabExpose.isActive ? 0 : 1)
+                    .themeTint(sheetAccentColor)
+                    .optionalColorSchemeEnvironment(sheetColorSchemeForSheets)
+            }
+            #endif
 
-            fileManagerSidebarColumn(width: fileManagerWidth, totalWidth: geometry.size.width)
+            // The row ignores the keyboard; touch controls at a column's foot must clear it.
+            fileManagerSidebarColumn(width: fileManagerWidth, totalWidth: geometry.size.width,
+                                     bottomClearance: fileManagerWidth > 0 ? trailingPanelBottomClearance(geometry) : .init())
+
+            agentInboxSidebarColumn(width: agentInboxWidth, totalWidth: geometry.size.width,
+                                    bottomClearance: agentInboxWidth > 0 ? trailingPanelBottomClearance(geometry) : .init())
+
+            gitDiffSidebarColumn(width: gitDiffWidth, totalWidth: geometry.size.width,
+                                 bottomClearance: gitDiffWidth > 0 ? trailingPanelBottomClearance(geometry) : .init())
 
             #if !CHINA_BUILD
             httpCaptureSidebarColumn(width: httpCaptureWidth, totalWidth: geometry.size.width)
 
-            if shouldShowSidebar, let session = aiAgentSessions[currentTabId] {
-                aiSidebarView(currentTabId: currentTabId, session: session, sidebarWidth: sidebarWidth, totalWidth: geometry.size.width)
+            if shouldShowSidebar, let currentTabId, let session = aiAgentSessions[currentTabId] {
+                aiSidebarView(currentTabId: currentTabId, session: session, sidebarWidth: sidebarWidth, totalWidth: geometry.size.width,
+                              bottomClearance: trailingPanelBottomClearance(geometry))
             }
             #endif
+        }
+        // Above the docked column's zIndex, so HUDs can float over the sidebar.
+        .overlay(alignment: .leading) {
+            floatingHUDOverlays(theme: theme)
+                .modifier(DuoControlClearance())
+                // On Duo's front display in Side Rail mode the terminal canvas
+                // extends to the vertical screen edges, stripping safe area
+                // insets; keep floating HUDs clear of the rounded display corners.
+                .padding(railInsets)
+                .padding(.top, duoFrontSafeTop)
+                .padding(.bottom, duoLayout.extendsTerminalToVerticalEdges ? windowSafeAreaInsets.bottom : 0)
+                // Exposé covers the terminal, and with it these HUDs.
+                .opacity(tabExpose.isActive ? 0 : 1)
+                .frame(width: dockedWidth + terminalWidth)
+                .ignoresSafeArea(.keyboard, edges: duoTabletopAvailable && !duoTabletopDisabled ? [] : .all)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         // The sidebar fill sits below its controls. Linked effects span in from
         // the terminal; independently selected effects draw inside this column.
         .background(alignment: .leading) {
             if let dockedSidebarTheme {
+                let dockedSidebarSurface = dockedSidebarTheme.themeColors?.background ?? Color(uiColor: .systemBackground)
                 dockedTabSidebarBackground(theme: dockedSidebarTheme)
                     .overlay {
                         if backgroundSidebarEffectID != BackgroundEffectSelection.followTerminalID,
                            let effect = effectManager.effect(withId: backgroundSidebarEffectID) {
-                            effect.createEffectView()
-                                .id(effect.id)
-                                .blendMode(effectManager.isLightTheme ? .multiply : .plusLighter)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
+                            GeometryReader { proxy in
+                                let _ = effectManager.keyboardStateVersion
+                                effect.createEffectView()
+                                    .environment(\.terminalEffectBottomInset, effectBottomInset(in: proxy.frame(in: .global)))
+                            }
+                            .id(effect.id)
+                            .blendMode(effectManager.isLightTheme ? .multiply : .plusLighter)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
                         }
                     }
                     .frame(width: dockedWidth - cardGap)
                     .clipShape(PaneCardStyle.shape(rounded: roundedPanes))
+                    .paneCardDepth(roundedPanes, shape: PaneCardStyle.shape(rounded: true),
+                                   palette: IntegratedTabEdgePalette(cardSurface: dockedSidebarSurface))
                     // Keyboard too: a floating keyboard's strip-sized region
                     // would stop the fill short of the bottom edge.
                     .ignoresSafeArea([.container, .keyboard], edges: roundedPanes ? [] : .bottom)
@@ -1448,13 +1549,11 @@ extension MainView {
         // iPad cards run into the home-indicator strip (the surface inset keeps
         // the grid above it). iPhone display corners would clip them there, so
         // its cards stop at the strip, which already separates the bottom edge.
-        .padding(EdgeInsets(top: cardTopGap, leading: cardGap,
-                            bottom: paneCardsEnterHomeIndicatorStrip || windowSafeAreaInsets.bottom < cardGap ? cardGap : 0,
-                            trailing: cardGap))
+        .padding(EdgeInsets(top: cardTopGap, leading: cardGap, bottom: cardBottomGap, trailing: cardGap))
         .background {
             if let cardBackdrop {
                 GeometryReader { proxy in
-                    let height = max(0, proxy.size.height - cardTopGap - cardGap)
+                    let height = max(0, proxy.size.height - cardTopGap - cardBottomGap)
                     PaneCardBackdropShape(holes: [
                         .init(rect: CGRect(x: cardGap, y: cardTopGap, width: max(0, dockedWidth - cardGap), height: height),
                               cornerRadius: PaneCardStyle.cornerRadius),
@@ -1467,6 +1566,9 @@ extension MainView {
             }
         }
         .environment(\.paneCardBackdrop, cardBackdrop)
+        .environment(\.paneCardRimPalette, theme.integratedEdgePalette)
+        .environment(\.floatingPaneTheme, FloatingPaneTheme(
+            theme: theme, style: topTabStyle, strip: tabBarChromeBackground(theme)))
         // Keyboard too: a floating keyboard reports a strip-sized keyboard
         // region that would lift the cards out of the strip.
         .ignoresSafeArea([.container, .keyboard], edges: paneCardsEnterHomeIndicatorStrip ? .bottom : [])
@@ -1476,6 +1578,8 @@ extension MainView {
         // CHINA gate — the docked path ships on China builds too.
         .animation(tabSidebarIsDragging ? .none : .interactiveSpring(), value: dockedWidth)
         .animation(fileManagerSidebarIsDragging ? .none : .spring(response: 0.3, dampingFraction: 0.85), value: fileManagerWidth)
+        .animation(agentInboxSidebarIsDragging ? .none : .spring(response: 0.3, dampingFraction: 0.85), value: agentInboxWidth)
+        .animation(gitDiffSidebarIsDragging ? .none : .spring(response: 0.3, dampingFraction: 0.85), value: gitDiffWidth)
         #if !CHINA_BUILD
         .animation(httpCaptureSidebarIsDragging ? .none : .spring(response: 0.3, dampingFraction: 0.85), value: httpCaptureWidth)
         .animation(
@@ -1489,22 +1593,35 @@ extension MainView {
         #endif
     }
 
+    // Build the column in its own body after the GeometryReader and terminal
+    // row builders have unwound. Their large intermediate views otherwise
+    // share the stack with sidebar construction during a tab close.
+    private struct DockedTabSidebar<Content: View>: View {
+        let content: () -> Content
+
+        var body: some View { content() }
+    }
+
     /// The pinned tab sidebar rendered inline as a docked left column (square
     /// edges + trailing separator). Reuses the same `VerticalTabSidebar`
     /// content the floating overlay hosts. On Mac Catalyst the user can opt
     /// into matching the terminal window's background opacity.
     @ViewBuilder
     private func dockedTabSidebar(
-        geometry: GeometryProxy,
+        windowWidth: CGFloat,
         theme: ResolvedSheetTheme
     ) -> some View {
         HStack(spacing: 0) {
             verticalTabSidebarContent(
                 sheetTheme: theme,
                 isDocked: true,
-                dockedBottomClearance: dockedSidebarBottomClearance()
+                dockedBottomClearance: DockedClearance { dockedSidebarBottomClearance() }
             )
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                // Zero minimum and a clip, so content wider than the column
+                // (a half-window cap can undercut the floor) is cut off at the
+                // divider and never pushes it under the terminal.
+                .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+                .clipped()
                 .paneCardClip(roundedPanes)
 
             // Resize divider on the column's trailing edge (drag right widens).
@@ -1515,8 +1632,8 @@ extension MainView {
                 side: .left,
                 width: $tabSidebarDockedWidth,
                 isDragging: $tabSidebarIsDragging,
-                minWidth: TabSidebarLayout.dockedMinWidth(largeControls: tabSidebarLargeControls),
-                maxWidth: geometry.size.width * 0.5,
+                minWidth: TabSidebarLayout.dockedMinWidth(textSize: tabSidebarTextSize),
+                maxWidth: windowWidth * 0.5,
                 defaultWidth: TabSidebarLayout.defaultWidth,
                 cardGap: roundedPanes ? PaneCardStyle.gap : nil,
                 // The parent supplies the fill below the effect. Keeping the
@@ -1533,7 +1650,7 @@ extension MainView {
         // glyphs use the explicit `accentTint`, since `.tint` doesn't reach
         // `Color.accentColor` inside its hosting controller — see
         // VerticalTabSidebar.accentTint. `nil` = no override.
-        .tint(theme.accentColor)
+        .themeTint(theme.accentColor)
         // Match the floating panel (TabSidebarPresentation): without this the
         // docked column's `.primary`/`.secondary` content follows the *device*
         // appearance, rendering black-on-dark (unreadable) under a dark theme
@@ -1545,13 +1662,47 @@ extension MainView {
     /// canvas. Kept separate from `dockedTabSidebar` so the effect can composite
     /// over the fill while tab rows and controls remain crisp above it.
     private func dockedTabSidebarBackground(theme: ResolvedSheetTheme) -> Color {
-        let background = theme.themeColors?.background ?? Color(uiColor: .systemBackground)
-        return background.opacity(
-            transparencyManager.pinnedSidebarTransparencyEnabled
-                ? transparencyManager.effectiveBackgroundOpacity
-                : 1.0
-        )
+        let opaque = theme.themeColors?.background ?? Color(uiColor: .systemBackground)
+        guard transparencyManager.pinnedSidebarTransparencyEnabled else { return opaque }
+        return (theme.translucentBackground ?? opaque).opacity(transparencyManager.effectiveBackgroundOpacity)
     }
+
+    #if !os(visionOS) && !targetEnvironment(macCatalyst)
+    /// The pane currently owning this window's bottom keyboard/toolbar.
+    ///
+    /// During a tab switch, `MainView.body` evaluates as soon as `selectedTabID`
+    /// changes — before `handleSelectedTabChange` transfers first responder to
+    /// the incoming tab (and throughout rapid key-repeat scrubbing). Asking only
+    /// `terminals[selectedTabIndex].focusedPane` during that window reads `0`
+    /// from the not-yet-focused incoming pane, causing `dockedBottomClearance`
+    /// (and the pinned sidebar's usage footer) to dip to `0` and bounce back up
+    /// on the next turn. Falling back to the outgoing first-responder pane
+    /// bridges the handoff seamlessly with zero clearance dip.
+    private var activeKeyboardToolbarPane: SplitPaneView? {
+        let selectedPane = terminals.indices.contains(selectedTabIndex)
+            ? terminals[selectedTabIndex].focusedPane
+            : nil
+        if let selectedPane,
+           selectedPane.isFirstResponder
+            || selectedPane.reservedKeyboardToolbarHeightAtBottom > 0
+            || selectedPane.dockedTouchKeyboardFrameInScreen != nil {
+            return selectedPane
+        }
+        if let displayedID = tabsModel.displayedTabID,
+           let displayedPane = tabsModel.tab(withID: displayedID)?.focusedPane,
+           displayedPane.isFirstResponder
+            || displayedPane.reservedKeyboardToolbarHeightAtBottom > 0
+            || displayedPane.dockedTouchKeyboardFrameInScreen != nil {
+            return displayedPane
+        }
+        for tab in terminals {
+            if let pane = tab.focusedPane, pane.isFirstResponder {
+                return pane
+            }
+        }
+        return selectedPane
+    }
+    #endif
 
     /// Bottom clearance for the docked tab sidebar's content so it stays
     /// clear of whatever occupies the window's bottom edge. Two cases,
@@ -1565,11 +1716,14 @@ extension MainView {
     ///   above (the safe area, or the card gap with rounded panes).
     /// - Otherwise, the keyboard toolbar docked at the bottom edge (hardware
     ///   keyboard, toolbar-only mode, or a floating software keyboard):
-    ///   clearance is the focused pane's toolbar reservation.
+    ///   clearance is the active toolbar-owning pane's reservation.
     ///
     /// The sidebar applies `.ignoresSafeArea(.keyboard)`, so SwiftUI's own
     /// avoidance never double-applies; this value is the only bottom inset.
-    private func dockedSidebarBottomClearance() -> CGFloat {
+    ///
+    /// `columnBottom` (window space) caps the clearance at what actually
+    /// overlaps the column: Duo tabletop already ends the row above the fold.
+    private func dockedSidebarBottomClearance(columnBottom: CGFloat? = nil) -> CGFloat {
         #if os(visionOS) || targetEnvironment(macCatalyst)
         return 0
         #else
@@ -1577,9 +1731,18 @@ extension MainView {
         // collapse, and drawer-height changes re-evaluate this (same
         // mechanism terminalTabsView uses for the terminal's own padding).
         let _ = effectManager.keyboardStateVersion
-        guard terminals.indices.contains(selectedTabIndex),
-              let pane = terminals[selectedTabIndex].focusedPane,
-              let window = pane.window else { return 0 }
+        // A bottom tab bar already lifts the column above both.
+        guard !showsBottomTabBar, let pane = activeKeyboardToolbarPane else { return 0 }
+        // The system frame stays stationary during a scrollback slide. Use
+        // the same reservation as the terminal, already inside the card gap.
+        if let slide = pane.asTerminal?.keyboardAccessoryController?.keyboardSlide,
+           slide.reservedHeight > 0, !duoTabletopAvailable || duoTabletopDisabled {
+            let remaining = max(0, slide.reservedHeight - slide.exposedHeight)
+            guard let columnBottom, let host = pane.enclosingSplitHost, let window = host.window else { return remaining }
+            let top = host.convert(host.bounds, to: window).maxY + slide.exposedHeight
+            return Self.capped(remaining, obstructionTop: top, columnBottom: columnBottom)
+        }
+        guard let window = pane.window ?? overlayPreservationHostWindow else { return 0 }
         let touchKeyboardFrame = pane.dockedTouchKeyboardFrameInScreen
         let keyboardFrame = window.convert(touchKeyboardFrame ?? effectManager.keyboardFrame,
                                            from: window.screen.coordinateSpace)
@@ -1588,14 +1751,32 @@ extension MainView {
             guard coverage > 0 else { return 0 }
             // Rounded cards end one card gap above the screen edge, not at the strip.
             let stripClearance = paneCardsEnterHomeIndicatorStrip ? PaneCardStyle.gap : windowSafeAreaInsets.bottom
-            return max(0, coverage - stripClearance)
+            return Self.capped(max(0, coverage - stripClearance), obstructionTop: keyboardFrame.minY, columnBottom: columnBottom)
         }
         // Not gated on the keyboard: the reservation itself requires the
-        // pane to hold first responder, so it is 0 whenever no toolbar is
+        // pane to hold first responder (bridged across tab switches by
+        // `activeKeyboardToolbarPane`), so it is 0 whenever no toolbar is
         // docked at the bottom edge.
-        guard terminals.indices.contains(selectedTabIndex) else { return 0 }
-        return terminals[selectedTabIndex].focusedPane?.reservedKeyboardToolbarHeightAtBottom ?? 0
+        // A trailing column measures the toolbar where it really is: on Duo it
+        // can sit above the fold, with no reservation at the window bottom.
+        if let columnBottom, let accessory = pane.keyboardAccessoryFrameInScreen {
+            let frame = window.convert(accessory, from: window.screen.coordinateSpace)
+            return max(0, columnBottom - frame.minY)
+        }
+        let reservation = pane.reservedKeyboardToolbarHeightAtBottom
+        return Self.capped(reservation, obstructionTop: window.bounds.maxY - reservation, columnBottom: columnBottom)
         #endif
+    }
+
+    private static func capped(_ clearance: CGFloat, obstructionTop: CGFloat, columnBottom: CGFloat?) -> CGFloat {
+        guard let columnBottom else { return clearance }
+        return min(clearance, max(0, columnBottom - obstructionTop))
+    }
+
+    /// Clearance for a panel column or tip at the row's foot, measured against that row.
+    private func trailingPanelBottomClearance(_ row: GeometryProxy) -> DockedClearance {
+        let columnBottom = row.frame(in: .global).maxY
+        return DockedClearance { dockedSidebarBottomClearance(columnBottom: columnBottom) }
     }
 
     #if !CHINA_BUILD
@@ -1610,7 +1791,8 @@ extension MainView {
 
     /// The AI Agent sidebar view.
     @ViewBuilder
-    func aiSidebarView(currentTabId: UUID, session: AIAgentSession, sidebarWidth: CGFloat, totalWidth: CGFloat) -> some View {
+    func aiSidebarView(currentTabId: UUID, session: AIAgentSession, sidebarWidth: CGFloat, totalWidth: CGFloat,
+                       bottomClearance: DockedClearance = .init()) -> some View {
         AIAgentSidebarContainer(
             isPresented: Binding(
                 get: { aiAgentSidebarVisibleTabs.contains(currentTabId) },
@@ -1626,11 +1808,14 @@ extension MainView {
             tabID: currentTabId,
             isDragging: $aiAgentSidebarIsDragging,
             sidebarWidth: $aiAgentSidebarWidth,
-            totalWidth: totalWidth
+            totalWidth: totalWidth,
+            // Keep the chat mounted when the keyboard chooser hides the toolbar.
+            actionsInRail: duoSystemRailHostsActions,
+            bottomClearance: bottomClearance
         )
         .frame(width: sidebarWidth)
         .transition(AnyTransition.move(edge: .trailing).combined(with: .opacity))
-        .tint(sheetAccentColor)
+        .themeTint(sheetAccentColor)
         .optionalColorSchemeEnvironment(sheetColorSchemeForSheets)
     }
     #endif
@@ -1643,20 +1828,22 @@ extension MainView {
 /// re-render `MainView` during a live drag — the live value lives in MainView's
 /// `tabSidebarDockedWidth` `@State` and is saved here only on drag end / reset.
 enum TabSidebarLayout {
-    /// Floor for the docked column in COMPACT control density (keeps the tab
+    /// Floor for the docked column up to the standard text size (keeps the tab
     /// list usable).
     static let minWidth: CGFloat = 240
-    /// Floor in LARGE control density. The header button row (eye / density /
-    /// pin … gear / + / xmark — six 44pt targets, 4pt spacing, 16pt side
-    /// padding ≈ 316pt) clips below this. See VerticalTabSidebar.headerRow and
-    /// SidebarMetrics.large.
-    static let minWidthLargeControls: CGFloat = 320
+    /// Floor from the large text size up, where rows and their 40pt accessory
+    /// targets need the room. The header row narrows its own buttons, so it
+    /// fits either floor.
+    static let minWidthLargeText: CGFloat = 320
     /// Default width + the divider's magnetic-snap / double-tap-reset target.
     static let defaultWidth: CGFloat = 420
 
-    /// The resize floor for the docked column at the current control density.
-    static func dockedMinWidth(largeControls: Bool) -> CGFloat {
-        largeControls ? minWidthLargeControls : minWidth
+    /// The resize floor for the docked column at the current text size,
+    /// sliding between the two floors as the text grows.
+    static func dockedMinWidth(textSize: Double) -> CGFloat {
+        let span = SidebarTextSize.large - SidebarTextSize.standard
+        let t = min(max((textSize - SidebarTextSize.standard) / span, 0), 1)
+        return (minWidth + (minWidthLargeText - minWidth) * CGFloat(t)).rounded()
     }
 
     static func loadDockedWidth() -> CGFloat {
@@ -1669,11 +1856,188 @@ enum TabSidebarLayout {
     }
 }
 
+/// A clip rectangle that reaches past its view's bottom edge.
+struct BottomExtendedRect: Shape {
+    let bottom: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(CGRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + max(0, bottom)))
+    }
+}
+
 /// Explicit SwiftUI identity for a tab's split-tree subtree: the tab's stable
-/// UUID plus the tree's structure. See the `.id(...)` call in `terminalTabsView`.
+/// UUID plus the tree's structure. See the `.id(...)` call in `TerminalTabSlotView`.
 private struct TabSplitTreeIdentity: Hashable {
     let tabID: UUID
     let tree: SplitTree<SplitPaneView>.StructuralIdentity
+}
+
+private struct TerminalTabSlotLayoutSignature: Equatable {
+    let containerFrame: CGRect
+    let containerSafeAreaBottom: CGFloat
+    let keyboardFrame: CGRect
+    let keyboardHeight: CGFloat
+    let accessoryFrame: CGRect?
+    let touchKeyboardFrame: CGRect?
+    let containerBottomSafeAreaExpansion: CGFloat
+}
+
+/// Per-tab isolated view in `terminalTabsStack`. Reads `tab.isSelectedInWindow`
+/// and `tab.isDisplayedInWindow` inside its own `body` and conforms to `Equatable`
+/// so switching tabs only re-evaluates the outgoing and incoming tabs—skipping
+/// `terminalBottomPadding` and `TerminalSplitTreeView.updateUIView` on all hidden tabs.
+private struct TerminalTabSlotView: View, Equatable {
+    let tab: TabModel
+    let layer: MainView.TerminalTabsLayer
+    let width: CGFloat
+    let appTabSwipeState: MainView.AppTabSwipeState?
+    let selectedBottomToolbarHeight: CGFloat
+    let allowsKeyboardUnderlap: Bool
+    let tabletopUnderlap: CGFloat
+    let roundedPanes: Bool
+    let showsHorizontalTabs: Bool
+    let topTabStyle: TopTabStyle
+    let horizontalTabPosition: TabBarPosition
+    let integratedTabsJoinCards: Bool
+    let integratedTabJoin: IntegratedTabJoin
+    let integratedTabSurface: IntegratedTabSurface
+    let paneCardGaps: PaneCardGaps
+    let allowsPaneRearrangement: Bool
+    let tabAllowsTerminalEffects: Bool
+    let layoutSignature: TerminalTabSlotLayoutSignature
+    /// Equality ignores the padding closure, and a stage as wide as the device
+    /// area changes nothing else when presenting starts or stops.
+    let presentsExternally: Bool
+    let computeBottomPadding: (CGFloat, Bool) -> CGFloat
+    let onMove: (SplitPaneView, SplitPaneView, PaneDropZone) -> Void
+    let tabMove: PaneTabMove
+    let onZoom: (SplitPaneView) -> Void
+    let onFocusPane: (SplitPaneView) -> Bool
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.tab === rhs.tab
+            && lhs.layer == rhs.layer
+            && lhs.width == rhs.width
+            && lhs.appTabSwipeState == rhs.appTabSwipeState
+            && lhs.selectedBottomToolbarHeight == rhs.selectedBottomToolbarHeight
+            && lhs.allowsKeyboardUnderlap == rhs.allowsKeyboardUnderlap
+            && lhs.tabletopUnderlap == rhs.tabletopUnderlap
+            && lhs.roundedPanes == rhs.roundedPanes
+            && lhs.showsHorizontalTabs == rhs.showsHorizontalTabs
+            && lhs.topTabStyle == rhs.topTabStyle
+            && lhs.horizontalTabPosition == rhs.horizontalTabPosition
+            && lhs.integratedTabsJoinCards == rhs.integratedTabsJoinCards
+            && lhs.integratedTabJoin === rhs.integratedTabJoin
+            && lhs.integratedTabSurface === rhs.integratedTabSurface
+            && lhs.paneCardGaps === rhs.paneCardGaps
+            && lhs.allowsPaneRearrangement == rhs.allowsPaneRearrangement
+            && lhs.tabAllowsTerminalEffects == rhs.tabAllowsTerminalEffects
+            && lhs.layoutSignature == rhs.layoutSignature
+            && lhs.presentsExternally == rhs.presentsExternally
+    }
+
+    private func visualMetrics(isDisplayed: Bool) -> (opacity: Double, offsetX: CGFloat, zIndex: Double) {
+        guard let state = appTabSwipeState else {
+            return (isDisplayed ? 1 : 0, 0, isDisplayed ? 1 : 0)
+        }
+        guard let offsetX = state.offsetX(for: tab.id, width: width) else { return (0, 0, 0) }
+        return (1, offsetX, tab.id == state.sourceTabID ? 2 : 1)
+    }
+
+    var body: some View {
+        let isSelected = tab.isSelectedInWindow
+        let isDisplayed = tab.isDisplayedInWindow
+        if !tab.splitTree.isEmpty {
+            let terminalEffectsEnabled = tabAllowsTerminalEffects
+            let metrics = visualMetrics(isDisplayed: isDisplayed)
+            let liveBottomToolbarHeight = tab.focusedPane?.reservedKeyboardToolbarHeightAtBottom ?? 0
+            // A herdr tab can be claimed while it is not showing (Take
+            // Control), and the size claimed is the size it lays out
+            // at. Its own pane is not first responder, so borrow the
+            // selected tab's reservation rather than reserving nothing,
+            // or it claims several rows too tall and reflows twice.
+            // Rex and herdr-core report their size even while hidden.
+            let hiddenBottomToolbarHeight: CGFloat =
+                (tab.isHerdrWindow || tab.isHerdrGateway || tab.isRexWindow || tab.isHerdrCoreWindow)
+                ? selectedBottomToolbarHeight : 0
+            // During an app-tab swipe both visible tabs must use the
+            // same reservation. During a normal switch, the incoming selected
+            // tab may not be first responder on the first body pass yet, so
+            // borrow `selectedBottomToolbarHeight` (from the outgoing
+            // responder) instead of dipping to 0 for a frame.
+            let reservedBottomToolbarHeight: CGFloat = appTabSwipeState?
+                .reservedBottomToolbarHeight(for: tab.id)
+                ?? ((isSelected || isDisplayed)
+                    ? (liveBottomToolbarHeight > 0 ? liveBottomToolbarHeight : selectedBottomToolbarHeight)
+                    : hiddenBottomToolbarHeight)
+            let bottomPadding = computeBottomPadding(reservedBottomToolbarHeight, terminalEffectsEnabled)
+            Group {
+                switch layer {
+                case .underlay:
+                    PaneUnderlay(model: tab.paneUnderlay)
+                case .content:
+                    TerminalSplitTreeView(
+                        tree: tab.splitLayout,
+                        onResize: tab.resizeSplit,
+                        onMove: onMove,
+                        tabMove: tabMove,
+                        onZoom: onZoom,
+                        onFocusPane: onFocusPane,
+                        allowsPaneRearrangement: allowsPaneRearrangement,
+                        isActive: isSelected,
+                        focusedPane: tab.focusedPane,
+                        terminalEffectsEnabled: terminalEffectsEnabled,
+                        routesFocusedProgressToIntegratedEdge: topTabStyle == .integrated
+                            && showsHorizontalTabs,
+                        progressBarPosition: horizontalTabPosition,
+                        // Both cards are visible during a swipe. During a delayed
+                        // switch the displayed tab can differ from the selected one.
+                        integratedTabJoin: metrics.opacity > 0 && integratedTabsJoinCards && showsHorizontalTabs
+                            ? integratedTabJoin : nil,
+                        tracksSwipe: appTabSwipeState.map { $0.sourceTabID == tab.id || $0.targetTabID == tab.id } ?? false,
+                        paneUnderlay: tab.paneUnderlay,
+                        integratedTabSurface: topTabStyle == .integrated && showsHorizontalTabs
+                            ? integratedTabSurface : nil,
+                        paneCardGaps: roundedPanes ? paneCardGaps : nil,
+                        tabID: tab.id
+                    )
+                    // The padding is exactly the band the toolbar and keyboard cover.
+                    .environment(\.terminalKeyboardUnderlap,
+                                 allowsKeyboardUnderlap ? bottomPadding + tabletopUnderlap : 0)
+                    .id(TabSplitTreeIdentity(tabID: tab.id, tree: tab.splitTree.structuralIdentity))
+                    .overlay(alignment: .top) {
+                        if let message = tab.paneMove.errorMessage {
+                            Text(message)
+                                .font(.callout)
+                                .padding(10)
+                                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
+                                .padding(8)
+                                .allowsHitTesting(false)
+                                .accessibilityLabel(message)
+                        }
+                    }
+                }
+            }
+            .opacity(metrics.opacity)
+            .offset(x: metrics.offsetX)
+            .zIndex(metrics.zIndex)
+            // Disabling interaction resigns a first responder inside, so the
+            // outgoing tab keeps it until the incoming pane (a herdr or tmux
+            // attach not yet in the window) can take the keyboard over.
+            .allowsHitTesting(layer == .content
+                && (isSelected || tab.focusedPane?.isFirstResponder == true)
+                && (appTabSwipeState == nil || tab.id == appTabSwipeState?.sourceTabID))
+            .padding(.bottom, bottomPadding)
+            .transaction {
+                if appTabSwipeState?.isSettling != true {
+                    $0.animation = nil
+                }
+            }
+            // An animated close would fade a translucent tab over the
+            // reveal backdrop. Hidden tabs are at opacity 0 anyway.
+            .transition(.identity)
+        }
+    }
 }
 
 private struct TmuxReconnectSwipeFallbackView: UIViewRepresentable {
@@ -1790,6 +2154,275 @@ private struct TmuxReconnectSwipeFallbackView: UIViewRepresentable {
             rightSwipe.addTarget(coordinator, action: #selector(Coordinator.handleRightSwipe(_:)))
             leftSwipe.delegate = coordinator
             rightSwipe.delegate = coordinator
+        }
+    }
+}
+
+// MARK: - Isolated Overlay Hosts
+
+/// Resolves the active tab's focused terminal inside child `body` views so
+/// `@Observable` reads on `TerminalPaneState` never invalidate `MainView.body`.
+@MainActor
+private func overlayFocusedTerminal(in tabsModel: TabsModel) -> Ghostty.TerminalView? {
+    let index = tabsModel.selectedTabIndex ?? 0
+    guard tabsModel.tabs.indices.contains(index) else { return nil }
+    return tabsModel.tabs[index].focusedTerminal
+}
+
+private struct TerminalReconnectionOverlayHost: View {
+    let tabsModel: TabsModel
+    let windowId: String
+    let theme: ResolvedSheetTheme
+    let bottomClearanceProvider: (GeometryProxy, Ghostty.TerminalView) -> CGFloat
+    let onSSHRetry: (Ghostty.TerminalView, SSHRetryAction) -> Void
+
+    var body: some View {
+        if let focusedTerminal = overlayFocusedTerminal(in: tabsModel),
+           focusedTerminal.state.showsReconnectionOverlay {
+            GeometryReader { geometry in
+                let _ = EffectManager.shared.keyboardStateVersion
+                prompt(for: focusedTerminal, bottomClearance: bottomClearanceProvider(geometry, focusedTerminal))
+            }
+            .fileManagerTheme(theme)
+            .id(focusedTerminal.uuid)
+        }
+    }
+
+    @ViewBuilder
+    private func prompt(for focusedTerminal: Ghostty.TerminalView, bottomClearance: CGFloat) -> some View {
+        let close = {
+            NotificationCenter.default.post(
+                name: .closeSplit, object: focusedTerminal, userInfo: ["windowId": windowId])
+        }
+        if let failure = focusedTerminal.state.initialSSHFailure,
+           case .ssh(let config) = focusedTerminal.connectionConfig {
+            SSHFailureOverlay(failure: failure, config: config, bottomClearance: bottomClearance,
+                              onRetry: { onSSHRetry(focusedTerminal, $0) }, onClose: close)
+        } else {
+            ReconnectionOverlayView(
+                state: focusedTerminal.state.restorationState,
+                connectionConfig: focusedTerminal.connectionConfig,
+                bottomClearance: bottomClearance,
+                onReconnect: {
+                    if focusedTerminal.state.restorationState == .needsAuthentication,
+                       case .ssh(let config) = focusedTerminal.connectionConfig {
+                        focusedTerminal.terminalRequestAuthentication(config)
+                    } else if focusedTerminal.state.isLiveDisconnectionOverlay {
+                        focusedTerminal.state.isLiveDisconnectionOverlay = false
+                        focusedTerminal.state.restorationState = .none
+                        focusedTerminal.manualReconnect()
+                    } else {
+                        TerminalRestorationReconnector.retryReconnection(for: focusedTerminal)
+                    }
+                },
+                onEnterPassword: { password in
+                    TerminalRestorationReconnector.handlePasswordEntry(for: focusedTerminal, password: password)
+                },
+                onClose: close
+            )
+        }
+    }
+}
+
+private struct TerminalSearchOverlayHost: View {
+    let tabsModel: TabsModel
+
+    var body: some View {
+        if let focusedTerminal = overlayFocusedTerminal(in: tabsModel),
+           let searchState = focusedTerminal.state.searchState {
+            // Hosted in a UIKit container so a native pan can drag it smoothly;
+            // a SwiftUI DragGesture fights the bar's TextField/buttons for touches.
+            // Dismissal honors the customizable start_search binding by answering the
+            // app's Find menu action (findInTerminal) while the bar is focused; Escape
+            // dismisses via a host UIKeyCommand.
+            DraggableHUDContainer(
+                dismissShortcuts: [.escape],
+                forwardsFindToggle: true,
+                onDismiss: { focusedTerminal.closeSearch() }
+            ) {
+                TerminalSearchOverlay(
+                    searchState: searchState,
+                    onSearch: { focusedTerminal.performSearch($0) },
+                    onNavigate: { focusedTerminal.navigateSearch(direction: $0) },
+                    onClose: { focusedTerminal.closeSearch() }
+                )
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+#if !targetEnvironment(macCatalyst) && !os(visionOS)
+private struct KeyboardPinHintHost: View {
+    let tabsModel: TabsModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let terminal = overlayFocusedTerminal(in: tabsModel)
+        let shown = terminal?.state.showsKeyboardPinHint == true
+        ZStack {
+            if let terminal, shown {
+                KeyboardPinHint { terminal.state.showsKeyboardPinHint = false }
+                    .padding(12)
+                    // Leaving the pane ends the tip; it does not wait there.
+                    .onDisappear { terminal.state.showsKeyboardPinHint = false }
+                    .id(terminal.uuid)
+                    .transition(reduceMotion ? .opacity
+                        : .scale(scale: 0.9, anchor: .bottom).combined(with: .offset(y: 24)).combined(with: .opacity))
+            }
+        }
+        // Arrives as the keys finish leaving, and goes at once.
+        .animation(shown ? .spring(duration: 0.45, bounce: 0.25).delay(0.3) : .smooth(duration: 0.2), value: shown)
+    }
+}
+#endif
+
+private struct TerminalComposeOverlayHost: View {
+    let tabsModel: TabsModel
+
+    var body: some View {
+        if let focusedTerminal = overlayFocusedTerminal(in: tabsModel),
+           focusedTerminal.state.showComposeOverlay {
+            TerminalComposeOverlay(
+                initialText: focusedTerminal.state.composeText,
+                onSend: { text in
+                    focusedTerminal.sendComposedText(text)
+                    // Explicitly clear persisted text so future opens start empty.
+                    // Don't rely on onChange firing before onClose removes the overlay.
+                    focusedTerminal.state.composeText = ""
+                },
+                onClose: {
+                    // Restore first responder to terminal BEFORE removing overlay
+                    // so the keyboard transitions smoothly without bounce
+                    focusedTerminal.becomeFirstResponder()
+                    focusedTerminal.state.showComposeOverlay = false
+                },
+                onTextChanged: { newText in
+                    focusedTerminal.state.composeText = newText
+                },
+                keyboardAccessory: focusedTerminal.shouldShowKeyboardToolbar ? focusedTerminal.keyboardAccessory : nil,
+                onTextViewCreated: { textView in
+                    focusedTerminal.state.activeComposeTextView = textView
+                }
+            )
+            .id(focusedTerminal.uuid)
+        }
+    }
+}
+
+private struct TerminalSessionDiscoveryOverlayHost: View {
+    let tabsModel: TabsModel
+    let bottomClearanceProvider: (GeometryProxy, Ghostty.TerminalView) -> CGFloat
+
+    var body: some View {
+        if let focusedTerminal = overlayFocusedTerminal(in: tabsModel),
+           let sessions = focusedTerminal.state.discoveredSessions,
+           // A manual run keeps the card for an empty result, so it can report back.
+           !sessions.isEmpty || focusedTerminal.state.sessionDiscoveryIsManual {
+            GeometryReader { geometry in
+                // This overlay shares the terminal's keyboard-ignoring host,
+                // but does not make the terminal's bottom safe-area escape.
+                let _ = EffectManager.shared.keyboardStateVersion
+                let bottomClearance = bottomClearanceProvider(geometry, focusedTerminal)
+                SessionPickerOverlay(
+                    sessions: sessions,
+                    sessionTypes: focusedTerminal.state.discoveredSessionTypes,
+                    selectedIndex: focusedTerminal.state.sessionSelectionIndex,
+                    // The user invoking the command IS the intent, so skip the
+                    // "you've already typed" confirmation on a manual run.
+                    hasUserTyped: focusedTerminal.state.hasUserTyped && !focusedTerminal.state.sessionDiscoveryIsManual,
+                    placeholder: focusedTerminal.state.sessionDiscoveryPlaceholder,
+                    bottomClearance: bottomClearance,
+                    tmuxAttachMode: Binding(
+                        get: { focusedTerminal.state.tmuxDiscoveryAttachMode },
+                        set: { newValue in
+                            let resolvedValue = focusedTerminal.allowsTmuxControlDiscoveryAttach
+                                ? newValue
+                                : .regular
+                            focusedTerminal.state.tmuxDiscoveryAttachMode = resolvedValue
+                            if focusedTerminal.allowsTmuxControlDiscoveryAttach {
+                                TmuxAutoMode.persistedDiscoveryAttachMode = resolvedValue
+                            }
+                        }
+                    ),
+                    allowsTmuxControlAttach: focusedTerminal.allowsTmuxControlDiscoveryAttach,
+                    herdrAttachMode: Binding(
+                        get: { focusedTerminal.state.herdrDiscoveryAttachMode },
+                        set: { newValue in
+                            let resolvedValue = focusedTerminal.allowsHerdrControlDiscoveryAttach
+                                ? newValue
+                                : .regular
+                            focusedTerminal.state.herdrDiscoveryAttachMode = resolvedValue
+                            if focusedTerminal.allowsHerdrControlDiscoveryAttach {
+                                HerdrAutoMode.persistedDiscoveryAttachMode = resolvedValue
+                            }
+                        }
+                    ),
+                    allowsHerdrControlAttach: focusedTerminal.allowsHerdrControlDiscoveryAttach,
+                    onSelect: { session in
+                        focusedTerminal.attachToSession(session)
+                    },
+                    onChangeSelection: { index in
+                        focusedTerminal.state.sessionSelectionIndex = index
+                    },
+                    onDismiss: {
+                        focusedTerminal.dismissSessionDiscovery()
+                        focusedTerminal.becomeFirstResponder()
+                    }
+                )
+            }
+        }
+    }
+}
+
+/// Fast restores leave only the themed backdrop. A longer wait identifies
+/// the destination and then offers recovery without flashing destructive
+/// controls under a finger as the window opens.
+struct RestoreStatus<Actions: View>: View {
+    let title: String?
+    let message: LocalizedStringKey
+    @ViewBuilder let actions: () -> Actions
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var visible = false
+    @State private var showActions = false
+
+    var body: some View {
+        ZStack {
+            if visible {
+                VStack(spacing: 14) {
+                    HStack(spacing: 12) {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            if let title, !title.isEmpty {
+                                Text(verbatim: title)
+                                    .font(.headline)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            Text(message)
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .accessibilityElement(children: .combine)
+                    if showActions { actions() }
+                }
+                .padding(16)
+                .bannerBackground()
+                .frame(maxWidth: 420)
+                .padding(.horizontal, 12)
+                .transition(.opacity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task {
+            do {
+                try await Task.sleep(for: .milliseconds(300))
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.15)) { visible = true }
+                try await Task.sleep(for: .milliseconds(1200))
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) { showActions = true }
+            } catch { return }
         }
     }
 }

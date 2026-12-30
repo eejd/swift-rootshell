@@ -159,6 +159,13 @@ extension Ghostty.TerminalView {
     /// Start a restored session after the terminal was loaded from persistence
     /// This is called when the user initiates reconnection for a restored terminal
     func startRestoredSession(completion: @escaping (Result<Void, Error>) -> Void) {
+        // A quick retry can beat the previous failure animation's final frame.
+        // Its completion must not print the old error over the new session.
+        if let failureAnimator {
+            failureAnimator.stop()
+            self.failureAnimator = nil
+            writeToGhostty(string: failureAnimator.getCleanupSequence())
+        }
         completion(sessionController.startRestoredSession())
     }
 }
@@ -203,8 +210,8 @@ extension Ghostty.TerminalView {
             return
         }
         if let trailer, !trailer.isEmpty {
-            outputPipeline.writeDirect(trailer)
-            didQueueScrollbackRestoreReplay()
+            outputPipeline.writeRestoreTrailer(trailer)
+            didQueueScrollbackRestoreReplay(completeSnapshot: TerminalRestorationSnapshot.isReplay(trailer))
         }
     }
 
@@ -342,12 +349,20 @@ extension Ghostty.TerminalView {
         }
 
         var trailer: Data? = nil
-        if trzszSession.wasResumed {
+        // A surviving surface already owns the current screen and negotiated
+        // modes. Only a surface recreated from persistence needs saved bytes.
+        let needsSurfaceRestore = pendingScrollbackRestore || pendingScrollbackRestoreForLayout || scrollbackWrittenAwaitingTrailer
+        if trzszSession.wasResumed, needsSurfaceRestore,
+           let snapshot = ScrollbackPersistenceManager.shared.terminalStateRestorationBytes(for: uuid) {
+            // Includes primary/alternate cells, keyboard negotiation stacks,
+            // margins, SGR, charsets and cursor state as one ordered replay.
+            trailer = snapshot
+        } else if trzszSession.wasResumed, needsSurfaceRestore {
+            ResumeDebugLogger.shared.log("[Restore] legacy snapshot for \(uuid.uuidString.prefix(8)); full protocol state unavailable")
             var bytes = Data()
-            let wasAltScreen = ScrollbackPersistenceManager.shared.wasAlternateScreenActive(for: self.uuid)
-            if wasAltScreen {
-                bytes.append(Data("\u{1b}[?1049h".utf8))
-            }
+            let alternateScreen = ScrollbackPersistenceManager.shared.alternateScreenRestorationBytes(for: self.uuid)
+            let wasAltScreen = alternateScreen != nil
+            if let alternateScreen { bytes.append(alternateScreen) }
             if ScrollbackPersistenceManager.shared.wasMouseCaptureActive(for: self.uuid) {
                 bytes.append(Data("\u{1b}[?1000h\u{1b}[?1002h\u{1b}[?1006h".utf8))
             }
@@ -393,7 +408,7 @@ extension Ghostty.TerminalView {
             // finish the gate, producing the desired stream:
             //     saved-scrollback → trailer → buffered-server-output → live
             if !restoredWasTmuxGateway, let trailer, !trailer.isEmpty {
-                outputPipeline.writeDirect(trailer)
+                outputPipeline.writeRestoreTrailer(trailer)
             }
             scrollbackWrittenAwaitingTrailer = false
             if restoredWasTmuxGateway {
@@ -405,7 +420,7 @@ extension Ghostty.TerminalView {
                 // Everything the gate buffered while we waited for `.running`
                 // lands now — hold the mute until it has actually drained.
                 TerminalBellSuppressor.suppress(uuid, untilDrained: outputPipeline)
-                didQueueScrollbackRestoreReplay()
+                didQueueScrollbackRestoreReplay(completeSnapshot: trailer.map(TerminalRestorationSnapshot.isReplay) ?? false)
             }
         } else {
             // Top-level `.trzsz` (pendingScrollbackRestore-driven) or any
@@ -418,17 +433,46 @@ extension Ghostty.TerminalView {
     }
 
     /// Ensures the restore replay's final cursor positioning is rendered after
-    /// the saved bytes and any gated live output have reached Ghostty.
-    func didQueueScrollbackRestoreReplay() {
+    /// Ghostty has parsed the saved bytes and any gated live output, and
+    /// keeps the surface from being saved until then.
+    func didQueueScrollbackRestoreReplay(completeSnapshot: Bool = false) {
+        let pipe = outputPipeline.bufferedWriter.pipePosition.pipe
+        scrollbackRestoreReplayPipe = pipe
+        scrollbackRestoreReplayGeneration &+= 1
+        let generation = scrollbackRestoreReplayGeneration
         outputPipeline.notifyWhenOutputDrained { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                self?.flushPostScrollbackRestoreRender()
+                // Drained only means written to the pipe.
+                guard await self?.restoreReplayWasParsed(pipe: pipe, generation: generation) == true,
+                      let self else { return }
                 self.flushPostScrollbackRestoreRender()
-                await Task.yield()
-                guard !Task.isCancelled else { return }
-                self.flushPostScrollbackRestoreRender()
+                if completeSnapshot {
+                    ScrollbackPersistenceManager.shared.didParseLateSnapshot(for: self)
+                }
+                self.scrollbackRestoreReplayPipe = nil
+                #if targetEnvironment(macCatalyst)
+                self.reopenedScrollback = nil
+                #endif
             }
         }
+    }
+
+    /// True once Ghostty has parsed everything written to `pipe` so far.
+    /// False if that can no longer happen or no longer matters: the surface
+    /// and its pipe were replaced, or a newer replay owns the guard. There is
+    /// no timeout, since a slow parse must not pass for a finished one.
+    private func restoreReplayWasParsed(pipe: UInt64, generation: UInt64) async -> Bool {
+        let written = outputPipeline.bufferedWriter.pipePosition.written
+        var pause = Duration.milliseconds(2)
+        while !Task.isCancelled {
+            guard scrollbackRestoreReplayGeneration == generation, let surface,
+                  outputPipeline.bufferedWriter.pipePosition.pipe == pipe else { return false }
+            if ghostty_surface_parsed_bytes(surface) >= written { return true }
+            try? await Task.sleep(for: pause)
+            pause = min(pause * 2, .milliseconds(250))
+        }
+        return false
     }
 
     private func flushPostScrollbackRestoreRender() {
@@ -526,6 +570,20 @@ extension Ghostty.TerminalView {
 // MARK: - Post-Ready Session Behavior
 
 extension Ghostty.TerminalView {
+    /// The PTY is a shell. Drop only the binding installed for this launch.
+    func noteMuxAutoStartFallback(_ type: MultiplexerType) {
+        let tssh = TmuxController.gatewayTrzszSession(for: session)
+        guard tssh?.wasResumed != true, (session as? MoshSession)?.wasResumed != true else { return }
+        muxAutoStartFallback = .shell
+        if rawMultiplexer?.type == type { rawMultiplexer = nil }
+        if passthroughMultiplexer?.type == type { passthroughMultiplexer = nil }
+        if type == .tmux, connectionConfig.sshConfigForHistory?.tmuxAutoMode == .control {
+            tssh?.disableControlModeKeepPendingInput()
+        }
+        AgentAttentionCenter.shared.topologyDidChange()
+        NotificationCenter.default.post(name: .muxAutoStartDidFallback, object: self, userInfo: ["type": type])
+    }
+
     /// Records a multiplexer this connection is configured to start, so agent
     /// detection can stand down on a surface that will hold many logical
     /// windows. Deliberately separate from `sendLaunchCommandIfConfigured`,
@@ -533,6 +591,9 @@ extension Ghostty.TerminalView {
     /// multiplexer is still running, so the binding must survive those paths.
     /// (id=agent-attention-raw-mux)
     func applyConfiguredMultiplexerBinding() {
+        let resumed = TmuxController.gatewayTrzszSession(for: session)?.wasResumed == true
+            || (session as? MoshSession)?.wasResumed == true
+        muxAutoStartFallback.sessionReady(resumed: resumed)
         guard let sshConfig = connectionConfig.sshConfigForHistory else { return }
 
         if let target = sshConfig.muxResumeTarget {
@@ -541,16 +602,18 @@ extension Ghostty.TerminalView {
                     bindRawMultiplexer(target.type, sessionName: target.sessionName, tmuxSocket: target.tmuxSocket,
                                        tmuxSocketSelector: target.configuredTmuxSocket)
                 } else {
-                    bindPassthroughMultiplexer(target.type, sessionName: target.sessionName, canDetachSwitch: false)
+                    bindPassthroughMultiplexer(target.type, sessionName: target.sessionName)
                 }
             }
             return
         }
 
+        guard muxAutoStartFallback != .shell else { return }
+
         // Keep zmx's transparent identity separate from raw multiplexer
         // bindings, since raw bindings also suppress agent attention.
         if sshConfig.zmxAutoEnable, let name = sshConfig.zmxSessionNameForConnection {
-            bindPassthroughMultiplexer(.zmx, sessionName: name, canDetachSwitch: false)
+            bindPassthroughMultiplexer(.zmx, sessionName: name)
         }
 
         guard rawMultiplexer == nil else { return }
@@ -596,10 +659,24 @@ extension Ghostty.TerminalView {
     /// Records a transparent multiplexer identity without affecting agent
     /// attention. The session name is required because it cannot be inferred
     /// safely from a host with multiple sessions.
-    func bindPassthroughMultiplexer(_ type: MultiplexerType, sessionName: String, canDetachSwitch: Bool) {
+    func bindPassthroughMultiplexer(_ type: MultiplexerType, sessionName: String) {
         guard !type.ownsAlternateScreen else { return }
         guard passthroughMultiplexer == nil else { return }
-        passthroughMultiplexer = .init(type: type, sessionName: sessionName, canDetachSwitch: canDetachSwitch)
+        passthroughMultiplexer = .init(type: type, sessionName: sessionName)
+    }
+
+    /// Points reconnect and relaunch at the zmx session this pane switched to.
+    func recordZmxResumeTarget(sessionName: String) {
+        guard let target = MuxSessionTarget(type: .zmx, sessionName: sessionName) else { return }
+        switch connectionConfig {
+        case .ssh(let config):
+            connectionConfig = .ssh(config.resumingMultiplexer(target))
+        case .trzsz(var config):
+            config.sshConfig = config.sshConfig.resumingMultiplexer(target)
+            connectionConfig = .trzsz(config)
+        default:
+            break
+        }
     }
 
     /// Maps a configured command to the multiplexer it starts, or nil when it
@@ -653,8 +730,11 @@ extension Ghostty.TerminalView {
         // Note: tmux/herdr auto-connect is handled via SSH exec request for all session types
         // (SSHSession, CitadelSSHSession, TrzszSession) — no terminal input needed.
         if let launchCommand, !launchCommand.isEmpty {
-            let commandWithNewline = launchCommand + "\n"
-            if let data = commandWithNewline.data(using: .utf8) {
+            // Return is CR; Windows consoles don't submit on LF.
+            let commandWithReturn = launchCommand
+                .replacingOccurrences(of: "\r\n", with: "\r")
+                .replacingOccurrences(of: "\n", with: "\r") + "\r"
+            if let data = commandWithReturn.data(using: .utf8) {
                 let charCount = launchCommand.count
                 if multiplexerAutoEnabled {
                     // Delay to let the multiplexer start before sending launch command
@@ -699,8 +779,34 @@ extension Ghostty.TerminalView {
             guard !Task.isCancelled else { return }
 
             do {
-                let result = try await operation()
+                var result = try await operation()
                 self.discoveredMultiplexerSwipeBindings = result.swipeBindings
+                // herdr-core rides an exec channel this terminal may not have (Mosh).
+                // So does Rex, on a stream-local channel.
+                if !self.allowsHerdrControlDiscoveryAttach,
+                   result.types.contains(.herdrCore) || result.types.contains(.rex) {
+                    result = SessionDiscoveryResult(
+                        sessions: result.sessions.filter { $0.type != .herdrCore && $0.type != .rex },
+                        types: result.types.subtracting([.herdrCore, .rex]),
+                        swipeBindings: result.swipeBindings)
+                }
+                // Manual discovery may focus sessions on either server already
+                // open, but a single carrying shell cannot host a second one.
+                if let current = RexController.controller(forGateway: self.uuid), result.types.contains(.rex) {
+                    let sessions = result.sessions.filter { session in
+                        guard session.type == .rex else { return true }
+                        guard manual else { return false }
+                        let target = RexEndpoint.target(ssh: self.connectionConfig.underlyingSSHConfig,
+                                                        kind: session.rexKind, socketPath: session.rexSocketPath)
+                        return RexController.reusableController(
+                            for: target, on: current, instanceID: session.rexInstanceID,
+                            hostLabel: session.rexHostLabel) != nil
+                    }
+                    result = SessionDiscoveryResult(
+                        sessions: sessions,
+                        types: sessions.contains { $0.type == .rex } ? result.types : result.types.subtracting([.rex]),
+                        swipeBindings: result.swipeBindings)
+                }
 
                 guard !Task.isCancelled else { return }
                 guard allowSessionPickerOverlay else { return }
@@ -718,14 +824,12 @@ extension Ghostty.TerminalView {
                 self.sessionSelectionIndex = 0
                 self.tmuxDiscoveryAttachMode = self.preferredTmuxDiscoveryAttachMode
                 self.herdrDiscoveryAttachMode = self.preferredHerdrDiscoveryAttachMode
-                NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: self)
             } catch {
                 Ghostty.logger.debug("Session discovery skipped: \(error.localizedDescription)")
                 guard manual, !Task.isCancelled else { return }
                 // Report the failure rather than passing it off as an empty host:
                 // a timeout or auth failure is the user's to act on.
                 self.sessionDiscoveryPlaceholder = .failed
-                NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: self)
             }
         }
     }
@@ -744,7 +848,6 @@ extension Ghostty.TerminalView {
         sessionSelectionIndex = 0
         tmuxDiscoveryAttachMode = preferredTmuxDiscoveryAttachMode
         herdrDiscoveryAttachMode = preferredHerdrDiscoveryAttachMode
-        NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: self)
     }
 
     /// Whether the discovery picker has rows to navigate. A manual run presents the
@@ -755,6 +858,14 @@ extension Ghostty.TerminalView {
         return !discoveredSessions.isEmpty
     }
 
+    /// A shell-launched SSH connection still owns an exec channel.
+    private var discoverySSHSession: CitadelSSHSession? {
+        #if !targetEnvironment(macCatalyst)
+        if let local = session as? LocalShellSession { return local.embeddedSSHSession as? CitadelSSHSession }
+        #endif
+        return session as? CitadelSSHSession
+    }
+
     /// Whether this surface can run multiplexer discovery at all: the Catalyst
     /// local shell, or an SSH-backed session reachable by an exec channel.
     /// Mirrors the early returns in `discoverSessionsIfConfigured`.
@@ -763,7 +874,7 @@ extension Ghostty.TerminalView {
         if session is CatalystLocalShellSession, case .local = connectionConfig { return true }
         #endif
         guard connectionConfig.sshConfigForHistory != nil else { return false }
-        return session is CitadelSSHSession || session is TrzszSession || session is MoshSession
+        return discoverySSHSession != nil || TmuxController.gatewayTrzszSession(for: session) != nil || session is MoshSession
     }
 
     /// Discovers multiplexer sessions (tmux, zellij, herdr, zmx) on the active host or local shell.
@@ -781,8 +892,10 @@ extension Ghostty.TerminalView {
         let zellijEnabled = store.value(Settings.Multiplexer.zellijSessionDiscovery)
         let herdrEnabled = store.value(Settings.Multiplexer.herdrSessionDiscovery)
         let zmxEnabled = store.value(Settings.Multiplexer.zmxSessionDiscovery)
+        let herdrCoreEnabled = store.value(Settings.Multiplexer.herdrCoreSessionDiscovery)
+        let rexEnabled = store.value(Settings.Multiplexer.rexSessionDiscovery)
 
-        guard tmuxEnabled || zellijEnabled || herdrEnabled || zmxEnabled else {
+        guard tmuxEnabled || zellijEnabled || herdrEnabled || zmxEnabled || herdrCoreEnabled || rexEnabled else {
             if manual { presentManualSessionDiscovery(.disabled) }
             return
         }
@@ -843,6 +956,7 @@ extension Ghostty.TerminalView {
         // already-started multiplexer or launch command must not swallow it.
         let multiplexerAutoStart = sshConfig.muxResumeTarget != nil
             || sshConfig.tmuxAutoEnable || sshConfig.herdrAutoEnable || sshConfig.zmxAutoEnable
+            || sshConfig.herdrCoreAutoEnable || sshConfig.rexAutoEnable
         let allowSessionPickerOverlay = manual
             || (!hasLaunchCommand && !hasRemoteCommand && !wasResumed && !multiplexerAutoStart)
         let skipTmuxSessions = !tmuxEnabled || !allowSessionPickerOverlay
@@ -853,7 +967,8 @@ extension Ghostty.TerminalView {
         let discoverZellijBindings = zellijEnabled
 
         guard discoverTmuxBindings || discoverZellijBindings || !skipTmuxSessions
-            || !skipZellijSessions || !skipHerdrSessions || !skipZmxSessions else {
+            || !skipZellijSessions || !skipHerdrSessions || !skipZmxSessions
+            || ((herdrCoreEnabled || rexEnabled) && allowSessionPickerOverlay) else {
             return
         }
 
@@ -861,8 +976,8 @@ extension Ghostty.TerminalView {
         // - CitadelSSHSession: reuse existing client (fast, no extra connection)
         // - TrzszSession: run over the tssh transport (no second authentication)
         // - MoshSession: create temporary connection using SSHConfig
-        let citadelSession = session as? CitadelSSHSession
-        let trzszSession = session as? TrzszSession
+        let citadelSession = discoverySSHSession
+        let trzszSession = TmuxController.gatewayTrzszSession(for: session)
 
         // Only support SSH-based sessions
         guard citadelSession != nil || trzszSession != nil || session is MoshSession else { return }
@@ -929,7 +1044,6 @@ extension Ghostty.TerminalView {
         herdrDiscoveryAttachMode = .regular
         sessionDiscoveryTask?.cancel()
         sessionDiscoveryTask = nil
-        NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: self)
     }
 
     /// Dismisses the session discovery overlay when it is currently presented.
@@ -971,7 +1085,6 @@ extension Ghostty.TerminalView {
     func moveSessionSelection(by delta: Int) {
         guard let sessions = discoveredSessions, !sessions.isEmpty else { return }
         sessionSelectionIndex = (sessionSelectionIndex + delta + sessions.count) % sessions.count
-        NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: self)
     }
 
     /// Attaches to the currently highlighted session.
@@ -990,7 +1103,6 @@ extension Ghostty.TerminalView {
         guard let index = sessions.firstIndex(where: { $0.name == digitStr }) else { return false }
         if hasUserTyped {
             sessionSelectionIndex = index
-            NotificationCenter.default.post(name: .ghosttySessionDiscoveryChanged, object: self)
         } else {
             attachToSession(sessions[index])
         }
@@ -1028,12 +1140,30 @@ extension Ghostty.TerminalView {
             // server. "default" is the literal name of the default session.
             attachCommand = "herdr session attach \"\(escapedName)\""
             bindRawMultiplexer(.herdr, sessionName: session.name)
+        case .herdrCore:
+            // Like herdr control mode: the shell stays, the list rides its
+            // own exec channel.
+            if allowsHerdrControlDiscoveryAttach {
+                startHerdrCore(sessionName: nil)
+            }
+            dismissSessionDiscovery()
+            return
+        case .rex:
+            // Nothing is typed: this pane's connection carries the server
+            // and the chosen session's windows open as tabs.
+            if allowsHerdrControlDiscoveryAttach {
+                startRex(sessionLabel: nil, sessionID: session.rexSessionID,
+                         kind: session.rexKind, socketPath: session.rexSocketPath, instanceID: session.rexInstanceID,
+                         hostLabel: session.rexHostLabel)
+            }
+            dismissSessionDiscovery()
+            return
         case .zmx:
             // zmx is transparent, so preserve its identity without suppressing
             // the inner program's agent state. Clear the prefix because the
             // discovered name is already the fully resolved socket name.
             attachCommand = "ZMX_SESSION_PREFIX= zmx attach \"\(escapedName)\""
-            bindPassthroughMultiplexer(.zmx, sessionName: session.name, canDetachSwitch: true)
+            bindPassthroughMultiplexer(.zmx, sessionName: session.name)
 
             // Use the reported directory until OSC 7 provides a fresher value.
             if let cwd = session.workingDirectory, cwd.hasPrefix("/") {
@@ -1056,12 +1186,6 @@ extension Ghostty.TerminalView {
         dismissSessionDiscovery()
     }
 
-    /// Builds the zmx attach line used when focus reattaches through the shell.
-    func zmxAttachInputLine(sessionName: String) -> String {
-        let escapedName = sessionName.shellEscapedForDoubleQuotes
-        return multiplexerAttachInputLine("ZMX_SESSION_PREFIX= zmx attach \"\(escapedName)\"")
-    }
-
     private func multiplexerAttachInputLine(_ attachCommand: String) -> String {
         let script = "\(SSHConfig.remoteExecPathPrefix)\(attachCommand)"
         return LoginShellCommand.runInPOSIXShell(script) + "\n"
@@ -1076,35 +1200,24 @@ extension Ghostty.TerminalView {
         sessionController.manualReconnect()
     }
 
-    func cancelReconnection() {
-        sessionController.cancelReconnection()
+    /// Tries again if auto-reconnect gave up. A tmux pane retries its gateway,
+    /// a Rex pane its connection.
+    func retryIfReconnectGaveUp() -> Bool {
+        if isRexPane {
+            guard let controller = RexController.controller(for: self), case .failed = controller.phase else { return false }
+            controller.retryNow()
+            return true
+        }
+        let owner = tmuxPaneBinding.flatMap {
+            TmuxWindowRegistry.gatewayView(ownerTerminalUUID: $0.parentUUID)
+        } ?? self
+        guard case .manualReconnectRequired = owner.reconnectionManager?.state else { return false }
+        owner.manualReconnect()
+        return true
     }
 
-    /// Whether size report filtering should be active right now for this session.
-    /// Currently scoped to trzsz (tssh) sessions only, where the issue is observed.
-    /// Checks dynamically so it tracks LocalShellSession mode changes (e.g., user
-    /// typed `tssh` at a local prompt, or returned to local shell after embedded session).
-    func shouldFilterSizeReportsNow(session: TerminalSession) -> Bool {
-        switch connectionConfig {
-        case .trzsz, .trzszTransfer:
-            return true
-        case .shellLaunchedTrzsz:
-            #if !targetEnvironment(macCatalyst)
-            if let localSession = session as? LocalShellSession {
-                return localSession.sessionMode.isTrzsz
-            }
-            #endif
-            return true
-        case .local:
-            #if !targetEnvironment(macCatalyst)
-            if let localSession = session as? LocalShellSession {
-                return localSession.sessionMode.isTrzsz
-            }
-            #endif
-            return false
-        default:
-            return false
-        }
+    func cancelReconnection() {
+        sessionController.cancelReconnection()
     }
 
     /// Monitors Ghostty's response pipe for terminal responses (e.g., cursor position queries)

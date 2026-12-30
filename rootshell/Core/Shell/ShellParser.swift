@@ -27,12 +27,30 @@ nonisolated final class ShellParser: @unchecked Sendable {
     /// Parse the entire input and return the top-level command.
     func parse() throws -> ShellCommand {
         skipNewlines()
+        if tokenizer.peek() == .eof {
+            if let error = tokenizer.syntaxError { throw error }
+            return .sequence([])
+        }
         let cmd = try parseList()
         let tok = tokenizer.peek()
+        if let error = tokenizer.syntaxError { throw error }
         if tok != .eof {
             throw ShellError.syntaxError(line: tokenizer.currentLine, "unexpected token: \(tok)")
         }
         return cmd
+    }
+
+    /// Check the entire script without expanding words or running commands.
+    /// Balanced substitutions still need their own shell grammar checked.
+    /// Use a worklist so nested substitutions do not recurse on the stack.
+    static func checkSyntax(_ source: String) throws {
+        var pending = [source]
+        while let body = pending.popLast() {
+            let scanner = ShellTokenizer(source: body)
+            scanner.substitutionBodies = []
+            _ = try ShellParser(tokenizer: scanner).parse()
+            pending.append(contentsOf: scanner.substitutionBodies ?? [])
+        }
     }
 
     // MARK: - List (sequence of and_or separated by ; or newline)
@@ -79,26 +97,20 @@ nonisolated final class ShellParser: @unchecked Sendable {
 
     /// and_or : pipeline (('&&' | '||') pipeline)*
     private func parseAndOr() throws -> ShellCommand {
-        var left = try parsePipeline()
+        let first = try parsePipeline()
+        var links: [AndOrLink] = []
 
         while true {
-            let tok = tokenizer.peek()
-            if tok == .andIf {
-                _ = tokenizer.next()
-                skipNewlines()
-                let right = try parsePipeline()
-                left = .andOr(left, .and, right)
-            } else if tok == .orIf {
-                _ = tokenizer.next()
-                skipNewlines()
-                let right = try parsePipeline()
-                left = .andOr(left, .or, right)
-            } else {
-                break
+            let op: AndOrOp
+            switch tokenizer.peek() {
+            case .andIf: op = .and
+            case .orIf: op = .or
+            default: return links.isEmpty ? first : .andOr(first, links)
             }
+            _ = tokenizer.next()
+            skipNewlines()
+            links.append(AndOrLink(op: op, command: try parsePipeline()))
         }
-
-        return left
     }
 
     // MARK: - Pipeline
@@ -135,6 +147,7 @@ nonisolated final class ShellParser: @unchecked Sendable {
 
     /// command : compound_command | function_def | simple_command
     private func parseCommand() throws -> ShellCommand {
+        try ShellStack.check("command")
         let tok = tokenizer.peek()
 
         // Compound commands (while…done < file, if…fi > out, etc.) can carry
@@ -645,8 +658,9 @@ nonisolated final class ShellParser: @unchecked Sendable {
     /// - `\u{E001}...\u{E002}` → `.singleQuoted(content)` — no expansion inside
     /// - `\u{E003}...\u{E004}` → `.doubleQuoted(parts)` — `$` expansions parsed inside, but no glob
     /// - Unquoted text → `.literal` with `$` expansions parsed normally
-    func parseShellWord(from text: String) -> ShellWord {
-        let scalars = Array(text.unicodeScalars)
+    /// - A leading `~` prefix → `.tilde` (off for here-doc lines)
+    func parseShellWord(from text: String, tildeExpansion: Bool = true) -> ShellWord {
+        var scalars = Array(text.unicodeScalars)
         guard !scalars.isEmpty else { return .literal("") }
 
         let sqStart = ShellTokenizer.singleQuoteStart.unicodeScalars.first!
@@ -657,6 +671,17 @@ nonisolated final class ShellParser: @unchecked Sendable {
         var parts: [ShellWord] = []
         var literal = ""
         var i = 0
+
+        if tildeExpansion, let (tilde, rest) = Self.parseTildePrefix(scalars) {
+            parts.append(tilde)
+            scalars = rest
+        } else if tildeExpansion, let eq = Self.assignmentPrefixLength(scalars),
+                  let (tilde, rest) = Self.parseTildePrefix(Array(scalars[eq...])) {
+            // `export dir=~/work`: bash expands a tilde after `name=` in any word.
+            parts.append(.literal(String(String.UnicodeScalarView(scalars[..<eq]))))
+            parts.append(tilde)
+            scalars = rest
+        }
 
         func flushLiteral() {
             if !literal.isEmpty {
@@ -742,9 +767,81 @@ nonisolated final class ShellParser: @unchecked Sendable {
         return .concat(parts)
     }
 
-    /// Parse `$`-expansion sequences from a scalar array (used for both unquoted
-    /// and double-quoted regions).
+    /// Length of a leading `name=`, where name is a shell identifier.
+    private static func assignmentPrefixLength(_ scalars: [UnicodeScalar]) -> Int? {
+        func isIdentifier(_ c: UnicodeScalar, first: Bool) -> Bool {
+            c == "_" || (c >= "A" && c <= "Z") || (c >= "a" && c <= "z") || (!first && c >= "0" && c <= "9")
+        }
+        guard let first = scalars.first, isIdentifier(first, first: true) else { return nil }
+        var i = 1
+        while i < scalars.count, isIdentifier(scalars[i], first: false) { i += 1 }
+        return i < scalars.count && scalars[i] == "=" ? i + 1 : nil
+    }
+
+    /// The tilde prefix runs from a leading `~` to the first `/`. Quoted text
+    /// may be part of the name so `~"My Folder"/x` and `~"My Folder/x"` can
+    /// name a bookmark; any expansion inside the prefix disables it, as in
+    /// POSIX. Returns the tilde and the scalars left to parse.
+    private static func parseTildePrefix(_ scalars: [UnicodeScalar]) -> (ShellWord, [UnicodeScalar])? {
+        guard scalars.first == "~" else { return nil }
+        let sqStart = ShellTokenizer.singleQuoteStart.unicodeScalars.first!
+        let sqEnd   = ShellTokenizer.singleQuoteEnd.unicodeScalars.first!
+        let dqStart = ShellTokenizer.doubleQuoteStart.unicodeScalars.first!
+        let dqEnd   = ShellTokenizer.doubleQuoteEnd.unicodeScalars.first!
+
+        var name = String.UnicodeScalarView()
+        var quoted = false
+        // The prefix as written: unquoted runs and quoted runs, for when it
+        // doesn't resolve and must keep its own quoting.
+        var segments: [ShellWord] = []
+        var unquoted = String.UnicodeScalarView(["~"])
+
+        func tilde() -> ShellWord {
+            if !unquoted.isEmpty { segments.append(.literal(String(unquoted))) }
+            let literal: ShellWord = segments.count == 1 ? segments[0] : .concat(segments)
+            return .tilde(name: String(name), quoted: quoted, literal: literal)
+        }
+
+        var i = 1
+        while i < scalars.count, scalars[i] != "/" {
+            let c = scalars[i]
+            if c == sqStart || c == dqStart {
+                if !unquoted.isEmpty { segments.append(.literal(String(unquoted))) }
+                unquoted = String.UnicodeScalarView()
+                let close = c == sqStart ? sqEnd : dqEnd
+                var run = String.UnicodeScalarView()
+                var j = i + 1
+                while j < scalars.count, scalars[j] != close {
+                    let q = scalars[j]
+                    if q == "/" {
+                        // The name ends inside the quotes; reopen them for the rest.
+                        if !run.isEmpty { segments.append(.singleQuoted(String(run))) }
+                        return (tilde(), [c] + scalars[j...])
+                    }
+                    if c == dqStart, q == "$" || q == "`" || q == "\\" { return nil }
+                    name.append(q)
+                    run.append(q)
+                    quoted = true
+                    j += 1
+                }
+                guard j < scalars.count else { return nil }
+                segments.append(.singleQuoted(String(run)))
+                quoted = true
+                i = j + 1
+                continue
+            }
+            if c == "$" || c == "`" { return nil }
+            name.append(c)
+            unquoted.append(c)
+            i += 1
+        }
+        return (tilde(), Array(scalars[i...]))
+    }
+
+    /// Parse expansions inside a double-quoted region.
     private func parseExpansions(in scalars: [UnicodeScalar]) -> [ShellWord] {
+        let escapeStart = ShellTokenizer.singleQuoteStart.unicodeScalars.first!
+        let escapeEnd = ShellTokenizer.singleQuoteEnd.unicodeScalars.first!
         var parts: [ShellWord] = []
         var literal = ""
         var i = 0
@@ -758,6 +855,14 @@ nonisolated final class ShellParser: @unchecked Sendable {
 
         while i < scalars.count {
             let c = scalars[i]
+
+            // readDoubleQuotedRaw marks escaped dollars and backticks with
+            // the same one-scalar literal region as an unquoted escape.
+            if c == escapeStart, i + 2 < scalars.count, scalars[i + 2] == escapeEnd {
+                literal.unicodeScalars.append(scalars[i + 1])
+                i += 3
+                continue
+            }
 
             if c == "$" && i + 1 < scalars.count {
                 if let (word, newI) = tryParseDollarExpansion(scalars, at: i) {
@@ -861,6 +966,9 @@ nonisolated final class ShellParser: @unchecked Sendable {
     // MARK: - Parameter Expansion Parsing
 
     private func parseParamExpansion(_ content: String) -> ShellWord {
+        // `${a:-${b:-...}}` recurses through parseShellWord. The expansion
+        // reports a bad substitution instead.
+        guard ShellStack.hasHeadroom() else { return .paramExpansion(.bad(content)) }
         let scalars = Array(content.unicodeScalars)
         guard !scalars.isEmpty else { return .paramExpansion(.simple("")) }
 
@@ -1349,30 +1457,30 @@ nonisolated final class ShellParser: @unchecked Sendable {
 
     /// Split the `[[ ... ]]` interior on whitespace outside PUA-quoted regions.
     private static func splitDoubleBracketTokens(_ text: String) -> [String] {
-        let sqStart = ShellTokenizer.singleQuoteStart
-        let sqEnd = ShellTokenizer.singleQuoteEnd
-        let dqStart = ShellTokenizer.doubleQuoteStart
-        let dqEnd = ShellTokenizer.doubleQuoteEnd
+        let sqStart = ShellTokenizer.singleQuoteStart.unicodeScalars.first!
+        let sqEnd = ShellTokenizer.singleQuoteEnd.unicodeScalars.first!
+        let dqStart = ShellTokenizer.doubleQuoteStart.unicodeScalars.first!
+        let dqEnd = ShellTokenizer.doubleQuoteEnd.unicodeScalars.first!
 
         var tokens: [String] = []
         var current = ""
         var quoteDepth = 0
 
-        for ch in text {
+        // A combining mark can share a Character with the preceding quote
+        // marker. Count each marker independently, including nested escapes.
+        for ch in text.unicodeScalars {
             if ch == sqStart || ch == dqStart {
                 quoteDepth += 1
-                current.append(ch)
             } else if ch == sqEnd || ch == dqEnd {
                 quoteDepth = max(0, quoteDepth - 1)
-                current.append(ch)
             } else if quoteDepth == 0 && (ch == " " || ch == "\t" || ch == "\n") {
                 if !current.isEmpty {
                     tokens.append(current)
                     current = ""
                 }
-            } else {
-                current.append(ch)
+                continue
             }
+            current.unicodeScalars.append(ch)
         }
         if !current.isEmpty { tokens.append(current) }
         return tokens

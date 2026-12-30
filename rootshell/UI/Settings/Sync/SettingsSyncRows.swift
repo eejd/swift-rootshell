@@ -8,6 +8,7 @@
 import SwiftUI
 
 struct SettingsSyncRows: View {
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
     @State private var syncManager = CloudKitSyncManager.shared
     @State private var coordinator = SettingsSyncCoordinator.shared
     @State private var isBusy = false
@@ -37,12 +38,14 @@ struct SettingsSyncRows: View {
         .themedRow()
         .sheet(item: $mergePreview) { preview in
             SettingsSyncMergeSheet(preview: preview) { mergePreview = nil }
+                .themedSubSheet(sheetThemeColors)
         }
 
         if isEnabled {
             let pinnable = SyncedGroups.pinnable
             NavigationLink {
                 SyncedGroupsView()
+                    .settingsCloseItem()
             } label: {
                 HStack(spacing: 12) {
                     SettingsIcon(systemName: "square.grid.2x2")
@@ -57,6 +60,7 @@ struct SettingsSyncRows: View {
 
             NavigationLink {
                 PinnedSettingsView()
+                    .settingsCloseItem()
             } label: {
                 HStack(spacing: 12) {
                     SettingsIcon(systemName: "pin")

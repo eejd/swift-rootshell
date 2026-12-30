@@ -33,10 +33,35 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
     static let fieldSeparator: Character = "\u{E005}"
     static let emptyAtMarker:  Character = "\u{E006}"
 
+    /// A backslash-escaped character becomes a one-character single-quoted
+    /// region, so it is never field-split, globbed or expanded.
+    private static func quotedEscape(_ c: UnicodeScalar) -> String {
+        String(singleQuoteStart) + String(Character(c)) + String(singleQuoteEnd)
+    }
+
     private let source: String
     private var chars: String.UnicodeScalarView
     private var index: String.UnicodeScalarView.Index
     private var line: Int = 1
+
+    // Completion and routing also use this nonthrowing scanner. The parser
+    // must reject incomplete input before executing any part of the list.
+    private(set) var syntaxError: ShellError?
+
+    /// Enabled only by -n. Ordinary execution parses substitutions lazily.
+    /// Record at the scanner so assignments and redirect targets are covered
+    /// even when their words aren't expanded until runtime.
+    var substitutionBodies: [String]?
+
+    private func missingDelimiter(_ delimiter: UnicodeScalar) {
+        if syntaxError == nil {
+            syntaxError = .syntaxError(line: line, "unexpected EOF looking for matching \(delimiter)")
+        }
+    }
+
+    private func finishQuote(_ quote: UnicodeScalar) {
+        if !advanceIf(quote) { missingDelimiter(quote) }
+    }
 
     /// Whether the next word should be checked for keyword status.
     /// True at start of input, after `;`, `\n`, `&&`, `||`, `|`, `then`, `do`, etc.
@@ -266,6 +291,14 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
         // so the parser can split the interior on unquoted whitespace and
         // hand operands to parseShellWord with real quote semantics.
         while let ch = currentChar() {
+            if ch == "$", peekChar() == "(" {
+                content += readDollarParen()
+                continue
+            }
+            if ch == "`" {
+                content += readBacktickSubstitution()
+                continue
+            }
             if ch == "'" {
                 content += String(Self.singleQuoteStart) + readSingleQuotedRaw() + String(Self.singleQuoteEnd)
                 continue
@@ -336,8 +369,32 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
         for spec in specs {
             let content = collectHeredocBody(delimiter: spec.delimiter, stripTabs: spec.stripTabs)
             spec.collectedContent = content
+            if substitutionBodies != nil && !spec.quoted {
+                collectHeredocSubstitutions(content)
+            }
             collectedHeredocs.append((delimiter: spec.delimiter, content: content, quoted: spec.quoted))
         }
+    }
+
+    /// Quotes and comments in heredoc text are literal. Only unescaped
+    /// substitutions need syntax checks, and quoted delimiters disable them.
+    private func collectHeredocSubstitutions(_ content: String) {
+        let body = ShellTokenizer(source: content)
+        body.substitutionBodies = []
+        while let c = body.currentChar() {
+            if c == "\\" {
+                body.advance()
+                body.advance()
+            } else if c == "$", body.peekChar() == "(" {
+                _ = body.readDollarParen()
+            } else if c == "`" {
+                _ = body.readBacktickSubstitution()
+            } else {
+                body.advance()
+            }
+        }
+        if syntaxError == nil { syntaxError = body.syntaxError }
+        substitutionBodies?.append(contentsOf: body.substitutionBodies ?? [])
     }
 
     /// Retrieve and consume the next collected here-document matching a delimiter.
@@ -418,7 +475,7 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
             if let next = currentChar(), next == ">" {
                 advance()
                 let target = readRedirectTarget()
-                return .redirect(Redirection(op: .duplicateOutput, target: target))
+                return .redirect(Redirection(op: .outputAndError, target: target))
             }
             inCommandPosition = true
             seenNonAssignment = false
@@ -510,9 +567,21 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
         return .redirect(Redirection(op: .outputTo, target: target))
     }
 
+    private func missingRedirectTarget() {
+        guard syntaxError == nil else { return }
+        let token = currentChar().map(String.init) ?? "EOF"
+        syntaxError = .syntaxError(line: line, "expected redirection target before \(token)")
+    }
+
     private func readRedirectTarget() -> String {
         skipSpacesAndTabs()
         var result = ""
+        defer {
+            // Quoted empty operands contain quote markers and are valid
+            // syntax even though opening the empty pathname will fail.
+            if result.isEmpty { missingRedirectTarget() }
+        }
+        if currentChar() == "#" { return result }
 
         // bash process substitution as a redirect target: `< <(cmd)` or
         // `> >(cmd)`. Consume the whole `<(…)` or `>(…)` (with matching
@@ -543,7 +612,7 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
             if c == "\\" {
                 advance()
                 if let escaped = advance() {
-                    result.append(String(escaped))
+                    result += Self.quotedEscape(escaped)
                 }
             } else if c == "'" {
                 result += String(Self.singleQuoteStart) + readSingleQuotedRaw() + String(Self.singleQuoteEnd)
@@ -568,7 +637,10 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
         var delimiter = ""
         var quoted = false
 
-        guard let c = currentChar() else { return ("EOF", false) }
+        guard let c = currentChar(), !"#;|&<>()\n".unicodeScalars.contains(c) else {
+            missingRedirectTarget()
+            return ("", false)
+        }
 
         if c == "'" {
             // Quoted delimiter: <<'EOF'
@@ -576,7 +648,7 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
             while let ch = currentChar(), ch != "'" {
                 delimiter.append(String(advance()!))
             }
-            _ = advanceIf("'")
+            finishQuote("'")
             quoted = true
         } else if c == "\"" {
             // Double-quoted delimiter: <<"EOF"
@@ -584,7 +656,7 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
             while let ch = currentChar(), ch != "\"" {
                 delimiter.append(String(advance()!))
             }
-            _ = advanceIf("\"")
+            finishQuote("\"")
             quoted = true
         } else {
             // Unquoted delimiter
@@ -647,7 +719,7 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
                         advance()
                         continue
                     }
-                    currentPart.append(String(advance()!))
+                    currentPart += Self.quotedEscape(advance()!)
                 }
             } else if c == "'" {
                 // Single-quoted string — wrap in PUA markers so the parser
@@ -774,6 +846,11 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
             }
             result.append(String(advance()!))
         }
+        if depth > 0 {
+            missingDelimiter(")")
+        } else if !isArithmetic {
+            substitutionBodies?.append(String(result.dropFirst(2).dropLast()))
+        }
         return result
     }
 
@@ -794,6 +871,9 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
         }
         if currentChar() == "`" {
             result.append(String(advance()!)) // consume closing `
+            substitutionBodies?.append(String(result.dropFirst().dropLast()))
+        } else {
+            missingDelimiter("`")
         }
         return result
     }
@@ -806,7 +886,7 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
         while let c = currentChar(), c != "'" {
             content.append(String(advance()!))
         }
-        _ = advanceIf("'") // closing '
+        finishQuote("'")
         return content
     }
 
@@ -821,7 +901,11 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
                 advance()
                 if let next = currentChar() {
                     switch next {
-                    case "$", "`", "\"", "\\":
+                    case "$", "`":
+                        // The parser still scans this region for expansions.
+                        // Preserve an escaped introducer as a literal there too.
+                        content += Self.quotedEscape(advance()!)
+                    case "\"", "\\":
                         content.append(String(advance()!))
                     case "\n":
                         advance() // line continuation
@@ -832,11 +916,16 @@ nonisolated final class ShellTokenizer: @unchecked Sendable {
                 } else {
                     content.append("\\")
                 }
+            } else if c == "$", peekChar() == "(" {
+                // Inner quotes belong to the substitution, not this string.
+                content += readDollarParen()
+            } else if c == "`" {
+                content += readBacktickSubstitution()
             } else {
                 content.append(String(advance()!))
             }
         }
-        _ = advanceIf("\"") // closing "
+        finishQuote("\"")
         return content
     }
 

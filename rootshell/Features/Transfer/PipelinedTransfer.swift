@@ -28,6 +28,9 @@ nonisolated protocol ChunkWriter: Sendable {
     func abort() async
     /// True when a failed or aborted write leaves any existing destination untouched.
     var replacesAtomically: Bool { get }
+    /// Sets mode and mtime through the open handle, so a path swapped for a symlink after the open
+    /// can't redirect them (cf. OpenSSH bc01263f1). False when the writer has no such handle.
+    func applyAttributes(mode: UInt32?, modified: Date?) async throws -> Bool
 }
 
 nonisolated extension ChunkWriter {
@@ -36,6 +39,8 @@ nonisolated extension ChunkWriter {
     }
 
     var replacesAtomically: Bool { false }
+
+    func applyAttributes(mode: UInt32?, modified: Date?) async throws -> Bool { false }
 }
 
 /// Pipelined transfer operations that overlap multiple read/write requests
@@ -51,6 +56,12 @@ enum PipelinedTransfer {
 
     /// Files below this size use sequential transfer (2MB)
     nonisolated static let pipelineThreshold: UInt64 = 2_097_152
+
+    nonisolated struct Options: Sendable {
+        var bufferSize = chunkSize
+        var requests = pipelineDepth
+        var bytesPerSecond: Int?
+    }
 
     // MARK: - Error Type
 
@@ -84,6 +95,17 @@ enum PipelinedTransfer {
 
         func close() async throws {
             try await file.close()
+        }
+
+        func applyAttributes(mode: UInt32?, modified: Date?) async throws -> Bool {
+            var attributes = SFTPFileAttributes()
+            // No setuid/setgid/sticky on copied files, as OpenSSH's sftp.
+            attributes.permissions = mode.map { $0 & 0o777 }
+            if let modified {
+                attributes.accessModificationTime = .init(accessTime: modified, modificationTime: modified)
+            }
+            try await file.setAttributes(attributes)
+            return true
         }
     }
 
@@ -138,33 +160,54 @@ enum PipelinedTransfer {
             guard ownsDescriptor else { return }
             guard Darwin.close(descriptor) == 0 else { throw LocalIOError(underlying: POSIXError.current) }
         }
+
+        func applyAttributes(mode: UInt32?, modified: Date?) async throws -> Bool {
+            if let mode, fchmod(descriptor, mode_t(mode & 0o777)) != 0 {
+                throw LocalIOError(underlying: POSIXError.current)
+            }
+            if let modified {
+                let seconds = modified.timeIntervalSince1970.rounded(.down)
+                let time = timespec(tv_sec: Int(seconds), tv_nsec: Int((modified.timeIntervalSince1970 - seconds) * 1_000_000_000))
+                var times = [time, time]
+                guard futimens(descriptor, &times) == 0 else { throw LocalIOError(underlying: POSIXError.current) }
+            }
+            return true
+        }
     }
 
     // MARK: - Copy
 
     /// Copies `size` bytes (or to EOF when unknown) from `reader` to `writer`.
     /// `onProgress` receives the cumulative byte count; neither end is closed here.
+    /// Past `maxSize` it throws EFBIG, including a file read to EOF that grows or misreports.
     static func copy(
         from reader: some ChunkReader,
         to writer: some ChunkWriter,
         size: UInt64?,
+        maxSize: UInt64? = nil,
+        options: Options = Options(),
         onProgress: @MainActor (Int64) -> Void
     ) async throws {
-        guard let size, size >= pipelineThreshold else {
-            try await copySequential(from: reader, to: writer, onProgress: onProgress)
+        if let size, let maxSize, size > maxSize { throw POSIXError(.EFBIG) }
+        let chunkSize = options.bufferSize
+        // Throttled copies keep one bounded request in flight, so the pipeline
+        // cannot burst several megabytes ahead of the configured limit.
+        guard let size, size >= pipelineThreshold, options.bytesPerSecond == nil else {
+            try await copySequential(from: reader, to: writer, size: size, maxSize: maxSize, options: options, onProgress: onProgress)
             return
         }
 
-        let totalChunks = Int((size + UInt64(chunkSize) - 1) / UInt64(chunkSize))
-        var nextChunk = 0
+        // No `size + chunk - 1`: a peer-reported size near UInt64.max would overflow.
+        let totalChunks = size / UInt64(chunkSize) + (size % UInt64(chunkSize) == 0 ? 0 : 1)
+        var nextChunk: UInt64 = 0
         var completed: Int64 = 0
 
         try await withThrowingTaskGroup(of: Int64.self) { group in
             // Each child moves its whole range, looping on short reads: SFTP servers
             // commonly cap read responses (OpenSSH: 256KB), below the 1MB request.
-            func submit(_ chunkIndex: Int) {
-                let rangeStart = UInt64(chunkIndex) * UInt64(chunkSize)
-                let rangeEnd = min(rangeStart + UInt64(chunkSize), size)
+            func submit(_ chunkIndex: UInt64) {
+                let rangeStart = chunkIndex * UInt64(chunkSize)
+                let rangeEnd = rangeStart + min(UInt64(chunkSize), size - rangeStart)
                 group.addTask {
                     var offset = rangeStart
                     while offset < rangeEnd {
@@ -180,7 +223,7 @@ enum PipelinedTransfer {
                 }
             }
 
-            while nextChunk < min(pipelineDepth, totalChunks) {
+            while nextChunk < min(UInt64(options.requests), totalChunks) {
                 submit(nextChunk)
                 nextChunk += 1
             }
@@ -197,19 +240,31 @@ enum PipelinedTransfer {
         }
     }
 
-    /// Sequential copy for small files or unknown sizes, using the 1MB chunk size.
+    /// Sequential copy for small files, unknown sizes and rate-limited transfers.
     private static func copySequential(
         from reader: some ChunkReader,
         to writer: some ChunkWriter,
+        size: UInt64?,
+        maxSize: UInt64?,
+        options: Options,
         onProgress: @MainActor (Int64) -> Void
     ) async throws {
         var offset: UInt64 = 0
+        let start = ContinuousClock.now
+        let chunkSize = min(options.bufferSize, options.bytesPerSecond.map { UInt32(max(1, $0 / 8)) } ?? options.bufferSize)
         while true {
             try Task.checkCancellation()
             let data = try await reader.read(at: offset, length: chunkSize)
-            if data.isEmpty { break }
+            if data.isEmpty {
+                if let size, offset < size { throw TruncatedSourceError() }
+                break
+            }
+            if let maxSize, offset + UInt64(data.count) > maxSize { throw POSIXError(.EFBIG) }
             try await writer.write(data, at: offset)
             offset += UInt64(data.count)
+            if let rate = options.bytesPerSecond {
+                try await Task.sleep(until: start + .seconds(Double(offset) / Double(rate)), clock: .continuous)
+            }
             onProgress(Int64(offset))
         }
     }

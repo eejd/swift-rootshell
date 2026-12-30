@@ -74,6 +74,42 @@ final class VectorTests: XCTestCase {
         XCTAssertFalse(PushAcceptancePolicy(enabled: false, deviceID: "dev_1").accepts(env))
     }
 
+    func testEventIDValidation() {
+        for eid in ["", ".", "..", "abc\n", "abc\r\n", "a/b", String(repeating: "a", count: 65)] {
+            XCTAssertFalse(PushProtocol.isValidEventID(eid))
+        }
+        for eid in ["a", ".event", "a..b_0:-", String(repeating: "a", count: 64)] {
+            XCTAssertTrue(PushProtocol.isValidEventID(eid))
+        }
+    }
+
+    func testInvalidIDsLeaveSharedStateIntact() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let state = PushSharedState(container: dir)
+        let record = PushEventRecord(eid: "valid", status: nil, agent: nil, thread: nil, route: nil)
+        XCTAssertTrue(state.claim(record))
+        let policy = PushAcceptancePolicy(deviceID: "device", revokedSenderIDs: ["revoked"])
+        state.save(policy)
+
+        for eid in [".", "..", "abc\n", "../push-policy.json"] {
+            var invalid = record
+            invalid.eid = eid
+            // Invalid IDs skip bookkeeping without suppressing delivery.
+            XCTAssertTrue(state.claim(invalid))
+            XCTAssertEqual(state.load(), [record])
+            state.release(eid: eid)
+            XCTAssertEqual(state.loadPolicy(), policy)
+            XCTAssertEqual(state.load(), [record])
+            XCTAssertFalse(state.claim(record))
+        }
+
+        let directory = try XCTUnwrap(state.claimsURL).appendingPathComponent("unexpected")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        state.release(eid: "unexpected")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: directory.path))
+    }
+
     func testClaimRejectsDuplicateEventIDs() {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -103,6 +139,7 @@ final class VectorTests: XCTestCase {
         XCTAssertEqual(policy.deviceID, "dev_1")
         XCTAssertEqual(policy.revokedSenderIDs, ["snd_9"])
         XCTAssertTrue(policy.showsAgentLogos)
+        XCTAssertEqual(policy.notificationSound, .systemDefault)
     }
 
     func testPolicyPersistsDisabledAgentLogos() throws {
@@ -110,6 +147,18 @@ final class VectorTests: XCTestCase {
         let decoded = try JSONDecoder().decode(PushAcceptancePolicy.self, from: JSONEncoder().encode(original))
         XCTAssertEqual(decoded, original)
         XCTAssertFalse(decoded.showsAgentLogos)
+    }
+
+    func testPolicyPersistsNotificationSound() throws {
+        for sound in [PushNotificationSound.systemDefault, .none, .named("notif_cascade.wav")] {
+            let original = PushAcceptancePolicy(deviceID: "dev_1", notificationSound: sound)
+            let decoded = try JSONDecoder().decode(PushAcceptancePolicy.self, from: JSONEncoder().encode(original))
+            XCTAssertEqual(decoded, original)
+            XCTAssertEqual(decoded.notificationSound, sound)
+        }
+        XCTAssertEqual(PushNotificationSound.systemDefault.unNotificationSound, .default)
+        XCTAssertNil(PushNotificationSound.none.unNotificationSound)
+        XCTAssertNotNil(PushNotificationSound.named("notif_cascade.wav").unNotificationSound)
     }
 
     func testSwiftSealRoundTrip() throws {

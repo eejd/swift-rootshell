@@ -8,6 +8,53 @@ final class PaneZoomSelectionTests: XCTestCase {
         XCTAssertEqual(selection.consume("2"), .selected(91))
     }
 
+    func testPaneSwipeStepsToNeighboursAndWraps() {
+        XCTAssertEqual((0..<3).map { PaneSwipeMotion.target(from: $0, count: 3, forward: true) }, [1, 2, 0])
+        XCTAssertEqual((0..<3).map { PaneSwipeMotion.target(from: $0, count: 3, forward: false) }, [2, 0, 1])
+    }
+
+    func testPaneSwipeNeedsAnotherPane() {
+        XCTAssertNil(PaneSwipeMotion.target(from: 0, count: 1, forward: true))
+        XCTAssertNil(PaneSwipeMotion.target(from: 0, count: 0, forward: false))
+        XCTAssertNil(PaneSwipeMotion.target(from: 3, count: 3, forward: true))
+    }
+
+    func testPaneSwipeFollowsTheFingerInItsOwnDirection() {
+        XCTAssertEqual(PaneSwipeMotion.progress(translation: -100, sign: -1, width: 400), 0.5)
+        XCTAssertEqual(PaneSwipeMotion.progress(translation: 100, sign: 1, width: 400), 0.5)
+        XCTAssertEqual(PaneSwipeMotion.progress(translation: 50, sign: -1, width: 400), 0)
+        XCTAssertEqual(PaneSwipeMotion.progress(translation: -900, sign: -1, width: 400), 1)
+    }
+
+    func testMiniaturesStayFiniteAndInsideTheMap() {
+        let map = CGRect(x: 10, y: 10, width: 60, height: 130)
+        let size = CGSize(width: 400, height: 800)
+        let frames = [
+            CGRect(x: 0, y: 0, width: 400, height: 800), CGRect(x: 200, y: 0, width: 1, height: 800),
+            CGRect(x: 900, y: 900, width: 100, height: 100), CGRect(x: -500, y: -500, width: 100, height: 100),
+            CGRect(x: 399, y: 799, width: 0, height: 0), .null, .infinite,
+            CGRect(x: CGFloat.nan, y: 0, width: CGFloat.infinity, height: 10),
+        ]
+        for frame in frames {
+            for size in [size, .zero] {
+                let mini = PaneSwipeMotion.miniature(of: frame, in: size, map: map)
+                XCTAssertTrue([mini.minX, mini.minY, mini.width, mini.height].allSatisfy(\.isFinite), "\(frame)")
+                XCTAssertFalse(mini.isEmpty, "\(frame)")
+                XCTAssertTrue(map.insetBy(dx: -0.01, dy: -0.01).contains(mini), "\(frame) \(mini)")
+            }
+        }
+        XCTAssertEqual(PaneSwipeMotion.miniature(of: CGRect(x: 200, y: 400, width: 200, height: 400), in: size, map: map),
+                       CGRect(x: 41.5, y: 76.5, width: 27, height: 62))
+    }
+
+    func testPaneSwipeCommitsPastHalfwayOrOnAFlick() {
+        XCTAssertTrue(PaneSwipeMotion.commits(progress: 0.5, velocity: 0, sign: -1))
+        XCTAssertFalse(PaneSwipeMotion.commits(progress: 0.4, velocity: -200, sign: -1))
+        XCTAssertTrue(PaneSwipeMotion.commits(progress: 0.1, velocity: -900, sign: -1))
+        XCTAssertFalse(PaneSwipeMotion.commits(progress: 0.9, velocity: 900, sign: -1))
+        XCTAssertFalse(PaneSwipeMotion.commits(progress: 0, velocity: 0, sign: 1))
+    }
+
     func testTwoPaneSwapHasOneSelectableTarget() throws {
         var selection = try XCTUnwrap(PaneZoomSelection(paneIDs: [42, 7], excludingPaneID: 42))
         XCTAssertEqual(selection.labels, ["1"])

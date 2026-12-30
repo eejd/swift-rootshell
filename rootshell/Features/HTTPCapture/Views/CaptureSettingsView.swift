@@ -59,14 +59,14 @@ struct CaptureSettingsView: View {
                     HostRulesEditor(rules: mitmHosts)
                 } label: {
                     LabeledContent(String(localized: "Decrypted Hosts", comment: "HTTP capture settings row")) {
-                        Text(hostSummary).foregroundStyle(.secondary)
+                        Text(hostSummary).themedDetail()
                     }
                 }
                 NavigationLink {
                     RewriteRulesList()
                 } label: {
                     LabeledContent(String(localized: "Rewrite Rules", comment: "HTTP capture settings row")) {
-                        Text("\(CaptureController.rewriteRules().filter(\.enabled).count)").foregroundStyle(.secondary)
+                        Text("\(CaptureController.rewriteRules().filter(\.enabled).count)").themedDetail()
                     }
                 }
             } header: {
@@ -136,7 +136,7 @@ struct CaptureSettingsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button(String(localized: "Done", comment: "Done button")) {
+                PanelBarButton.confirm(title: String(localized: "Done", comment: "Done button")) {
                     saveDNS()
                     dismiss()
                 }
@@ -206,7 +206,7 @@ struct CaptureStatusText: View {
             Text(text)
         }
         .font(.subheadline)
-        .foregroundStyle(color)
+        .themedForeground(color)
         .lineLimit(1)
         .fixedSize()
     }
@@ -243,7 +243,7 @@ struct CATrustGuideView: View {
                 }
                 if let fingerprint = ca.fingerprint {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("SHA-256").font(.caption).foregroundStyle(.secondary)
+                        Text("SHA-256").font(.caption).themedDetail()
                         Text(fingerprint).font(.caption2.monospaced()).textSelection(.enabled)
                     }
                 }
@@ -293,7 +293,7 @@ struct CATrustGuideView: View {
             Section {
                 Text("Firefox uses its own certificate store; enable security.enterprise_roots.enabled in about:config to trust system certificates.")
                     .font(.footnote)
-                    .foregroundStyle(.secondary)
+                    .themedDetail()
             }
             .themedRow()
         }
@@ -305,7 +305,7 @@ struct CATrustGuideView: View {
         .toolbar {
             if showsDone {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(String(localized: "Done", comment: "Done button")) { dismiss() }
+                    PanelBarButton.confirm(title: String(localized: "Done", comment: "Done button")) { dismiss() }
                 }
             }
         }
@@ -382,7 +382,7 @@ struct CATrustGuideView: View {
         Section {
             stepRow(1, String(localized: "Download the profile", comment: "HTTP capture CA install step")) {
                 Button(String(localized: "Download Profile", comment: "HTTP capture CA action")) { downloadProfile() }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.readableProminent)
             }
             stepRow(2, String(localized: "Install it in Settings › General › VPN & Device Management (or Profile Downloaded at the top of Settings).", comment: "HTTP capture CA install step")) {
                 Button(String(localized: "Open Settings", comment: "HTTP capture CA action")) {

@@ -4,7 +4,8 @@
 //
 //  Drag and drop for the file manager. Pane-to-pane drags carry the source
 //  pane in the model, so they queue a normal transfer. Files dragged out are
-//  offered as real files (remote ones download on demand); files dropped in
+//  offered as real files (remote ones download on demand), and Copy to
+//  Clipboard puts them on the pasteboard after downloading; files dropped in
 //  from Files or Finder, or pasted from the clipboard, are staged locally,
 //  then copied like any transfer.
 //
@@ -26,13 +27,17 @@ extension FileManagerModel {
     struct DragPayload {
         let side: FilePaneModel.Side
         let endpoint: FileEndpoint
-        let paths: [String]
+        let sources: [TransferJob.Source]
         let startedAt = Date()
     }
 
     func beginDrag(of entries: [RFEntry], from side: FilePaneModel.Side) -> NSItemProvider {
         let pane = pane(side)
-        dragPayload = DragPayload(side: side, endpoint: pane.endpoint, paths: entries.map(\.path))
+        dragPayload = DragPayload(
+            side: side,
+            endpoint: pane.endpoint,
+            sources: entries.map { TransferJob.Source(path: $0.path, isDirectory: $0.isDirectory) }
+        )
         guard let first = entries.first else { return NSItemProvider() }
 
         let provider = NSItemProvider()
@@ -62,20 +67,74 @@ extension FileManagerModel {
         return provider
     }
 
+    /// The latest Copy to Clipboard in any window; a newer one cancels it.
+    private static var clipboardTask: Task<Void, Never>?
+
+    /// Puts `entries` on the system clipboard under their own names; folders refuse the copy.
+    /// Remote files download first: a lazy provider can't fetch once the app is in the background.
+    func copyToClipboard(_ entries: [RFEntry], from side: FilePaneModel.Side) {
+        guard !entries.isEmpty, !entries.contains(where: \.isDirectory) else {
+            errorMessage = FileManagerActionError.nothingToCopy.localizedDescription
+            return
+        }
+        // Held so a pane leaving this host can't let the pool close it mid-download.
+        let endpoint = pane(side).endpoint
+        let prompts = prompts
+        let changeCount = UIPasteboard.general.changeCount
+        FileConnectionPool.shared.retain(endpoint)
+        Self.clipboardTask?.cancel()
+        Self.clipboardTask = Task {
+            var urls: [URL] = []
+            var downloads: [URL] = []
+            var published = false
+            defer {
+                FileConnectionPool.shared.release(endpoint)
+                // Downloads of a copy that never reaches the clipboard would otherwise sit in Caches.
+                if !published { downloads.forEach(FileManagerPreviewCache.discard) }
+            }
+            do {
+                let fs = try await FileConnectionPool.shared.fileSystem(for: endpoint, purpose: .transfer, prompts: prompts)
+                // A local backend hands back the files themselves, which are never ours to remove.
+                let downloading = if case .local = fs.backend { false } else { true }
+                for entry in entries {
+                    let url = try await FileManagerPreviewCache.localURL(for: entry, fs: fs)
+                    urls.append(url)
+                    if downloading { downloads.append(url) }
+                }
+                // Something copied in another app during a slow download wins.
+                guard !Task.isCancelled, UIPasteboard.general.changeCount == changeCount else { return }
+                // A file's provider also carries its URL, so a terminal paste gets the path, not the contents.
+                var providers: [NSItemProvider] = []
+                for (url, entry) in zip(urls, entries) {
+                    guard let provider = NSItemProvider(contentsOf: url) else { throw FileManagerPreviewError.unavailable }
+                    provider.suggestedName = entry.name
+                    providers.append(provider)
+                }
+                UIPasteboard.general.setItemProviders(providers, localOnly: false, expirationDate: nil)
+                published = true
+            } catch FileManagerPreviewError.tooLarge {
+                errorMessage = FileManagerActionError.copyTooLarge.localizedDescription
+            } catch {
+                guard !Task.isCancelled else { return }
+                errorMessage = error.localizedDescription
+            }
+        }
+    }
+
     /// Queues a copy for a drop onto `side` (or into `directory` within it).
     func handleDrop(_ providers: [NSItemProvider], onto side: FilePaneModel.Side, directory: String?) -> Bool {
         // A drag abandoned mid-way leaves a payload behind; only trust it for the drop it names.
         if let payload = dragPayload,
            Date().timeIntervalSince(payload.startedAt) < 600,
-           let first = payload.paths.first,
-           providers.first?.suggestedName == FileTransferLogic.lastComponent(of: first) {
+           let first = payload.sources.first,
+           providers.first?.suggestedName == FileTransferLogic.lastComponent(of: first.path) {
             dragPayload = nil
             let target = directory ?? pane(side).path
             // Dropping a folder into itself, or back onto its own listing, is a no-op.
             guard !(payload.side == side && directory == nil),
-                  !payload.paths.contains(target) else { return false }
+                  !payload.sources.contains(where: { $0.isDirectory != false && $0.path.utf8.elementsEqual(target.utf8) }) else { return false }
             activeSide = side
-            receive(paths: payload.paths, from: payload.endpoint, into: side, directory: target)
+            receive(sources: payload.sources, from: payload.endpoint, into: side, directory: target)
             return true
         }
         let fileProviders = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.item.identifier) }
@@ -221,7 +280,9 @@ extension FileManagerModel {
 
     /// `suggested` (or a timestamp) with an extension that matches the bytes in `type`.
     private nonisolated static func pastedFileName(_ suggested: String?, type: UTType) -> String {
-        let name = suggested ?? {
+        // The source app picks the name; keep only its last component so it stays in the folder.
+        let safe = suggested.map { ($0 as NSString).lastPathComponent }.flatMap { FileTransferLogic.isSingleComponent($0) ? $0 : nil }
+        let name = safe ?? {
             let formatter = DateFormatter()
             formatter.dateFormat = "yyyyMMdd-HHmmss"
             return "paste-\(formatter.string(from: Date()))"

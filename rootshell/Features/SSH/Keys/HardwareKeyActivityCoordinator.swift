@@ -18,10 +18,10 @@
 //     is ever in flight. Rendering it on the focused terminal (rather than
 //     attributing to a specific TerminalView) keeps it robust across the many
 //     connection code paths and avoids "didn't show" gaps.
-//   - A short grace delay gates visibility: when the key is already inserted a
-//     wired sign completes in well under the grace, so the overlay never
-//     flashes. Only a genuine wait (key absent) or a touch-policy block (sign
-//     stalls on a finger) outlasts the grace and becomes visible.
+//   - A short grace delay gates the "insert" overlay, so a key already inserted
+//     never flashes it. The "touch" overlay follows the slot's touch policy:
+//     never for no-touch slots, at once for touch-always, and after a stall
+//     only when touch is cached or the firmware can't report the policy.
 //
 //  Apple FIDO2 is intentionally NOT routed here: iOS presents its own system
 //  sheet (insert + touch + transport) for ASAuthorizationController, so there
@@ -32,6 +32,7 @@
 
 import Foundation
 import os.log
+import enum YubiKit.FormFactor
 
 /// Coordinates the "insert / touch your YubiKey" overlay shown over the
 /// terminal during a PIV signing operation.
@@ -80,6 +81,9 @@ final class HardwareKeyActivityCoordinator {
     /// A user-visible PIV signing activity.
     struct Activity: Equatable, Sendable {
         var phase: Phase
+        var signingRoles: YubiKeyAlgorithm.SigningRoles? = nil
+        /// Which kind of YubiKey is being asked for.
+        var formFactor = FormFactor.unknown
     }
 
     /// The activity currently being presented, if any. Observed by the UI. Only
@@ -89,6 +93,9 @@ final class HardwareKeyActivityCoordinator {
     /// The current op's full intent (tracks every phase, shown or not). Distinct
     /// from `activity`, which is gated by `isUserActionable` + the grace delay.
     @ObservationIgnored private var intent: Activity?
+
+    /// PIN requests can occur while the insert/touch overlay is hidden.
+    var signingRoles: YubiKeyAlgorithm.SigningRoles? { intent?.signingRoles }
 
     @ObservationIgnored private var graceTask: Task<Void, Never>?
 
@@ -100,9 +107,9 @@ final class HardwareKeyActivityCoordinator {
 
     /// Begin tracking an SSH/agent PIV signing op. Nothing is shown yet — the
     /// phase driver decides if/when an overlay appears.
-    func beginActivity() {
+    func beginActivity(algorithm: YubiKeyAlgorithm, formFactor: FormFactor) {
         cancelGrace()
-        intent = Activity(phase: .working)
+        intent = Activity(phase: .working, signingRoles: algorithm.signingRoles, formFactor: formFactor)
         activity = nil
     }
 
@@ -117,6 +124,12 @@ final class HardwareKeyActivityCoordinator {
     /// Force a specific phase (used by the signer's touch-escalation timer).
     func update(phase: Phase) {
         applyPhase(phase)
+    }
+
+    /// Correct the YubiKey being drawn, once it has been read.
+    func update(formFactor: FormFactor) {
+        intent?.formFactor = formFactor
+        activity?.formFactor = formFactor
     }
 
     // MARK: - Phase driver (from YubiKeyConnectionManager.connectionState)

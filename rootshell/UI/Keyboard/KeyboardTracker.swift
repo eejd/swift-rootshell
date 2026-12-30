@@ -69,7 +69,6 @@ class KeyboardTracker {
     /// then counts as the layout returning, so the re-shown toolbar is not
     /// mistaken for a still-hidden keyboard and committed away on release.
     @MainActor private var overlayPreservationCoversInputViewOnly = false
-    @MainActor private var appTransitionPreservationCoversInputViewOnly = false
 
     @MainActor
     private func isPreservedLayoutFrameVisible(_ frame: CGRect, inputViewOnly: Bool) -> Bool {
@@ -80,6 +79,30 @@ class KeyboardTracker {
     /// True while the keyboard show/hide animation is in progress
     @MainActor
     private(set) var isKeyboardAnimating: Bool = false
+
+    /// True from willShow/willHide until the layout driven by the keyboard's
+    /// end frame has settled. Terminal resizes wait only this long, so the
+    /// grid reaches its final size while the keyboard is still moving.
+    @MainActor @ObservationIgnored
+    private(set) var isHoldingResizesForKeyboard: Bool = false
+
+    /// When the keyboard's end frame last changed or its layout settled.
+    @MainActor @ObservationIgnored
+    private var keyboardGeometryChangedAt: ContinuousClock.Instant? {
+        didSet { keyboardGeometryGeneration &+= 1 }
+    }
+
+    /// Counts keyboard geometry changes, so a consumer can act once per change.
+    @MainActor @ObservationIgnored
+    private(set) var keyboardGeometryGeneration: UInt64 = 0
+
+    /// A layout change this soon after a keyboard change is the keyboard's
+    /// own discrete step, not a live drag, and needs no size debounce.
+    @MainActor
+    var keyboardGeometryChangedRecently: Bool {
+        guard let changedAt = keyboardGeometryChangedAt else { return false }
+        return changedAt.duration(to: .now) < .milliseconds(300)
+    }
 
     /// True while iOS is hiding the software keyboard as part of an app
     /// inactive/background transition. During this window, consumers should
@@ -96,12 +119,24 @@ class KeyboardTracker {
     @MainActor
     private(set) var isPreservingSoftwareKeyboardForOverlay: Bool = false
 
+    /// True while an overlay in `window` has taken the keys off screen and only
+    /// their layout is held, so nothing covers what is drawn beneath them.
+    @MainActor
+    func isKeyboardHiddenByOverlay(in window: UIWindow?) -> Bool {
+        ignoredHiddenKeyboardFrameDuringOverlayPreservation && isPreservingKeyboardForOverlay(in: window)
+    }
+
     /// Consumers that freeze layout on preserved keyboard state check this OR
     /// of both preservation latches (app transition + overlay).
     @MainActor
     var isPreservingSoftwareKeyboardLayout: Bool {
         isPreservingSoftwareKeyboardForAppTransition || isPreservingSoftwareKeyboardForOverlay
     }
+
+    /// A released latch still owes its last frame for a moment; until then
+    /// `keyboardFrame` can be the pre-transition one.
+    @MainActor
+    var isAppTransitionKeyboardCommitPending: Bool { appTransitionKeyboardCommitTask != nil }
 
     /// Window-scoped read of the overlay latch: true only while the latch is
     /// armed AND the given window is the preservation owner's window (or
@@ -213,6 +248,11 @@ class KeyboardTracker {
     private var shortcutRecoveryModifierKeys: Set<GCKeyCode> = []
 
     @MainActor
+    var shortcutRecoverySides: Set<UIKeyboardHIDUsage> {
+        Set(shortcutRecoveryModifierKeys.compactMap { UIKeyboardHIDUsage(rawValue: Int($0.rawValue)) })
+    }
+
+    @MainActor
     var shortcutRecoveryModifierFlags: UIKeyModifierFlags {
         Self.modifierFlags(for: shortcutRecoveryModifierKeys)
     }
@@ -228,11 +268,54 @@ class KeyboardTracker {
     @MainActor
     private var keyboardAnimationSafetyTimer: Timer?
 
+    @MainActor @ObservationIgnored
+    private var keyboardResizeHoldTask: Task<Void, Never>?
+
+    /// Long enough for the paired willChangeFrame/willShow posts and the
+    /// SwiftUI padding pass they drive to coalesce into one resize.
+    private static let keyboardResizeHoldDuration: Duration = .milliseconds(50)
+
     @MainActor
     private var appTransitionKeyboardPreservationTask: Task<Void, Never>?
 
     @MainActor
     private var ignoredHiddenKeyboardFrameDuringPreservation = false
+
+    /// Last visible frame the active scene (or a rotated window) reported
+    /// while the app-transition latch held.
+    @MainActor
+    private var appTransitionReturnedKeyboardFrame: CGRect?
+
+    /// An uncommitted frame from the previous trip. A hide, an active or
+    /// rotated frame, or a hardware-confirmed frame from this trip outranks it.
+    @MainActor
+    private var appTransitionCarriedKeyboardFrame: CGRect?
+
+    /// Frames posted before the app is active are restoration noise (the
+    /// accessory detaches and reattaches); only a later one shows where the
+    /// keyboard settled.
+    @MainActor
+    private var appTransitionKeyboardReturnedWhileActive = false
+
+    /// The input window's size the held keyboard frame belongs to.
+    @MainActor
+    private var appTransitionWindowSize: CGSize?
+
+    /// The window rotated during this trip.
+    @MainActor
+    private var appTransitionWindowWasResized = false
+
+    /// The pending hide came from an uncommitted previous trip.
+    @MainActor
+    private var appTransitionHideIsCarried = false
+
+    /// Latest visible frame from the inactive scene. Untrusted on its own;
+    /// used only when the hardware keyboard changed during the trip.
+    @MainActor
+    private var appTransitionInactiveKeyboardFrame: CGRect?
+
+    @MainActor
+    private var appTransitionHardwareKeyboardAtArm = false
 
     @MainActor
     private var overlayKeyboardPreservationReleaseTask: Task<Void, Never>?
@@ -241,8 +324,22 @@ class KeyboardTracker {
     private var ignoredHiddenKeyboardFrameDuringOverlayPreservation = false
 
     /// Height threshold to treat a keyboard frame as an on-screen keyboard
-    private static let softwareKeyboardHeightThreshold: CGFloat = 120
+    static let softwareKeyboardHeightThreshold: CGFloat = 120
     private static let appTransitionKeyboardPreservationDuration: Duration = .milliseconds(750)
+    /// Quiet time after the returned keyboard's last frame before the latch
+    /// releases. Covers the with/without-accessory flaps on the way back.
+    private static let appTransitionKeyboardSettleDuration: Duration = .milliseconds(150)
+    /// How long a fresh frame from UIKit gets to supersede the latched one.
+    private static let appTransitionKeyboardCommitDelay: Duration = .milliseconds(100)
+    /// visionOS keyboard frames below this height are a hardware keyboard's bar.
+    private static let visionOSHardwareKeyboardMaxHeight: CGFloat = 100
+
+    @MainActor
+    private var appTransitionKeyboardCommitTask: Task<Void, Never>?
+
+    /// The frame (or `.zero` for a hide) the pending commit will apply.
+    @MainActor
+    private var appTransitionPendingCommitFrame: CGRect?
 
     /// True when the physical Cmd+Period system-cancel chord is down right now.
     /// Pure GCKeyboard poll used only to disambiguate an event that already
@@ -454,18 +551,34 @@ class KeyboardTracker {
         guard let scene = notification.object as? UIWindowScene,
               scene === inputOwnerWindow?.windowScene else { return }
         shortcutRecoveryModifierKeys.removeAll()
+        TerminalKeyRepeatManager.clearOneShots()
         stopTrackedKeyRepeat()
         beginAppTransitionKeyboardPreservationIfNeeded(autoClearIfAppStaysActive: true)
     }
 
     @MainActor
     private func beginAppTransitionKeyboardPreservationIfNeeded(autoClearIfAppStaysActive: Bool) {
-        guard isAnyInputViewPresented else { return }
+        guard isAnyInputViewPresented || isPreservingSoftwareKeyboardForAppTransition else { return }
         appTransitionKeyboardPreservationTask?.cancel()
         appTransitionKeyboardPreservationTask = nil
-        appTransitionPreservationCoversInputViewOnly = !isSoftwareKeyboardVisible
-        isPreservingSoftwareKeyboardForAppTransition = true
-        ignoredHiddenKeyboardFrameDuringPreservation = false
+        // Scene deactivation and app resignation both land here; a re-arm
+        // keeps what this trip already recorded.
+        if !isPreservingSoftwareKeyboardForAppTransition {
+            // An uncommitted result from the last trip may be the only record
+            // of it (UIKit won't re-report a hide), so it seeds this cycle.
+            let carried = appTransitionPendingCommitFrame
+            cancelAppTransitionKeyboardCommit()
+            isPreservingSoftwareKeyboardForAppTransition = true
+            ignoredHiddenKeyboardFrameDuringPreservation = carried == .zero
+            appTransitionHideIsCarried = carried == .zero
+            appTransitionReturnedKeyboardFrame = nil
+            appTransitionCarriedKeyboardFrame = carried == .zero ? nil : carried
+            appTransitionKeyboardReturnedWhileActive = false
+            appTransitionWindowSize = inputOwnerWindow?.bounds.size
+            appTransitionWindowWasResized = false
+            appTransitionInactiveKeyboardFrame = nil
+            appTransitionHardwareKeyboardAtArm = hardwareKeyboardAttachedNow
+        }
         setKeyboardAnimating(false)
 
         if autoClearIfAppStaysActive {
@@ -491,20 +604,74 @@ class KeyboardTracker {
         scheduleAppTransitionKeyboardPreservationClear()
     }
 
+    /// Once the keyboard is back in the active app, release after a short
+    /// quiet period (each new frame restarts it); otherwise wait the full
+    /// window for it.
     @MainActor
     private func scheduleAppTransitionKeyboardPreservationClear() {
         guard isPreservingSoftwareKeyboardForAppTransition else { return }
+        let delay = appTransitionKeyboardReturnedWhileActive
+            ? Self.appTransitionKeyboardSettleDuration
+            : Self.appTransitionKeyboardPreservationDuration
         appTransitionKeyboardPreservationTask?.cancel()
         appTransitionKeyboardPreservationTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: Self.appTransitionKeyboardPreservationDuration)
+            try? await Task.sleep(for: delay)
             guard let self, !Task.isCancelled else { return }
             self.clearAppTransitionKeyboardPreservation()
         }
     }
 
+    /// The last latched frame can be stale: the release lets focus state apply
+    /// and UIKit then posts the keyboard's real frame. Apply the latched frame
+    /// (or hide) only if nothing newer arrives first.
+    @MainActor
+    private func scheduleAppTransitionKeyboardCommit(_ frame: CGRect) {
+        appTransitionKeyboardCommitTask?.cancel()
+        appTransitionPendingCommitFrame = frame
+        appTransitionKeyboardCommitTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.appTransitionKeyboardCommitDelay)
+            guard let self, !Task.isCancelled else { return }
+            self.appTransitionKeyboardCommitTask = nil
+            self.appTransitionPendingCommitFrame = nil
+            let overlayHolds = self.isPreservingSoftwareKeyboardForOverlay
+            if frame == .zero {
+                // An overlay opened meanwhile owns the hide commit.
+                if overlayHolds {
+                    self.ignoredHiddenKeyboardFrameDuringOverlayPreservation = true
+                    return
+                }
+                self.keyboardFrame = .zero
+                self.updateSoftwareKeyboardVisibility(false)
+                EffectManager.shared.clearPreservedKeyboardLayout()
+                // Applies the zero frame too, which recomputes docking.
+                EffectManager.shared.resyncKeyboardFrameAfterPreservation()
+            } else {
+                self.applyKeyboardFrameEnd(frame)
+                if !overlayHolds { EffectManager.shared.resyncKeyboardFrameAfterPreservation() }
+            }
+        }
+    }
+
+    /// A newer frame from UIKit supersedes the pending commit.
+    @MainActor
+    private func cancelAppTransitionKeyboardCommit() {
+        appTransitionKeyboardCommitTask?.cancel()
+        appTransitionKeyboardCommitTask = nil
+        appTransitionPendingCommitFrame = nil
+    }
+
     @MainActor
     private func clearAppTransitionKeyboardPreservation() {
-        if ignoredHiddenKeyboardFrameDuringPreservation {
+        var pendingCommit: CGRect?
+        // A hardware keyboard came or went while away, and only the inactive
+        // scene saw the result (say, toolbar only): newer, real evidence that
+        // outranks anything carried from an earlier trip.
+        let hardwareFrame = appTransitionReturnedKeyboardFrame == nil
+            ? appTransitionInactiveKeyboardFrame.flatMap { hardwareKeyboardChanged(for: $0) ? $0 : nil }
+            : nil
+        if let hardwareFrame {
+            if hardwareFrame != keyboardFrame { pendingCommit = hardwareFrame }
+        } else if ignoredHiddenKeyboardFrameDuringPreservation {
             if isPreservingSoftwareKeyboardForOverlay {
                 // While an overlay latch is also up, the overlay release owns
                 // the eventual hide commit — committing here would collapse
@@ -512,17 +679,30 @@ class KeyboardTracker {
                 // the pending hide instead of dropping it.
                 ignoredHiddenKeyboardFrameDuringOverlayPreservation = true
             } else {
-                keyboardFrame = .zero
-                updateSoftwareKeyboardVisibility(false)
-                EffectManager.shared.clearPreservedKeyboardLayout()
+                pendingCommit = .zero
             }
+        } else if let returnedFrame = appTransitionReturnedKeyboardFrame {
+            if returnedFrame != keyboardFrame { pendingCommit = returnedFrame }
+        } else if let carriedFrame = appTransitionCarriedKeyboardFrame,
+                  carriedFrame != keyboardFrame {
+            pendingCommit = carriedFrame
         }
+        if let pendingCommit { scheduleAppTransitionKeyboardCommit(pendingCommit) }
         isPreservingSoftwareKeyboardForAppTransition = false
-        appTransitionPreservationCoversInputViewOnly = false
         ignoredHiddenKeyboardFrameDuringPreservation = false
+        appTransitionReturnedKeyboardFrame = nil
+        appTransitionKeyboardReturnedWhileActive = false
+        appTransitionWindowSize = nil
+        appTransitionWindowWasResized = false
+        appTransitionHideIsCarried = false
+        appTransitionInactiveKeyboardFrame = nil
+        appTransitionCarriedKeyboardFrame = nil
         appTransitionKeyboardPreservationTask?.cancel()
         appTransitionKeyboardPreservationTask = nil
-        if !isPreservingSoftwareKeyboardForOverlay {
+        // With a commit pending, the tracker still holds the pre-trip frame,
+        // which measures wrong against a rotated window. The commit, or the
+        // fresh frame that supersedes it, resyncs instead.
+        if pendingCommit == nil, !isPreservingSoftwareKeyboardForOverlay {
             EffectManager.shared.resyncKeyboardFrameAfterPreservation()
         }
     }
@@ -611,7 +791,7 @@ class KeyboardTracker {
                     // Symmetric with clearAppTransitionKeyboardPreservation's
                     // deferral: hand the pending hide to the app-transition
                     // latch instead of resizing layout while inactive.
-                    self.ignoredHiddenKeyboardFrameDuringPreservation = true
+                    self.noteAppTransitionHide()
                 } else {
                     self.keyboardFrame = .zero
                     self.updateSoftwareKeyboardVisibility(false)
@@ -719,10 +899,6 @@ class KeyboardTracker {
     @MainActor
     private var trackedRepeatAction: (() -> Void)?
 
-    /// Key repeat timing (matches macOS fastest settings)
-    private let keyRepeatDelay: TimeInterval = 0.225
-    private let keyRepeatInterval: TimeInterval = 0.03
-
     @MainActor
     private func setupKeyboardInputHandler() {
         #if !os(visionOS)
@@ -735,6 +911,10 @@ class KeyboardTracker {
         refreshHardwareModifierState()
 
         keyboardInput.keyChangedHandler = { [weak self] _, key, keyCode, pressed in
+            if !pressed {
+                TerminalKeyRepeatManager.notePhysicalRelease(keyCode)
+            }
+
             // Detect modifier key changes to refresh link detection
             // (e.g., Cmd+hover should highlight links without requiring mouse movement)
             let isModifierKey = keyCode == .leftGUI || keyCode == .rightGUI ||
@@ -835,6 +1015,10 @@ class KeyboardTracker {
         guard UIApplication.shared.applicationState == .active,
               let terminalView = focusedTerminalView(),
               !terminalView.shouldYieldHardwareInputToEmojiUI else { return }
+        #if !os(visionOS)
+        if ModTapManager.shared.swapsCommandOption,
+           Self.livePhysicalModifierFlags(input: GCKeyboard.coalesced?.keyboardInput).contains(.alternate) { return }
+        #endif
         sendCtrlArrowSequence(keyCode, to: terminalView)
 
         // Repeat only while the arrow and Control stay down and the terminal
@@ -864,12 +1048,14 @@ class KeyboardTracker {
         action: @escaping () -> Void
     ) {
         stopTrackedKeyRepeat()
+        let timing = KeyRepeatTiming.hardware
+        guard timing.isEnabled else { return }
         trackedRepeatKeyCode = keyCode
         trackedRepeatValidator = validator
         trackedRepeatAction = action
 
-        let delay = keyRepeatDelay
-        let interval = keyRepeatInterval
+        let delay = timing.delay
+        let interval = timing.interval
 
         let delayTimer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
             DispatchQueue.main.async {
@@ -891,6 +1077,7 @@ class KeyboardTracker {
                 }
                 RunLoop.main.add(repeatTimer, forMode: .common)
                 self.trackedRepeatTimer = repeatTimer
+                self.trackedRepeatAction?()
             }
         }
         RunLoop.main.add(delayTimer, forMode: .common)
@@ -920,6 +1107,12 @@ class KeyboardTracker {
               let terminalView = focusedTerminalView(),
               !terminalView.shouldYieldHardwareInputToEmojiUI else { return }
         stopTrackedKeyRepeat()
+        // With the swap enabled physical Option belongs to the Command
+        // shortcut path. Physical Command uses the raw press repeat owner.
+        guard !ModTapManager.shared.swapsCommandOption else {
+            terminalView.didHandleOptionKey = true
+            return
+        }
         // Only the newest printable chord owns repeat/text suppression. An
         // older control-action key may still be physically down during rollover.
         terminalView.inputController.controlCharacterPresses.removeAll()
@@ -1003,7 +1196,7 @@ class KeyboardTracker {
         #if !os(visionOS)
         let held = Self.livePhysicalModifierFlags(input: GCKeyboard.coalesced?.keyboardInput)
         if held.contains(.shift) { modifierParam += 1 }
-        if held.contains(.alternate) { modifierParam += 2 }
+        if ModTapManager.shared.logicalFlags(held).contains(.alternate) { modifierParam += 2 }
         #endif
 
         // Send CSI 1;{modifier}{direction} sequence
@@ -1019,18 +1212,29 @@ class KeyboardTracker {
         updateHardwareModifierState(keyCode: keyCode, pressed: pressed)
 
         guard let terminalView = focusedTerminalView() else { return }
+        #if !targetEnvironment(macCatalyst) && !os(visionOS)
+        terminalView.keyRepeatManager.modifiersChanged(Self.livePhysicalModifierFlags(input: GCKeyboard.coalesced?.keyboardInput))
+        #endif
         terminalView.handleModifierKeyChange(keyCode: keyCode, pressed: pressed)
     }
 
-    /// Hardware input is process-wide. Search for its first responder across
-    /// scenes; this is routing a physical event, not measuring UI geometry.
+    /// Hardware modifier transitions and pointer chords must consult the
+    /// same first responder, even when the pointer is over another scene.
     @MainActor
-    private func focusedTerminalView() -> Ghostty.TerminalView? {
-        guard let keyWindow = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene })
-            .flatMap({ $0.windows })
-            .first(where: { $0.isKeyWindow }) else { return nil }
-        return findTerminalView(in: keyWindow)
+    func focusedTerminalView() -> Ghostty.TerminalView? {
+        guard let window = Self.activeKeyWindow else { return nil }
+        return Ghostty.TerminalView.firstResponder(in: window) as? Ghostty.TerminalView
+    }
+
+    /// Sample at hover entry and presentation, even when a key transition
+    /// happened before this window started observing the keyboard.
+    @MainActor
+    static var previewModifierFlags: UIKeyModifierFlags {
+        #if targetEnvironment(macCatalyst) || os(visionOS)
+        return livePhysicalModifierFlags(input: nil)
+        #else
+        return livePhysicalModifierFlags(input: GCKeyboard.coalesced?.keyboardInput)
+        #endif
     }
 
     /// Modifiers physically held right now. GCKeyboard's snapshot latches a
@@ -1098,6 +1302,7 @@ class KeyboardTracker {
 
     @MainActor
     private func resetHardwareModifierState() {
+        TerminalKeyRepeatManager.clearOneShots()
         shortcutRecoveryModifierKeys.removeAll()
         pressedHardwareModifierKeys.removeAll()
         setHardwareModifierFlags([])
@@ -1128,19 +1333,6 @@ class KeyboardTracker {
         if keys.contains(.leftShift) || keys.contains(.rightShift) { flags.insert(.shift) }
         if keys.contains(.leftAlt) || keys.contains(.rightAlt) { flags.insert(.alternate) }
         return flags
-    }
-
-    @MainActor
-    private func findTerminalView(in view: UIView) -> Ghostty.TerminalView? {
-        if let terminalView = view as? Ghostty.TerminalView, terminalView.isFirstResponder {
-            return terminalView
-        }
-        for subview in view.subviews {
-            if let found = findTerminalView(in: subview) {
-                return found
-            }
-        }
-        return nil
     }
 
     @MainActor
@@ -1202,17 +1394,45 @@ class KeyboardTracker {
             }
         }
 
+        // The animation-end consumers flush on their own.
+        if !animating { endKeyboardResizeHold(notify: false) }
+
         for continuation in keyboardAnimationContinuations.values {
             continuation.yield(animating)
         }
+    }
+
+    @MainActor
+    private func beginKeyboardResizeHold() {
+        isHoldingResizesForKeyboard = true
+        keyboardResizeHoldTask?.cancel()
+        keyboardResizeHoldTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.keyboardResizeHoldDuration)
+            guard !Task.isCancelled else { return }
+            self?.endKeyboardResizeHold(notify: true)
+        }
+    }
+
+    @MainActor
+    private func endKeyboardResizeHold(notify: Bool) {
+        keyboardResizeHoldTask?.cancel()
+        keyboardResizeHoldTask = nil
+        guard isHoldingResizesForKeyboard else { return }
+        isHoldingResizesForKeyboard = false
+        guard notify else { return }
+        keyboardGeometryChangedAt = .now
+        NotificationCenter.default.post(name: .keyboardLayoutDidSettle, object: nil)
     }
 
     // MARK: - UIKeyboard Notification Handlers (Frame Tracking)
 
     @MainActor
     @objc private func keyboardWillShow(_ notification: Notification) {
-        updateKeyboardFrame(from: notification)
+        // A show absorbed by the app-transition latch moves nothing on screen.
+        guard updateKeyboardFrame(from: notification) else { return }
         setKeyboardAnimating(true)
+        // Every accepted will-notification restarts the hold, even mid-animation.
+        beginKeyboardResizeHold()
     }
 
     @MainActor
@@ -1225,8 +1445,9 @@ class KeyboardTracker {
             setKeyboardAnimating(false)
             return
         }
-        updateKeyboardFrame(from: notification)
+        guard updateKeyboardFrame(from: notification) else { return }
         setKeyboardAnimating(true)
+        beginKeyboardResizeHold()
     }
 
     @MainActor
@@ -1254,6 +1475,16 @@ class KeyboardTracker {
     /// runloop turn, and every branch here is idempotent.
     @MainActor
     @objc private func keyboardWillChangeFrame(_ notification: Notification) {
+        // UIKit can move the keyboard with no willShow/willHide, and
+        // EffectManager adopts this frame now; the stale commit must not
+        // land on top of it before didChangeFrame arrives.
+        if !isPreservingSoftwareKeyboardForAppTransition {
+            cancelAppTransitionKeyboardCommit()
+        } else if let end = notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+            // Latched: record the destination and restart the settle, so a
+            // release between will and did can't commit the older frame.
+            if recordAppTransitionKeyboardFrame(end) { beginKeyboardResizeHold() }
+        }
         guard isPreservingSoftwareKeyboardForOverlay else { return }
         guard let keyboardFrameEnd =
                 notification.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return }
@@ -1281,21 +1512,22 @@ class KeyboardTracker {
 
     @MainActor
     @objc private func keyboardDidChangeFrame(_ notification: Notification) {
-        updateKeyboardFrame(from: notification)
+        _ = updateKeyboardFrame(from: notification)
     }
 
+    /// Returns false when the frame was held back rather than applied.
     @MainActor
-    private func updateKeyboardFrame(from notification: Notification) {
+    private func updateKeyboardFrame(from notification: Notification) -> Bool {
         guard let userInfo = notification.userInfo,
               let keyboardFrameEnd = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
-            return
+            return false
         }
 
         if overlayKeyboardPreservationIsActive() {
             if overlayKeyboardPreservationOwnerWindowIsActive {
                 guard isPreservedLayoutFrameVisible(keyboardFrameEnd, inputViewOnly: overlayPreservationCoversInputViewOnly) else {
                     ignoredHiddenKeyboardFrameDuringOverlayPreservation = true
-                    return
+                    return false
                 }
                 // A visible frame (close-side re-show, rotation, a sheet's own
                 // keyboard) refreshes the latched geometry without clearing the
@@ -1309,15 +1541,72 @@ class KeyboardTracker {
         }
 
         if isPreservingSoftwareKeyboardForAppTransition {
-            guard isPreservedLayoutFrameVisible(keyboardFrameEnd, inputViewOnly: appTransitionPreservationCoversInputViewOnly) else {
-                ignoredHiddenKeyboardFrameDuringPreservation = true
-                Ghostty.logger.debug("KeyboardTracker: Ignored transient app-transition keyboard frame")
-                return
-            }
-            ignoredHiddenKeyboardFrameDuringPreservation = false
-            clearAppTransitionKeyboardPreservation()
+            return recordAppTransitionKeyboardFrame(keyboardFrameEnd)
         }
 
+        cancelAppTransitionKeyboardCommit()
+        applyKeyboardFrameEnd(keyboardFrameEnd)
+        return true
+    }
+
+    /// iOS hides, re-shows and flaps the keyboard across the round trip. Hold
+    /// every frame; the release applies only the last, so a keyboard that
+    /// comes back where it was moves nothing. True when it applied (rotation).
+    @MainActor
+    @discardableResult
+    private func recordAppTransitionKeyboardFrame(_ keyboardFrameEnd: CGRect) -> Bool {
+        let isActive = inputSceneIsActive
+        var applied = false
+        // Any on-screen input view counts, so a keyboard that comes back as a
+        // toolbar is kept rather than committed as a hide.
+        if visibleKeyboardHeight(for: keyboardFrameEnd) > 0 {
+            // A resized window (rotation) means the held frame no longer fits
+            // the layout: apply this one now. Snapshot re-layouts keep the
+            // window's size, so their frames stay held.
+            if let size = inputOwnerWindow?.bounds.size,
+               let heldSize = appTransitionWindowSize, size != heldSize {
+                appTransitionWindowSize = size
+                appTransitionWindowWasResized = true
+                applyKeyboardFrameEnd(keyboardFrameEnd)
+                EffectManager.shared.resyncKeyboardFrameAfterPreservation()
+                applied = true
+            }
+            // A hide carried from the last trip stands until the active app
+            // shows the keyboard; an inactive snapshot is no evidence.
+            if isActive || !appTransitionHideIsCarried {
+                ignoredHiddenKeyboardFrameDuringPreservation = false
+                appTransitionHideIsCarried = false
+            }
+            // Inactive frames are snapshot or restoration states, except after
+            // a rotation, where they are the new geometry settling.
+            if isActive || appTransitionWindowWasResized {
+                appTransitionReturnedKeyboardFrame = keyboardFrameEnd
+                if isActive { appTransitionKeyboardReturnedWhileActive = true }
+            } else {
+                appTransitionInactiveKeyboardFrame = keyboardFrameEnd
+            }
+        } else {
+            noteAppTransitionHide()
+            Ghostty.logger.debug("KeyboardTracker: Ignored transient app-transition keyboard frame")
+        }
+        if isActive { scheduleAppTransitionKeyboardPreservationClear() }
+        return applied
+    }
+
+    /// Every app-transition hide goes through here, so a newer hide always
+    /// drops the older frames it supersedes. A carried hide stays carried:
+    /// only the active scene showing the keyboard ends it.
+    @MainActor
+    private func noteAppTransitionHide() {
+        ignoredHiddenKeyboardFrameDuringPreservation = true
+        appTransitionReturnedKeyboardFrame = nil
+        appTransitionInactiveKeyboardFrame = nil
+        appTransitionKeyboardReturnedWhileActive = false
+    }
+
+    @MainActor
+    private func applyKeyboardFrameEnd(_ keyboardFrameEnd: CGRect) {
+        if keyboardFrame != keyboardFrameEnd { keyboardGeometryChangedAt = .now }
         keyboardFrame = keyboardFrameEnd
         let visibleHeight = visibleKeyboardHeight(for: keyboardFrameEnd)
         updateSoftwareKeyboardVisibility(visibleHeight > Self.softwareKeyboardHeightThreshold)
@@ -1333,7 +1622,7 @@ class KeyboardTracker {
         let wasHardwareKeyboard = isHardwareKeyboard
         // Use height-based detection: software keyboards are tall (200-350pt)
         // Hardware keyboard accessory bars are small (< 100pt)
-        isHardwareKeyboard = keyboardFrameEnd.height < 100
+        isHardwareKeyboard = keyboardFrameEnd.height < Self.visionOSHardwareKeyboardMaxHeight
 
         if wasHardwareKeyboard != isHardwareKeyboard {
             Ghostty.logger.debug("KeyboardTracker: visionOS height-based detection - isHardware=\(self.isHardwareKeyboard)")
@@ -1390,14 +1679,43 @@ class KeyboardTracker {
 
         guard let userInfo = notification.userInfo,
               let keyboardFrameEnd = userInfo[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else {
-            ignoredHiddenKeyboardFrameDuringPreservation = true
+            noteAppTransitionHide()
             return true
         }
-        let shouldPreserve = !isPreservedLayoutFrameVisible(keyboardFrameEnd, inputViewOnly: appTransitionPreservationCoversInputViewOnly)
-        if shouldPreserve {
-            ignoredHiddenKeyboardFrameDuringPreservation = true
-        }
+        let shouldPreserve = visibleKeyboardHeight(for: keyboardFrameEnd) <= 0
+        if shouldPreserve { recordAppTransitionKeyboardFrame(keyboardFrameEnd) }
         return shouldPreserve
+    }
+
+    /// Read live rather than from `isHardwareKeyboard`: the connect
+    /// notification may not have landed yet when the latch releases.
+    @MainActor
+    private var hardwareKeyboardAttachedNow: Bool {
+        #if os(visionOS)
+        return isHardwareKeyboard
+        #else
+        return isMacOSCompatibilityMode || GCKeyboard.coalesced != nil
+        #endif
+    }
+
+    /// Whether the hardware keyboard came or went since the latch armed.
+    /// visionOS only learns it from frame height, so judge the held frame.
+    @MainActor
+    private func hardwareKeyboardChanged(for frame: CGRect) -> Bool {
+        #if os(visionOS)
+        return (frame.height < Self.visionOSHardwareKeyboardMaxHeight) != appTransitionHardwareKeyboardAtArm
+        #else
+        return hardwareKeyboardAttachedNow != appTransitionHardwareKeyboardAtArm
+        #endif
+    }
+
+    /// The keyboard's own scene is active, not just the app: another iPad
+    /// window can be foreground-active while the input owner's scene is not.
+    @MainActor
+    private var inputSceneIsActive: Bool {
+        guard UIApplication.shared.applicationState == .active else { return false }
+        guard let scene = inputOwnerWindow?.windowScene else { return true }
+        return scene.activationState == .foregroundActive
     }
 
     @MainActor
@@ -1414,11 +1732,21 @@ class KeyboardTracker {
         visibleKeyboardHeight(for: keyboardFrame) > Self.softwareKeyboardHeightThreshold
     }
 
+    /// On-screen height of the last applied keyboard frame, accessory included.
+    @MainActor
+    var currentVisibleKeyboardHeight: CGFloat { visibleKeyboardHeight(for: keyboardFrame) }
+
     @MainActor
     private static var activeKeyWindow: UIWindow? {
-        UIApplication.shared.connectedScenes.lazy
+        // Multiple foreground iPad scenes can each have a key window.
+        let scenes = UIApplication.shared.connectedScenes
             .compactMap { $0 as? UIWindowScene }
-            .first { $0.activationState == .foregroundActive }?.keyWindow
+            .filter { $0.activationState == .foregroundActive }
+        if let id = WindowFocusRegistry.shared.activeSceneSessionId(),
+           let scene = scenes.first(where: { $0.session.persistentIdentifier == id }) {
+            return scene.keyWindow
+        }
+        return scenes.lazy.compactMap(\.keyWindow).first
     }
 
     @MainActor
@@ -1437,6 +1765,8 @@ class KeyboardTracker {
 }
 
 extension Notification.Name {
+    /// Posted once per keyboard show/hide when held terminal resizes may flush.
+    static let keyboardLayoutDidSettle = Notification.Name("com.rootshell.keyboardLayoutDidSettle")
     /// Posted when the overlay keyboard-preservation latch releases.
     /// Terminals that dropped size pushes while it was armed flush their
     /// current bounds (self-deduping) on receipt.

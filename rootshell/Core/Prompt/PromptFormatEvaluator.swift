@@ -408,7 +408,9 @@ struct PromptFormatEvaluator {
 
     private static func expandWiFiVar(_ name: String, config: PromptConfig, context: PromptEvalContext) -> String? {
         switch name {
-        case "ssid": return context.wifiSSID
+        // The SSID and AP name come from the access point; strip control characters
+        // so they cannot inject terminal escape sequences into the prompt.
+        case "ssid": return context.wifiSSID.map(SSHBanner.terminalSafeIdentifier)
         case "band_icon":
             guard let band = context.wifiBand else { return nil }
             switch band {
@@ -417,7 +419,7 @@ struct PromptFormatEvaluator {
             case "band6": return config.wifi.bandIcon6
             default: return nil
             }
-        case "ap_name": return context.wifiAPName
+        case "ap_name": return context.wifiAPName.map(SSHBanner.terminalSafeIdentifier)
         default: return nil
         }
     }
@@ -462,8 +464,9 @@ struct PromptFormatEvaluator {
 
         // Render the appropriate symbol
         let symbolFormat = context.commandSucceeded ? config.character.successSymbol : config.character.errorSymbol
-        if let nodes = try? PromptFormatParser.parse(symbolFormat) {
-            for node in nodes {
+        if let parsed = try? PromptFormatParser.parse(symbolFormat) {
+            // A symbol containing $character would expand itself forever.
+            for node in removingVariable("character", from: parsed) {
                 output += evaluateNode(node, config: config, context: context, currentBg: &currentBg)
             }
         } else {
@@ -477,6 +480,19 @@ struct PromptFormatEvaluator {
         output += " "
 
         return output
+    }
+
+    private static func removingVariable(_ name: String, from nodes: [FormatNode]) -> [FormatNode] {
+        nodes.compactMap { node in
+            switch node {
+            case .variable(let variable) where variable == name:
+                return nil
+            case .styledGroup(let children, let style):
+                return .styledGroup(children: removingVariable(name, from: children), style: style)
+            case .literal, .variable:
+                return node
+            }
+        }
     }
 
     // MARK: - Color Resolution
@@ -598,15 +614,15 @@ struct PromptFormatEvaluator {
             let afterLF = lastLF + 1
             if afterLF < utf8.count {
                 let lastLineBytes = Array(utf8[afterLF...])
-                // Convert back to string to get character count
+                // Convert back to string to measure it in display cells
                 if let lastLine = String(bytes: lastLineBytes, encoding: .utf8) {
-                    return lastLine.count
+                    return DisplayWidth.width(of: lastLine)
                 }
             }
             return 0  // \n is the last byte
         }
         // No line break — entire text is one line
-        return stripped.count
+        return DisplayWidth.width(of: stripped)
     }
 }
 

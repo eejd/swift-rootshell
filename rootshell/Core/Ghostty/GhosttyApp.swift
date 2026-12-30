@@ -98,6 +98,9 @@ protocol GhosttyActionDelegate: AnyObject {
     /// Called after terminal content changes for this exact surface.
     func handleSurfaceContentChanged()
 
+    /// Called after a key, click or drag sets, moves or clears the selection.
+    func handleSelectionChanged()
+
     /// Called when the terminal title changes
     func handleTitleChange(_ title: String)
 
@@ -132,6 +135,9 @@ protocol GhosttyActionDelegate: AnyObject {
 
     /// Called when progress report is requested
     func handleProgressReport(_ report: Ghostty.Action.ProgressReport)
+
+    /// Called when a program sets or resets the background (OSC 11 / 111)
+    func handleBackgroundColorChange(_ rgb: SIMD3<UInt8>)
 
     /// Called for each OSC 7501 program status report (the pane keeps the records)
     func handleProgramStatus(_ report: Ghostty.Action.ProgramStatus)
@@ -341,12 +347,12 @@ extension Ghostty {
         /// Registry of active surface pointers
         private var activeSurfaces: Set<UnsafeMutableRawPointer> = []
 
-        /// Surface-content events are shared by agent detection and tmux pane
-        /// identity refresh. Keep the core signal on while either consumer
-        /// needs it; otherwise disabling detection would also freeze inactive
-        /// tmux pane titles.
+        /// Surface-content events are shared by agent detection, tmux pane
+        /// identity refresh and selection handles. Keep the core signal on while
+        /// any consumer needs it; otherwise disabling detection would also freeze
+        /// inactive tmux pane titles.
         private var attentionContentEventsEnabled = false
-        private var tmuxContentEventInterests: Set<UUID> = []
+        private var contentEventInterests: Set<UUID> = []
         private var appliedContentEventsEnabled = false
 
         /// Whether there are any active Ghostty surfaces
@@ -376,6 +382,9 @@ extension Ghostty {
 
         /// Subscription to font family changes
         private var fontFamilySubscription: AnyCancellable?
+
+        /// Subscription to the selected family becoming available
+        private var fontFamilyAvailableSubscription: AnyCancellable?
 
         /// Subscription to ligatures changes
         private var ligaturesSubscription: AnyCancellable?
@@ -481,6 +490,16 @@ extension Ghostty {
             registerCommandFunction("whatismyip6") { argc, argv in whatismyip6_main(argc, argv) }
             registerCommandFunction("bssid") { argc, argv in bssid_main(argc, argv) }
             registerCommandFunction("imgtext") { argc, argv in imgtext_main(argc, argv) }
+            #if ENABLE_DEVTOOLS && os(iOS)
+            if let path = Bundle.main.path(forResource: "commands", ofType: "plist", inDirectory: "Wasm") {
+                if let error = addCommandList(path) {
+                    logger.error("Failed to load editor command: \(error.localizedDescription)")
+                } else {
+                    registerCommandFunction("rs-lsp") { _, _ in VimLanguageService.command() }
+                }
+            }
+            #endif
+            registerCommandFunction("rex") { argc, argv in rex_main(argc, argv) }
 
             // Setup joe text editor (debug builds only - GPL licensed, excluded from distribution)
             #if DEBUG
@@ -515,7 +534,7 @@ extension Ghostty {
                 userdata: Unmanaged.passUnretained(self).toOpaque(),
                 supports_selection_clipboard: true,
                 wakeup_cb: { userdata in App.wakeup(userdata) },
-                action_cb: { app, target, action in return App.action(app!, target: target, action: action) },
+                action_cb: { app, target, action in return App.action(app, target: target, action: action) },
                 read_clipboard_cb: { userdata, loc, state, mimes, mimesLen, list in
                     App.readClipboard(
                         userdata, location: loc, state: state,
@@ -533,8 +552,13 @@ extension Ghostty {
             )
 
             // Create the ghostty app
+            guard let cConfig = config.config else {
+                logger.critical("Ghostty config is missing; cannot create the app")
+                readiness = .error
+                return
+            }
             let appSP = LaunchSignposts.begin("launch.ghostty.appNew")
-            guard let app = ghostty_app_new(&runtime_cfg, config.config) else {
+            guard let app = ghostty_app_new(&runtime_cfg, cConfig) else {
                 LaunchSignposts.end("launch.ghostty.appNew", appSP)
                 logger.critical("ghostty_app_new returned nil!")
                 readiness = .error
@@ -651,6 +675,29 @@ extension Ghostty {
             let signpost = TmuxPipelineSignposts.begin("app.tick")
             defer { TmuxPipelineSignposts.end("app.tick", signpost) }
             ghostty_app_tick(app)
+            if !Ghostty.isAppBackgroundedAtomic { applyHeldScrollbars() }
+        }
+
+        /// Runs with a foreground tick, where resume already allows action work.
+        /// Cell metrics apply before scrollbars so newly created background
+        /// surfaces have non-zero cell heights when sizing their scroll views.
+        private func applyHeldScrollbars() {
+            let cellSizes = Self.heldCellSizes.withLock { held in
+                defer { held.removeAll() }
+                return held
+            }
+            for (surfaceId, size) in cellSizes {
+                surfaceDelegates[surfaceId]?.delegate?.handleCellSizeChange(
+                    width: size.width, height: size.height)
+            }
+            let scrollbars = Self.heldScrollbars.withLock { held in
+                defer { held.removeAll() }
+                return held
+            }
+            for (surfaceId, scrollbar) in scrollbars {
+                surfaceDelegates[surfaceId]?.delegate?.handleScrollbar(
+                    total: scrollbar.total, offset: scrollbar.offset, len: scrollbar.len)
+            }
         }
 
         func appTickAfterResumeQuietWindow() {
@@ -663,28 +710,28 @@ extension Ghostty {
         }
 
         /// Gate the optional per-surface content signal in Ghostty itself.
-        /// This setter owns the agent-detection interest. Tmux controllers
-        /// register their independent interest below.
+        /// This setter owns the agent-detection interest. Tmux controllers and
+        /// selection handles register their independent interests below.
         func setSurfaceContentEventsEnabled(_ enabled: Bool) {
             attentionContentEventsEnabled = enabled
             applySurfaceContentEventInterests()
         }
 
-        /// Register or release a live tmux controller's need for pane-content
-        /// edges. The ID is unique to one controller lifetime, so a delayed
-        /// deinit release can never remove a replacement controller's interest.
-        func setTmuxSurfaceContentEventsEnabled(_ enabled: Bool, interestID: UUID) {
+        /// Register or release one consumer's need for content edges. The ID is
+        /// unique to one consumer lifetime, so a delayed deinit release can never
+        /// remove a replacement's interest.
+        func setSurfaceContentEventsEnabled(_ enabled: Bool, interestID: UUID) {
             if enabled {
-                tmuxContentEventInterests.insert(interestID)
+                contentEventInterests.insert(interestID)
             } else {
-                tmuxContentEventInterests.remove(interestID)
+                contentEventInterests.remove(interestID)
             }
             applySurfaceContentEventInterests()
         }
 
         private func applySurfaceContentEventInterests() {
             let enabled = !isInBackground
-                && (attentionContentEventsEnabled || !tmuxContentEventInterests.isEmpty)
+                && (attentionContentEventsEnabled || !contentEventInterests.isEmpty)
             guard enabled != appliedContentEventsEnabled, let app else { return }
             appliedContentEventsEnabled = enabled
             ghostty_app_set_surface_content_events_enabled(app, enabled)
@@ -752,6 +799,7 @@ extension Ghostty {
             let herdrDeliveries = activeSurfaces.compactMap { surface in
                 prepareHerdrThemeDelivery(surface, config: overrideConfigs[Int(bitPattern: surface)] ?? globalConfig)
             }
+            let captureOverrides = mouseCaptureOverrideSurfaces(activeSurfaces)
             let appScheme = Self.colorScheme(for: globalConfig)
             let surfaceSchemes = activeSurfaces.compactMap { surface -> (ghostty_surface_t, ghostty_color_scheme_e)? in
                 guard !isHerdrSurface(surface) else { return nil }
@@ -761,8 +809,9 @@ extension Ghostty {
             nonisolated(unsafe) let cfg = globalConfig
             nonisolated(unsafe) let overrides = overrideSurfaces
             nonisolated(unsafe) let schemes = surfaceSchemes
+            nonisolated(unsafe) let flips = captureOverrides
             Ghostty.TerminalView.ghosttyAPIQueue.async {
-                // A surface's scheme reaches its terminal on the next config update
+                // Schemes land first; the config update then re-sends ?997 with the new palette
                 ghostty_app_set_color_scheme(appPtr, appScheme)
                 for (surface, scheme) in schemes { ghostty_surface_set_color_scheme(surface, scheme) }
                 ghostty_app_update_config(appPtr, cfg)
@@ -770,6 +819,7 @@ extension Ghostty {
                     ghostty_surface_update_config(surface, surfaceConfig)
                     ghostty_config_free(surfaceConfig)
                 }
+                for surface in flips { Ghostty.TerminalView.flipMouseReporting(surface) }
                 for deliver in herdrDeliveries { deliver() }
                 if let completion {
                     Task { @MainActor in completion() }
@@ -800,14 +850,22 @@ extension Ghostty {
         ) {
             let deliverHerdrTheme = prepareHerdrThemeDelivery(surface, config: surfaceConfig)
             let scheme = isHerdrSurface(surface) ? nil : Self.colorScheme(for: surfaceConfig)
+            let flip = !mouseCaptureOverrideSurfaces([surface]).isEmpty
             nonisolated(unsafe) let surface = surface
             nonisolated(unsafe) let surfaceConfig = surfaceConfig
             Ghostty.TerminalView.ghosttyAPIQueue.async {
                 if let scheme { ghostty_surface_set_color_scheme(surface, scheme) }
                 ghostty_surface_update_config(surface, surfaceConfig)
+                if flip { Ghostty.TerminalView.flipMouseReporting(surface) }
                 deliverHerdrTheme?()
                 if owned { ghostty_config_free(surfaceConfig) }
             }
+        }
+
+        /// Surfaces whose pane overrides mouse capture. A config update resets
+        /// `mouse_reporting`, so these are flipped back after one.
+        private func mouseCaptureOverrideSurfaces(_ surfaces: some Sequence<UnsafeMutableRawPointer>) -> [UnsafeMutableRawPointer] {
+            surfaces.filter { surfaceView(for: $0)?.mouseCaptureOverrideActive == true }
         }
 
         /// Herdr panes report the scheme herdr's server sends (prepareHerdrThemeDelivery).
@@ -841,58 +899,84 @@ extension Ghostty {
         private func prepareHerdrThemeDelivery(
             _ surface: ghostty_surface_t, config: ghostty_config_t
         ) -> (@Sendable () -> Void)? {
-            guard let view = surfaceView(for: surface), view.herdrPaneBinding != nil else { return nil }
+            guard let view = surfaceView(for: surface),
+                  view.herdrPaneBinding != nil || view.herdrCorePaneBinding != nil
+                    || view.rexPaneBinding != nil else { return nil }
             let (themeName, _) = ThemeOverrideManager.shared.resolveTheme(
                 tabId: view.containingTabID, windowId: view.windowId)
             guard let theme = HerdrHostTheme(config: config, themeName: themeName) else { return nil }
             let deliveryID = UUID()
             view.herdrThemeDeliveryID = deliveryID
-            let raw = !view.usesHerdrFallbackScrolling
+            // A Rex pane's scheme already went out with the other surfaces'.
+            let raw = !view.usesHerdrFallbackScrolling && view.rexPaneBinding == nil
             let address = Int(bitPattern: surface)
             nonisolated(unsafe) let surface = surface
-            return { [weak view] in
+            // Built here so the API queue never loads `view` strongly: its
+            // last release there would free the view off main.
+            let apply: @MainActor @Sendable () -> Void = { [weak view] in
+                guard let view, view.herdrThemeDeliveryID == deliveryID,
+                      view.surface.map({ Int(bitPattern: $0) }) == address else { return }
+                view.herdrHostTheme = theme
+                view.herdrEndpointPane?.refreshAppearance()
+                HerdrController.controller(for: view)?.synchronizeEndpointTheme()
+                HerdrCoreController.controller(for: view)?.displayDidChange(for: view)
+                RexController.controller(for: view)?.paneThemeDidChange(view)
+            }
+            return {
                 // Fallback's renderer must not manufacture replies to the
                 // child: the server owns that terminal and its notifications.
                 if raw {
                     ghostty_surface_set_color_scheme(surface, theme.isLight ? GHOSTTY_COLOR_SCHEME_LIGHT : GHOSTTY_COLOR_SCHEME_DARK)
                 }
-                Task { @MainActor [weak view] in
-                    guard let view, view.herdrThemeDeliveryID == deliveryID,
-                          view.surface.map({ Int(bitPattern: $0) }) == address else { return }
-                    view.herdrHostTheme = theme
-                    view.herdrEndpointPane?.refreshAppearance()
-                    HerdrController.controller(for: view)?.synchronizeEndpointTheme()
-                }
+                Task { @MainActor in apply() }
             }
+        }
+
+        /// The default colors `view`'s surface shows, its theme override and
+        /// host tint included: for a projected pane that reports them before
+        /// any config push has reached it.
+        func hostTheme(for view: TerminalView) -> HerdrHostTheme? {
+            guard let globalConfig = config.config else { return nil }
+            let (themeName, source) = ThemeOverrideManager.shared.resolveTheme(
+                tabId: view.containingTabID, windowId: view.windowId)
+            let tint = HostFingerprintRegistry.shared.tintFingerprint(for: view.connectionConfig)
+            guard source != .global || tint != nil,
+                  let surfaceConfig = makeSurfaceConfig(
+                      themeName: themeName, source: source, tintFingerprint: tint, globalConfig: globalConfig) else {
+                return HerdrHostTheme(config: globalConfig, themeName: themeName)
+            }
+            defer { ghostty_config_free(surfaceConfig) }
+            return HerdrHostTheme(config: surfaceConfig, themeName: themeName)
         }
 
         func requestClose(surface: ghostty_surface_t) {
             ghostty_surface_request_close(surface)
         }
 
-        func changeFontSize(surface: ghostty_surface_t, delta: Int) {
-            let action = delta > 0 ? "increase_font_size:\(delta)" : "decrease_font_size:\(-delta)"
+        /// An absolute size, in points, for this surface alone.
+        /// `completion` runs on main, in order, once the change is applied
+        /// (true) or refused (false).
+        func setFontSize(
+            surface: ghostty_surface_t, points: Double, completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+        ) {
+            let action = String(format: "set_font_size:%.1f", points)
             let actionLen = UInt(action.utf8.count)
             nonisolated(unsafe) let surface = surface
             Ghostty.TerminalView.ghosttyAPIQueue.async {
-                action.withCString { cAction in
-                    if !ghostty_surface_binding_action(surface, cAction, actionLen) {
-                        Ghostty.logger.warning("font size action failed")
-                    }
-                }
+                let applied = action.withCString { ghostty_surface_binding_action(surface, $0, actionLen) }
+                if !applied { Ghostty.logger.warning("set font size action failed") }
+                if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(applied) } } }
             }
         }
 
-        func resetFontSize(surface: ghostty_surface_t) {
+        func resetFontSize(surface: ghostty_surface_t, completion: (@MainActor @Sendable (Bool) -> Void)? = nil) {
             let action = "reset_font_size"
             let actionLen = UInt(action.utf8.count)
             nonisolated(unsafe) let surface = surface
             Ghostty.TerminalView.ghosttyAPIQueue.async {
-                action.withCString { cAction in
-                    if !ghostty_surface_binding_action(surface, cAction, actionLen) {
-                        Ghostty.logger.warning("reset font size action failed")
-                    }
-                }
+                let applied = action.withCString { ghostty_surface_binding_action(surface, $0, actionLen) }
+                if !applied { Ghostty.logger.warning("reset font size action failed") }
+                if let completion { DispatchQueue.main.async { MainActor.assumeIsolated { completion(applied) } } }
             }
         }
 
@@ -1030,7 +1114,8 @@ extension Ghostty {
                 .appendingPathComponent("host-tint-\(UUID().uuidString).conf")
             defer { try? FileManager.default.removeItem(at: file) }
             do {
-                try "background = \(hex)\n".write(to: file, atomically: true, encoding: .utf8)
+                let lines = ["background = \(hex)"] + EffectiveSurface.ghosttyConfigLines(backgroundHex: hex)
+                try (lines.joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
                 file.path.withCString { ghostty_config_load_file(result, $0) }
                 ghostty_config_finalize(result)
                 return result
@@ -1069,7 +1154,9 @@ extension Ghostty {
             defer { try? FileManager.default.removeItem(at: file) }
             do {
                 let opacity = UIAccessibility.isReduceTransparencyEnabled ? 1.0 : 0.72
-                try "background-opacity = \(opacity)\n".write(to: file, atomically: true, encoding: .utf8)
+                // The visor overlays app content rather than the backdrop
+                let lines = ["background-opacity = \(opacity)"] + EffectiveSurface.resetGhosttyConfigLines
+                try (lines.joined(separator: "\n") + "\n").write(to: file, atomically: true, encoding: .utf8)
                 file.path.withCString { ghostty_config_load_file(result, $0) }
                 ghostty_config_finalize(result)
                 return result
@@ -1122,6 +1209,22 @@ extension Ghostty {
                 .sink { [weak self] fontFamily in
                     self?.applyCurrentFontFamily()
                 }
+            fontFamilyAvailableSubscription = FontManager.shared.fontFamilyDidBecomeAvailable
+                .sink { [weak self] in
+                    self?.reloadCurrentFontFamily()
+                }
+        }
+
+        /// Resolve the current family again once it can be found. Ghostty shares
+        /// font grids between surfaces by config, so pushing the same family would
+        /// keep the grid built while it was missing. Push an empty family list
+        /// first so every surface lets go of that grid.
+        private func reloadCurrentFontFamily() {
+            guard !SettingsStore.shared.isApplyingBatch,
+                  let app, FontManager.shared.currentFontFamily != nil else { return }
+            guard config.setFontFamily(""), let cleared = config.config else { return }
+            pushConfig(app: app, globalConfig: cleared)
+            applyCurrentFontFamily()
         }
 
         /// Apply the current font family from FontManager
@@ -1406,7 +1509,7 @@ extension Ghostty {
                 }
                 cStrings.append(dup)
             }
-            let pointers: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+            let pointers: [UnsafePointer<CChar>] = cStrings.map { UnsafePointer($0) }
             pointers.withUnsafeBufferPointer { buffer in
                 ghostty_surface_set_redact(surface, buffer.baseAddress, UInt(strings.count), 0, 1)
             }
@@ -1642,8 +1745,10 @@ extension Ghostty {
         /// set on a valid window, so WindowAccessor can call this the moment
         /// it claims a freshly created NSWindow.
         func applyWindowBlur(to nsWindow: NSObject) {
-            // The NSApplication.windows sweep includes our own glass backdrops.
-            guard !isGlassBackdropWindow(nsWindow) else { return }
+            // The NSApplication.windows sweep includes our own glass backdrops,
+            // and the Settings window, which is opaque and shows no terminal.
+            guard !isGlassBackdropWindow(nsWindow),
+                  !SettingsWindowController.shared.ownsWindow(nsWindow) else { return }
             let manager = TransparencyManager.shared
             let opacity = manager.backgroundOpacity
             let style = manager.effectiveBlurStyle
@@ -2140,12 +2245,26 @@ extension Ghostty {
             // Use raw pointer address as key (not ObjectIdentifier which creates new wrapper each time)
             let surfaceId = Int(bitPattern: surface)
             surfaceDelegates[surfaceId] = WeakActionDelegate(delegate: delegate)
+            // Metrics held for an earlier surface at this address are not ours.
+            // Do NOT clear pendingScrollbars / pendingTitles / pendingContentChanges
+            // here: ghostty_surface_new can emit initial callbacks synchronously
+            // before installSurface calls registerSurfaceDelegate, and those
+            // queued tasks expect to run right after registration. Stale entries
+            // from prior lifetimes are cleared on unregisterSurfaceDelegate.
+            Self.heldCellSizes.withLock { _ = $0.removeValue(forKey: surfaceId) }
+            Self.heldScrollbars.withLock { _ = $0.removeValue(forKey: surfaceId) }
         }
 
         func unregisterSurfaceDelegate(_ surface: ghostty_surface_t) {
             // Use raw pointer address as key (not ObjectIdentifier which creates new wrapper each time)
             let surfaceId = Int(bitPattern: surface)
             surfaceDelegates.removeValue(forKey: surfaceId)
+            Self.heldCellSizes.withLock { _ = $0.removeValue(forKey: surfaceId) }
+            Self.heldScrollbars.withLock { _ = $0.removeValue(forKey: surfaceId) }
+            Self.pendingScrollbars.withLock { _ = $0.removeValue(forKey: surfaceId) }
+            Self.pendingTitles.withLock { _ = $0.removeValue(forKey: surfaceId) }
+            Self.pendingContentChanges.withLock { _ = $0.remove(surfaceId) }
+            Self.pendingSelectionChanges.withLock { _ = $0.remove(surfaceId) }
         }
 
         /// The live `TerminalView` registered as `surface`'s action delegate, or
@@ -2171,7 +2290,7 @@ extension Ghostty {
         /// owner. Preview surfaces (`TmuxPreviewView`) render untrusted captured
         /// output, so clipboard and tmux callbacks must never act for them.
         nonisolated static func terminalView(fromSurfaceUserdata userdata: UnsafeMutableRawPointer) -> TerminalView? {
-            Unmanaged<AnyObject>.fromOpaque(userdata).takeUnretainedValue() as? TerminalView
+            SurfaceCallbackContext.owner(fromUserdata: userdata) as? TerminalView
         }
 
         // MARK: - Runtime Callbacks
@@ -2188,6 +2307,35 @@ extension Ghostty {
         /// queue from growing unbounded while the app is backgrounded.
         private nonisolated static let wakeupCoalescer = OSAllocatedUnfairLock(initialState: WakeupCoalescerState())
         private nonisolated static let deferredResumeTickPending = OSAllocatedUnfairLock(initialState: false)
+
+        /// Latest scrollbar per surface. A surface present here already has a
+        /// delivery task queued, which reads whatever value is newest when it runs.
+        private nonisolated static let pendingScrollbars = OSAllocatedUnfairLock(initialState: [Int: PendingScrollbar]())
+
+        /// Latest title per surface with a delivery task already in flight.
+        private nonisolated static let pendingTitles = OSAllocatedUnfairLock(initialState: [Int: String]())
+
+        /// Surfaces with a content-changed delivery task already in flight.
+        private nonisolated static let pendingContentChanges = OSAllocatedUnfairLock(initialState: Set<Int>())
+
+        /// Surfaces with a selection-changed delivery task already in flight.
+        private nonisolated static let pendingSelectionChanges = OSAllocatedUnfairLock(initialState: Set<Int>())
+
+        /// Latest scrollbar per surface reported while backgrounded, applied by
+        /// `applyHeldScrollbars`. Written and drained on the main actor only:
+        /// scrollbar actions arrive from `ghostty_app_tick`.
+        private nonisolated static let heldScrollbars = OSAllocatedUnfairLock(initialState: [Int: PendingScrollbar]())
+
+        /// Latest cell size per surface reported while backgrounded. Ghostty
+        /// sends `.cell_size` only at surface init and font changes, so dropping
+        /// it while backgrounded leaves `TerminalView.cellSize` at `.zero`.
+        private nonisolated static let heldCellSizes = OSAllocatedUnfairLock(initialState: [Int: CGSize]())
+
+        private nonisolated struct PendingScrollbar {
+            var total: UInt64
+            var offset: UInt64
+            var len: UInt64
+        }
 
         private nonisolated struct WakeupCoalescerState {
             var pending: Bool = false
@@ -2331,7 +2479,9 @@ extension Ghostty {
             let item: [String: String]
             let text: String?
             let isSelection: Bool
-            let terminalView: TerminalView?
+            /// Weak: a later write displaces this one off-main, and a strong
+            /// hold could be a closed view's last reference.
+            weak var terminalView: TerminalView?
         }
 
         /// Tmux reconciles that arrived while backgrounded, coalesced per gateway
@@ -2382,7 +2532,7 @@ extension Ghostty {
             for entry in reconciles {
                 let delivery = entry.element
                 TmuxReconcileSerializer.shared.enqueue {
-                    delivery.owner.applyTmuxReconcile(delivery.ops)
+                    delivery.owner?.applyTmuxReconcile(delivery.ops)
                     ghostty_tmux_reconcile_free(delivery.payload)
                 }
             }
@@ -2470,6 +2620,10 @@ extension Ghostty {
             // bogged down the main thread for >30s. Latest-state-wins is the
             // correct invariant here — the next post-resume event resyncs.
             //
+            // The scrollbar is the exception to "next event resyncs": Ghostty
+            // sends it only on change, so the latest one is held and applied
+            // after the first foreground tick (`heldScrollbars`).
+            //
             // Exceptions (NOT gated):
             //   - DESKTOP_NOTIFICATION: user-visible alert; must fire while
             //     backgrounded so notifications go through.
@@ -2486,18 +2640,39 @@ extension Ghostty {
             // Handle specific actions
             switch action.tag {
             case GHOSTTY_ACTION_SURFACE_CONTENT_CHANGED:
-                if isBackgrounded { return true }
                 if target.tag == GHOSTTY_TARGET_SURFACE {
                     let surfaceId = Int(bitPattern: target.target.surface)
+                    if isBackgrounded {
+                        pendingContentChanges.withLock { _ = $0.remove(surfaceId) }
+                        return true
+                    }
+                    let needsTask = pendingContentChanges.withLock { $0.insert(surfaceId).inserted }
+                    guard needsTask else { return true }
                     Task { @MainActor in
+                        guard pendingContentChanges.withLock({ $0.remove(surfaceId) != nil }) else { return }
+                        guard !Ghostty.isAppBackgroundedAtomic else { return }
                         appInstance.surfaceDelegates[surfaceId]?.delegate?
                             .handleSurfaceContentChanged()
                     }
                 }
                 return true
 
+            case GHOSTTY_ACTION_SELECTION_CHANGED:
+                // Sent with the renderer mutex held, from whichever thread changed
+                // the selection: only note it here. The foreground sync covers one
+                // dropped while backgrounded.
+                if target.tag == GHOSTTY_TARGET_SURFACE, !isBackgrounded {
+                    let surfaceId = Int(bitPattern: target.target.surface)
+                    let needsTask = pendingSelectionChanges.withLock { $0.insert(surfaceId).inserted }
+                    guard needsTask else { return true }
+                    Task { @MainActor in
+                        guard pendingSelectionChanges.withLock({ $0.remove(surfaceId) != nil }) else { return }
+                        appInstance.surfaceDelegates[surfaceId]?.delegate?.handleSelectionChanged()
+                    }
+                }
+                return true
+
             case GHOSTTY_ACTION_SET_TITLE:
-                if isBackgrounded && !isBackgroundProcessing { return true }
                 let titleAction = action.action.set_title
 
                 // Route to the appropriate surface delegate
@@ -2505,21 +2680,41 @@ extension Ghostty {
                     let surface = target.target.surface
                     let surfaceId = Int(bitPattern: surface)
 
-                    guard let titleCStr = titleAction.title else { return true }
-                    guard let title = String(cString: titleCStr, encoding: .utf8) else { return true }
-
-                    // Background tick on main: deliver inline so a title flood
-                    // never becomes a queue of tasks. The handler caches only.
-                    if isBackgroundProcessing && Thread.isMainThread {
-                        MainActor.assumeIsolated {
-                            appInstance.surfaceDelegates[surfaceId]?.delegate?.handleTitleChange(title)
-                        }
+                    if isBackgrounded && !isBackgroundProcessing {
+                        // Drop incoming background updates without spawning tasks,
+                        // but leave any already-accepted foreground entry intact so
+                        // its in-flight task still caches the last pre-background
+                        // title into `sessionProvidedTitle`.
                         return true
                     }
 
-                    Task { @MainActor in
-                        if let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate {
+                    guard let title = String(cString: titleAction.title, encoding: .utf8) else { return true }
+
+                    // Background tick on main: deliver inline when the delegate is
+                    // already registered so a title flood never becomes a queue of
+                    // tasks. If called inside ghostty_surface_new before registration,
+                    // fall through to pendingTitles so delivery runs after installSurface.
+                    if isBackgroundProcessing && Thread.isMainThread {
+                        let deliveredInline = MainActor.assumeIsolated { () -> Bool in
+                            guard let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate else {
+                                return false
+                            }
+                            pendingTitles.withLock { _ = $0.removeValue(forKey: surfaceId) }
                             delegate.handleTitleChange(title)
+                            return true
+                        }
+                        if deliveredInline { return true }
+                    }
+
+                    let needsTask = pendingTitles.withLock { pending in
+                        pending.updateValue(title, forKey: surfaceId) == nil
+                    }
+                    guard needsTask else { return true }
+
+                    Task { @MainActor in
+                        guard let latestTitle = pendingTitles.withLock({ $0.removeValue(forKey: surfaceId) }) else { return }
+                        if let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate {
+                            delegate.handleTitleChange(latestTitle)
                         } else {
                             Ghostty.logger.error("No delegate found for set_title action, surfaceId=\(String(format: "0x%lx", surfaceId))")
                         }
@@ -2541,8 +2736,8 @@ extension Ghostty {
                 // Phase 2 routes these ops to the surface's TmuxController to
                 // map windows->tabs and panes->splits. For now we walk the
                 // batch to validate the C ABI end to end, then free it.
-                if target.tag == GHOSTTY_TARGET_SURFACE,
-                   let payload = action.action.tmux_reconcile {
+                if target.tag == GHOSTTY_TARGET_SURFACE {
+                    let payload = action.action.tmux_reconcile
                     let surface = target.target.surface
                     // Decode synchronously (reads the payload's op accessors).
                     // Do NOT free the payload yet: it holds viewer-pane refcounts
@@ -2558,13 +2753,10 @@ extension Ghostty {
                     // Route to the viewer-owner surface's TerminalView, which
                     // owns the per-connection TmuxController. The payload's
                     // refcounts keep the viewer pane boxes alive across this hop,
-                    // so applying on the next main-actor turn is safe.
-                    // Take a STRONG ref to the owner here, while the surface
-                    // (and its userdata owner) is still alive, and carry it
-                    // across the hop. The payload refcounts protect the viewer
-                    // panes but NOT this Swift owner; closing the tab/surface
-                    // before the task runs would otherwise use freed memory.
-                    if let userdata = ghostty_surface_userdata(surface),
+                    // so applying on the next main-actor turn is safe. The
+                    // owner is held weakly; a tab closed before the apply
+                    // runs just skips it.
+                    if let surface, let userdata = ghostty_surface_userdata(surface),
                        let owner = Self.terminalView(fromSurfaceUserdata: userdata) {
                         let delivery = TmuxReconcileDelivery(owner: owner, ops: ops, payload: payload)
                         // Creating tabs and panes is UI work: hold it for the
@@ -2580,7 +2772,7 @@ extension Ghostty {
                         // resurrect a closed pane / stale layout. See
                         // id=tmux-reconcile-serialize.
                         TmuxReconcileSerializer.shared.enqueue {
-                            delivery.owner.applyTmuxReconcile(delivery.ops)
+                            delivery.owner?.applyTmuxReconcile(delivery.ops)
                             // Release the payload (and its viewer-pane holds) only
                             // now that apply has consumed the raw pointers.
                             ghostty_tmux_reconcile_free(delivery.payload)
@@ -2611,7 +2803,7 @@ extension Ghostty {
                         body = ""
                     }
                     let reply = TmuxCommandReply(tag: response.tag, body: body, isError: response.is_err)
-                    if let userdata = ghostty_surface_userdata(surface),
+                    if let surface, let userdata = ghostty_surface_userdata(surface),
                        let owner = Self.terminalView(fromSurfaceUserdata: userdata) {
                         Task { @MainActor in
                             owner.tmuxController?.handleCommandReply(reply)
@@ -2627,7 +2819,7 @@ extension Ghostty {
                 // would only matter mid-display anyway).
                 if target.tag == GHOSTTY_TARGET_SURFACE {
                     let surface = target.target.surface
-                    if let userdata = ghostty_surface_userdata(surface),
+                    if let surface, let userdata = ghostty_surface_userdata(surface),
                        let owner = Self.terminalView(fromSurfaceUserdata: userdata) {
                         Task { @MainActor in
                             owner.tmuxController?.noteSessionsChanged()
@@ -2651,7 +2843,7 @@ extension Ghostty {
                         name = ""
                     }
                     let sessionId = Int(clamping: info.session_id)
-                    if let userdata = ghostty_surface_userdata(surface),
+                    if let surface, let userdata = ghostty_surface_userdata(surface),
                        let owner = Self.terminalView(fromSurfaceUserdata: userdata) {
                         Task { @MainActor in
                             if let controller = owner.tmuxController {
@@ -2678,8 +2870,7 @@ extension Ghostty {
                     let surface = target.target.surface
                     let surfaceId = Int(bitPattern: surface)
 
-                    guard let pwdCStr = pwdAction.pwd else { return true }
-                    guard let pwd = String(cString: pwdCStr, encoding: .utf8) else { return true }
+                    guard let pwd = String(cString: pwdAction.pwd, encoding: .utf8) else { return true }
 
                     Task { @MainActor in
                         if let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate {
@@ -2770,8 +2961,8 @@ extension Ghostty {
                     let surface = target.target.surface
                     let surfaceId = Int(bitPattern: surface)
 
-                    let title = notificationAction.title != nil ? String(cString: notificationAction.title!, encoding: .utf8) : nil
-                    let body = notificationAction.body != nil ? String(cString: notificationAction.body!, encoding: .utf8) : nil
+                    let title = String(cString: notificationAction.title, encoding: .utf8)
+                    let body = String(cString: notificationAction.body, encoding: .utf8)
 
                     Task { @MainActor in
                         if let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate {
@@ -2787,7 +2978,6 @@ extension Ghostty {
                 return true
 
             case GHOSTTY_ACTION_SCROLLBAR:
-                if isBackgrounded { return true }
                 let scrollbar = action.action.scrollbar
 
                 // Route to the appropriate surface delegate
@@ -2795,8 +2985,28 @@ extension Ghostty {
                     let surface = target.target.surface
                     // Use raw pointer address as key (not ObjectIdentifier which creates new wrapper each time)
                     let surfaceId = Int(bitPattern: surface)
+                    let latest = PendingScrollbar(
+                        total: scrollbar.total, offset: scrollbar.offset, len: scrollbar.len)
+                    if isBackgrounded {
+                        // Ghostty reports a scrollbar only when it changes, so a
+                        // dropped one leaves the scroll view on a stale range for
+                        // good. Hold it for the first foreground tick; no task here.
+                        heldScrollbars.withLock { $0[surfaceId] = latest }
+                        // A delivery still queued from the foreground is older.
+                        pendingScrollbars.withLock { _ = $0.removeValue(forKey: surfaceId) }
+                        return true
+                    }
+                    // This value is newer than anything still held.
+                    heldScrollbars.withLock { _ = $0.removeValue(forKey: surfaceId) }
+                    let needsTask = pendingScrollbars.withLock { pending in
+                        pending.updateValue(latest, forKey: surfaceId) == nil
+                    }
+                    guard needsTask else { return true }
 
                     Task { @MainActor in
+                        guard let scrollbar = pendingScrollbars.withLock({
+                            $0.removeValue(forKey: surfaceId)
+                        }) else { return }
                         if let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate {
                             delegate.handleScrollbar(
                                 total: scrollbar.total,
@@ -2831,19 +3041,24 @@ extension Ghostty {
                 return true
 
             case GHOSTTY_ACTION_CELL_SIZE:
-                if isBackgrounded { return true }
                 let cellSize = action.action.cell_size
 
                 // Route to the appropriate surface delegate
                 if target.tag == GHOSTTY_TARGET_SURFACE {
                     let surface = target.target.surface
                     let surfaceId = Int(bitPattern: surface)
+                    let latest = CGSize(width: CGFloat(cellSize.width), height: CGFloat(cellSize.height))
+                    if isBackgrounded {
+                        heldCellSizes.withLock { $0[surfaceId] = latest }
+                        return true
+                    }
+                    heldCellSizes.withLock { _ = $0.removeValue(forKey: surfaceId) }
 
                     Task { @MainActor in
                         if let delegate = appInstance.surfaceDelegates[surfaceId]?.delegate {
                             delegate.handleCellSizeChange(
-                                width: CGFloat(cellSize.width),
-                                height: CGFloat(cellSize.height)
+                                width: latest.width,
+                                height: latest.height
                             )
                         } else {
                             Ghostty.logger.error("No delegate found for cell size action, surfaceId=\(String(format: "0x%lx", surfaceId))")
@@ -2873,8 +3088,8 @@ extension Ghostty {
                 // Not gated on isBackgrounded: like command finished, a program
                 // blocking or finishing while backgrounded must reach the inbox.
                 // The payload is only valid during this callback, so copy it here.
-                guard target.tag == GHOSTTY_TARGET_SURFACE,
-                      let payload = action.action.program_status else { return true }
+                guard target.tag == GHOSTTY_TARGET_SURFACE else { return true }
+                let payload = action.action.program_status
                 let surfaceId = Int(bitPattern: target.target.surface)
                 let report = Ghostty.Action.ProgramStatus(c: payload.pointee)
                 if ProgramStatusDebugLogger.shared.isEnabled {
@@ -2909,6 +3124,17 @@ extension Ghostty {
                     Ghostty.logger.warning("Progress report action but target is not SURFACE (tag=\(target.tag.rawValue))")
                 }
 
+                return true
+
+            case GHOSTTY_ACTION_COLOR_CHANGE:
+                let change = action.action.color_change
+                guard target.tag == GHOSTTY_TARGET_SURFACE,
+                      change.kind == GHOSTTY_ACTION_COLOR_KIND_BACKGROUND else { return true }
+                let surfaceId = Int(bitPattern: target.target.surface)
+                let rgb = SIMD3(change.r, change.g, change.b)
+                Task { @MainActor in
+                    appInstance.surfaceDelegates[surfaceId]?.delegate?.handleBackgroundColorChange(rgb)
+                }
                 return true
 
             case GHOSTTY_ACTION_START_SEARCH:
@@ -3011,8 +3237,8 @@ extension Ghostty {
                     let surfaceId = Int(bitPattern: surface)
 
                     let url: String?
-                    if let urlPtr = mouseOverLink.url, mouseOverLink.len > 0 {
-                        let buf = UnsafeRawBufferPointer(start: urlPtr, count: Int(mouseOverLink.len))
+                    if mouseOverLink.len > 0 {
+                        let buf = UnsafeRawBufferPointer(start: mouseOverLink.url, count: Int(mouseOverLink.len))
                         url = String(bytes: buf, encoding: .utf8)
                     } else {
                         url = nil
@@ -3030,12 +3256,24 @@ extension Ghostty {
             case GHOSTTY_ACTION_OPEN_URL:
                 if isBackgrounded { return true }
                 let openUrl = action.action.open_url
-                guard let urlPtr = openUrl.url, openUrl.len > 0 else { return true }
-                let buf = UnsafeRawBufferPointer(start: urlPtr, count: Int(openUrl.len))
+                guard openUrl.len > 0 else { return true }
+                let buf = UnsafeRawBufferPointer(start: openUrl.url, count: Int(openUrl.len))
                 let urlString = String(bytes: buf, encoding: .utf8) ?? ""
+                let surfaceId = target.tag == GHOSTTY_TARGET_SURFACE ? Int(bitPattern: target.target.surface) : nil
 
                 Task { @MainActor in
+                    // A Rex pane's paths and file links are on the terminal's machine.
+                    if let surfaceId, let view = appInstance.surfaceDelegates[surfaceId]?.delegate as? TerminalView,
+                       view.isRexPane, let path = TerminalView.rexFilePath(fromLink: urlString) {
+                        view.rexOpenFile(path)
+                        return
+                    }
                     guard let url = URL(string: urlString) else { return }
+                    // Links from an SSH or tssh pane may ride that same connection.
+                    if let surfaceId, let view = appInstance.surfaceDelegates[surfaceId]?.delegate as? TerminalView,
+                       BrowserLinkRouting.openInBrowser(url, from: view) {
+                        return
+                    }
                     await UIApplication.shared.open(url)
                 }
 
@@ -3049,8 +3287,8 @@ extension Ghostty {
         private static func readClipboard(
             _ userdata: UnsafeMutableRawPointer?,
             location: ghostty_clipboard_e,
-            state: UnsafeMutableRawPointer?,
-            mimes: UnsafePointer<UnsafePointer<CChar>?>?,
+            state: UnsafeMutableRawPointer,
+            mimes: UnsafePointer<UnsafePointer<CChar>>,
             mimesLen: Int,
             list: Bool
         ) -> ghostty_clipboard_read_result_e {
@@ -3076,14 +3314,11 @@ extension Ghostty {
             let pasteboard = UIPasteboard.general
             var contents: [(mime: String, data: Data)] = []
             var seen = Set<String>()
-            if let mimes {
-                for i in 0..<mimesLen {
-                    guard let ptr = mimes[i] else { continue }
-                    let mime = String(cString: ptr)
-                    guard seen.insert(mime).inserted,
-                          let data = pasteboard.ghosttyData(forMime: mime) else { continue }
-                    contents.append((mime, data))
-                }
+            for i in 0..<mimesLen {
+                let mime = String(cString: mimes[i])
+                guard seen.insert(mime).inserted,
+                      let data = pasteboard.ghosttyData(forMime: mime) else { continue }
+                contents.append((mime, data))
             }
             let available = list ? pasteboard.ghosttyAvailableMimes() : []
 
@@ -3101,8 +3336,8 @@ extension Ghostty {
 
         private static func confirmReadClipboard(
             _ userdata: UnsafeMutableRawPointer?,
-            confirm: UnsafePointer<ghostty_clipboard_confirm_s>?,
-            state: UnsafeMutableRawPointer?,
+            confirm: UnsafePointer<ghostty_clipboard_confirm_s>,
+            state: UnsafeMutableRawPointer,
             request: ghostty_clipboard_request_e
         ) {
             #if os(iOS) || os(visionOS)
@@ -3113,10 +3348,6 @@ extension Ghostty {
             guard let userdata = userdata,
                   let terminalView = Self.terminalView(fromSurfaceUserdata: userdata),
                   let surface = terminalView.surface else { return }
-            guard let confirm else {
-                ghostty_surface_deny_clipboard_request(surface, state)
-                return
-            }
             let c = confirm.pointee
             var complete = ghostty_clipboard_complete_s(
                 contents: c.contents,
@@ -3135,7 +3366,7 @@ extension Ghostty {
             _ surface: ghostty_surface_t,
             contents: [(mime: String, data: Data)],
             available: [String],
-            state: UnsafeMutableRawPointer?
+            state: UnsafeMutableRawPointer
         ) {
             var cStrings: [UnsafeMutablePointer<CChar>] = []
             var cDatas: [UnsafeMutableRawPointer] = []
@@ -3163,7 +3394,7 @@ extension Ghostty {
                     len: entry.data.count))
             }
 
-            var cAvailable: [UnsafePointer<CChar>?] = []
+            var cAvailable: [UnsafePointer<CChar>] = []
             for mime in available {
                 guard let str = strdup(mime) else { continue }
                 cStrings.append(str)
@@ -3188,12 +3419,12 @@ extension Ghostty {
         private static func writeClipboard(
             _ userdata: UnsafeMutableRawPointer?,
             location: ghostty_clipboard_e,
-            content: UnsafePointer<ghostty_clipboard_content_s>?,
+            content: UnsafePointer<ghostty_clipboard_content_s>,
             len: Int,
             confirm: Bool
         ) {
             #if os(iOS) || os(visionOS)
-            guard let content = content, len > 0 else { return }
+            guard len > 0 else { return }
             // Preview surfaces replay captured remote output; never let it write.
             guard let userdata,
                   let terminalView = Self.terminalView(fromSurfaceUserdata: userdata) else { return }
@@ -3209,11 +3440,11 @@ extension Ghostty {
             var item: [String: String] = [:]
             for i in 0..<len {
                 let entry = content[i]
-                guard let mimePtr = entry.mime, let dataPtr = entry.data, entry.len > 0 else { continue }
-                let mime = String(cString: mimePtr)
+                guard entry.len > 0 else { continue }
+                let mime = String(cString: entry.mime)
                 guard let uti = Self.pasteboardUTI(forMime: mime),
                       UTType(uti)?.conforms(to: .text) == true else { continue }
-                let bytes = UnsafeRawBufferPointer(start: dataPtr, count: entry.len)
+                let bytes = UnsafeRawBufferPointer(start: entry.data, count: entry.len)
                 item[uti] = String(decoding: bytes, as: UTF8.self)
             }
 

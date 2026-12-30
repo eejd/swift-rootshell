@@ -2,8 +2,8 @@
 //  VNCKeyboardAccessoryCoordinator.swift
 //  rootshell
 //
-//  Hosts the terminal keyboard toolbar for a VNC pane and translates
-//  toolbar key strings into X11 keysym events on the pane's VNCSession.
+//  Hosts the terminal keyboard and its toolbar for a remote-screen pane and
+//  translates their key strings into X11 keysym events for its session.
 //
 
 import UIKit
@@ -11,23 +11,25 @@ import Observation
 import os
 import rootshellVNC
 
-/// Keyboard-toolbar host for a `VNCPaneView`. Owns a
+/// Keyboard-toolbar host for a `RemoteScreenPane` (Screen Sharing or KVM). Owns a
 /// `TerminalKeyboardAccessoryController` (full toolbar UI, hardware-keyboard
 /// rules, bottom reservation) and delivers one atomic input-view snapshot to
 /// `VNCKeyboardCapture` so the package responder reloads its primary and
-/// accessory views together.
+/// accessory views together. On iPhone, iPad and Mac the toolbar row is never an
+/// accessory: it lives in the pane's HUD bar (`RemoteScreenHUDToolbar`), which
+/// floats or docks along the bottom.
 ///
 /// The per-connection tri-state gates everything: `.off` never shows the
 /// toolbar, `.on` forces it, `.followAppSetting` defers to the controller's
 /// existing visibility logic (hardware-keyboard tracker + the
-/// `showToolbarWithHardwareKeyboard` app setting).
+/// `showToolbarWithHardwareKeyboard` app setting). On Mac that setting alone
+/// decides, and the bar is absent until the toolbar is on.
 @MainActor
 final class VNCKeyboardAccessoryCoordinator {
 
     private nonisolated static let logger = Logger(subsystem: "com.rootshell", category: "VNCKeyboardToolbar")
 
-    private weak var pane: VNCPaneView?
-    private let session: VNCSession
+    private weak var pane: (any RemoteScreenPane)?
     private let keyboardCapture: VNCKeyboardCapture
     private(set) var controller: TerminalKeyboardAccessoryController!
 
@@ -35,9 +37,19 @@ final class VNCKeyboardAccessoryCoordinator {
         case hidden
         case systemKeyboardWithAccessory
         case accessoryOnly
+        /// Capture lapsed under the terminal keyboard. An empty input keeps
+        /// Apple's keyboard from standing in until capture returns.
+        case touchKeyboardParked
     }
 
-    private var appliedPresentation: Presentation?
+    /// What the package responder was last given. The terminal keyboard rides
+    /// along with every presentation and takes over once keys are requested.
+    private struct AppliedInputViews: Equatable {
+        var presentation: Presentation
+        var touchKeyboard: ObjectIdentifier?
+    }
+
+    private var appliedInputViews: AppliedInputViews?
 
     /// Set by the toolbar's dismiss button (non-persistent mode). The package
     /// responder never resigns on dismissal (hardware keys must keep flowing
@@ -46,34 +58,97 @@ final class VNCKeyboardAccessoryCoordinator {
     /// keyboard is summoned again.
     private var manuallyDismissed = false
 
-    init(pane: VNCPaneView) {
+    #if !os(visionOS)
+    let hudModel = RemoteScreenHUDKeysModel()
+    #endif
+
+    #if targetEnvironment(macCatalyst)
+    private var toolbarSettingTask: Task<Void, Never>?
+    #endif
+
+    /// Bumped by every key this coordinator sends for the user. Hardware keys
+    /// bypass it; see `dictationInputGeneration`.
+    private var inputGeneration: UInt64 = 0
+
+    /// Text the pane typed for the user by another route, such as a paste.
+    func noteUserInput() { inputGeneration &+= 1 }
+
+    init(pane: any RemoteScreenPane) {
         self.pane = pane
-        self.session = pane.session
         self.keyboardCapture = pane.keyboardCapture
         self.controller = TerminalKeyboardAccessoryController(host: self)
         controller.setupKeyboard(delegate: self)
-        controller.setupCollapsedKeyboardToolbarButton()
+        #if !os(visionOS)
+        // No collapsed toolbar button here; a double tap just hides the keys.
+        controller.keyboardAccessory?.onCollapseRequested = { [weak self] in
+            self?.keyboardSetSoftwareKeyboardRequested(false)
+        }
+        // The row is never an input accessory here, so a drawer opening only
+        // resizes the HUD. Reloading input views would disturb the keyboard.
+        controller.keyboardAccessory?.onLayoutInvalidated = { [weak self] in
+            self?.refreshHUDMetrics()
+        }
+        refreshHUDMetrics()
+        #endif
 
         controller.onActiveKeyboardModifiersChanged = { [weak self] modifiers in
-            self?.keyboardCapture.supplementalModifiers = Self.vncModifiers(modifiers)
+            guard let self else { return }
+            // The terminal keyboard publishes its own set; the HUD row keeps one too.
+            self.keyboardCapture.supplementalModifiers = Self.vncModifiers(modifiers.union(self.toolbarModifiers))
         }
         keyboardCapture.onSupplementalModifiersConsumed = { [weak self] in
-            self?.controller.activeToolbarView?.clearOneShotModifiers()
+            self?.controller.clearOneShotModifiers()
+            self?.clearOneShotToolbarModifiers()
         }
+        if keyboardIsFirstResponder { controller.activateTouchKeyboardState() }
         reconcilePresentation(forceReload: true)
         observeSoftwareKeyboardRequest()
+        observeCapture()
+        #if targetEnvironment(macCatalyst)
+        // The controller reloads its host only when its tracker-derived value changes.
+        toolbarSettingTask = Task { @MainActor [weak self] in
+            for await _ in NotificationCenter.default.notifications(named: .keyboardToolbarHardwareSettingChanged) {
+                guard let self else { return }
+                if self.reconcilePresentation() {
+                    EffectManager.shared.notifyKeyboardToolbarLayoutChanged()
+                }
+            }
+        }
+        #endif
+        #if targetEnvironment(macCatalyst) && STANDALONE
+        // Capture stays on under the credential prompts, which take local text.
+        keyboardCapture.sendsSystemSpaceShortcuts = true
+        updateAppSwitcherShortcut()
+        RemoteInputSourceHotKeys.shared.register(self) { [weak self] in
+            guard let self, let pane = self.pane else { return false }
+            // A local prompt can hold the keyboard with capture still on.
+            return self.keyboardIsFirstResponder && self.keyboardCapture.remoteInputIsFirstResponder
+                && pane.remoteSessionIsConnected
+                && pane.window?.isKeyWindow == true
+        } takesOtherAppHotKeys: { [weak self] in
+            self?.keyboardCapture.routesReservedHostShortcutsToVNC == true
+        }
+        observeRemoteConnection()
+        #endif
 
         // The controller's own trait registration only reaches hosts that are
         // the host view themselves; re-register on the pane for this
         // coordinator-hosted setup.
-        pane.registerForTraitChanges([UITraitVerticalSizeClass.self, UITraitHorizontalSizeClass.self]) { (view: VNCPaneView, _: UITraitCollection) in
+        pane.registerForTraitChanges([UITraitVerticalSizeClass.self, UITraitHorizontalSizeClass.self]) { [weak self] (_: UIView, _: UITraitCollection) in
             Task { @MainActor in
-                view.keyboardCoordinator?.keyboardUpdateAccessoryForTraitCollection()
+                self?.keyboardUpdateAccessoryForTraitCollection()
             }
         }
     }
 
     func tearDown() {
+        #if targetEnvironment(macCatalyst)
+        toolbarSettingTask?.cancel()
+        toolbarSettingTask = nil
+        #endif
+        #if targetEnvironment(macCatalyst) && STANDALONE
+        RemoteInputSourceHotKeys.shared.unregister(self)
+        #endif
         keyboardCapture.inputViews = .packageDefault
         keyboardCapture.supplementalModifiers = []
         keyboardCapture.onSupplementalModifiersConsumed = nil
@@ -94,11 +169,85 @@ final class VNCKeyboardAccessoryCoordinator {
             controller.activeToolbarView?.clearModifiers()
         }
         manuallyDismissed = false
+        #if targetEnvironment(macCatalyst)
+        // Asked for by name: a strip folded earlier would answer with a bare chevron.
+        if effectivePreference == .on { hudModel.keysExpanded = true }
+        #endif
+        controller.refreshTouchKeyboardToolbarRow()
+        // The reset above also took down a detached card.
+        controller.scheduleFloatingTouchKeyboardUpdate()
         reconcilePresentation(forceReload: true)
         EffectManager.shared.notifyKeyboardToolbarLayoutChanged()
     }
 
+    /// The pane captured or released the keyboard. Claims the window's
+    /// terminal keyboard before the responder asks for its input views.
+    func captureDidChange() {
+        if keyboardIsFirstResponder {
+            controller.activateTouchKeyboardState()
+            // A detached card returns with capture.
+            controller.scheduleFloatingTouchKeyboardUpdate()
+        } else {
+            controller.releaseTouchKeyboardState()
+        }
+        #if targetEnvironment(macCatalyst) && STANDALONE
+        RemoteInputSourceHotKeys.shared.update()
+        #endif
+        if reconcilePresentation() {
+            EffectManager.shared.notifyKeyboardToolbarLayoutChanged()
+        }
+    }
+
+    /// The package also captures on its own, when the remote screen is touched.
+    private func observeCapture() {
+        withObservationTracking {
+            _ = keyboardCapture.isCaptured
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.observeCapture()
+                self.captureDidChange()
+            }
+        }
+    }
+
+    #if targetEnvironment(macCatalyst) && STANDALONE
+    /// The local app switcher is off only while other apps' hot keys are.
+    private func updateAppSwitcherShortcut() {
+        keyboardCapture.sendsAppSwitcherShortcut = keyboardCapture.routesReservedHostShortcutsToVNC
+    }
+
+    private func observeRemoteConnection() {
+        withObservationTracking {
+            _ = pane?.remoteSessionIsConnected
+            _ = keyboardCapture.routesReservedHostShortcutsToVNC
+            _ = keyboardCapture.remoteInputIsFirstResponder
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.observeRemoteConnection()
+                self.updateAppSwitcherShortcut()
+                RemoteInputSourceHotKeys.shared.update()
+            }
+        }
+    }
+    #endif
+
     private var presentation: Presentation {
+        #if targetEnvironment(macCatalyst)
+        // A Mac has no software keyboard, and its hardware-keyboard tracking
+        // lapses across sleep: the preference and the app setting decide alone.
+        guard controller.keyboardAccessory != nil else { return .hidden }
+        switch effectivePreference {
+        case .off:
+            return .hidden
+        case .on:
+            return .accessoryOnly
+        case .followAppSetting:
+            return SettingsStore.shared.value(Settings.KeyboardToolbar.showWithHardwareKeyboard)
+                ? .accessoryOnly : .hidden
+        }
+        #else
         if manuallyDismissed {
             // Summoning the software keyboard again (HUD keyboard button)
             // revives the toolbar.
@@ -107,6 +256,10 @@ final class VNCKeyboardAccessoryCoordinator {
             } else {
                 return .hidden
             }
+        }
+        if !keyboardIsFirstResponder, keyboardCapture.softwareKeyboardRequested,
+           appliedInputViews?.touchKeyboard != nil || appliedInputViews?.presentation == .touchKeyboardParked {
+            return .touchKeyboardParked
         }
         guard !controller.keyboardToolbarCollapsed else { return .hidden }
 
@@ -127,6 +280,17 @@ final class VNCKeyboardAccessoryCoordinator {
             return .systemKeyboardWithAccessory
         }
         return .accessoryOnly
+        #endif
+    }
+
+    /// What the HUD menu's Keyboard Toolbar item shows as checked.
+    var toolbarIsOn: Bool {
+        #if targetEnvironment(macCatalyst)
+        // Follow App Setting can leave nothing showing on Mac.
+        hudModel.stripAvailable
+        #else
+        effectivePreference != .off
+        #endif
     }
 
     /// Apply one coherent primary/accessory configuration. The package bumps
@@ -134,23 +298,44 @@ final class VNCKeyboardAccessoryCoordinator {
     /// mismatches that displaced the accessory during repeated HUD toggles.
     @discardableResult
     private func reconcilePresentation(forceReload: Bool = false) -> Bool {
-        let next = presentation
-        guard forceReload || appliedPresentation != next else { return false }
-        appliedPresentation = next
+        let presentation = presentation
+        syncHUD(presentation)
+        let touchInput = presentation == .touchKeyboardParked ? nil : controller.touchKeyboardInputOnRequest
+        let touchObject: AnyObject? = touchInput.flatMap { $0.controller ?? $0.view }
+        let next = AppliedInputViews(
+            presentation: presentation,
+            touchKeyboard: touchObject.map { ObjectIdentifier($0) })
+        guard forceReload || appliedInputViews != next else { return false }
+        appliedInputViews = next
 
-        switch next {
-        case .hidden:
-            keyboardCapture.inputViews = .packageDefault
-        case .systemKeyboardWithAccessory:
-            keyboardCapture.inputViews = VNCKeyboardInputViews(
-                primary: .systemKeyboardWhenRequested(otherwise: controller.accessoryOnlyInputView),
-                accessory: controller.keyboardAccessory)
-        case .accessoryOnly:
-            keyboardCapture.inputViews = VNCKeyboardInputViews(
-                primary: .systemKeyboardWhenRequested(otherwise: controller.accessoryOnlyInputView),
-                accessory: controller.keyboardAccessory)
-        }
+        #if targetEnvironment(macCatalyst)
+        // The row is the HUD's and there is no keyboard to swap. The responder
+        // keeps the package default; even assigning it would reload its input views.
         return true
+        #else
+        var inputViews: VNCKeyboardInputViews
+        switch presentation {
+        case .hidden:
+            inputViews = .packageDefault
+        case .systemKeyboardWithAccessory where hostsToolbarInHUD,
+             .accessoryOnly where hostsToolbarInHUD:
+            // The toolbar is the HUD's; nothing rides on the keyboard.
+            inputViews = VNCKeyboardInputViews(
+                primary: .systemKeyboardWhenRequested(otherwise: controller.accessoryOnlyInputView))
+        case .systemKeyboardWithAccessory, .accessoryOnly:
+            inputViews = VNCKeyboardInputViews(
+                primary: .systemKeyboardWhenRequested(otherwise: controller.accessoryOnlyInputView),
+                accessory: controller.keyboardAccessory)
+        case .touchKeyboardParked:
+            inputViews = VNCKeyboardInputViews(primary: .custom(controller.accessoryOnlyInputView))
+        }
+        inputViews.hostKeyboard = touchInput.map {
+            VNCHostKeyboard(inputView: $0.view, inputViewController: $0.controller)
+        }
+        keyboardCapture.inputViews = inputViews
+        controller.updateBottomEdgeHomeGestureProtection()
+        return true
+        #endif
     }
 
     /// Keep the atomic input-view snapshot aligned with package- and
@@ -174,16 +359,32 @@ final class VNCKeyboardAccessoryCoordinator {
         if keyboardCapture.softwareKeyboardRequested,
            controller.toolbarOnlyMode {
             controller.exitToolbarOnlyMode()
+            controller.softwareKeyboardRequestDidChange()
             return
         }
 
+        controller.softwareKeyboardRequestDidChange()
         reconcilePresentation(forceReload: true)
         EffectManager.shared.notifyKeyboardToolbarLayoutChanged()
     }
 
+    /// False under the terminal keyboard, which replaces the accessory, and
+    /// wherever the HUD carries the toolbar.
+    private var showsAccessory: Bool {
+        guard !hostsToolbarInHUD, !controller.usesFullTouchKeyboard else { return false }
+        switch presentation {
+        case .systemKeyboardWithAccessory, .accessoryOnly: return true
+        case .hidden, .touchKeyboardParked: return false
+        }
+    }
+
     var keyboardAccessoryFrameInScreen: CGRect? {
-        guard presentation != .hidden else { return nil }
+        guard showsAccessory else { return nil }
         return controller.keyboardAccessoryFrameInScreen
+    }
+
+    var dockedTouchKeyboardFrameInScreen: CGRect? {
+        controller.dockedTouchKeyboardFrameInScreen
     }
 
     /// Bottom inset the pane must reserve whenever the toolbar is visible.
@@ -196,10 +397,10 @@ final class VNCKeyboardAccessoryCoordinator {
         #if os(visionOS) || targetEnvironment(macCatalyst)
         return 0
         #else
-        guard presentation != .hidden,
-              let pane,
+        guard showsAccessory,
+              pane != nil,
               keyboardIsFirstResponder else { return 0 }
-        let fallbackHeight = KeyboardSizes.current(traitCollection: pane.traitCollection).toolbar.height
+        let fallbackHeight = keyboardSizes.toolbar.height
         if let accessoryHeight = controller.keyboardAccessory?.bounds.height,
            accessoryHeight > 0 {
             return max(fallbackHeight, accessoryHeight)
@@ -218,10 +419,146 @@ final class VNCKeyboardAccessoryCoordinator {
     }
 }
 
+// MARK: - HUD toolbar strip
+
+extension VNCKeyboardAccessoryCoordinator {
+    /// On iPhone, iPad and Mac the toolbar row rides in the pane's HUD bar,
+    /// floating or docked along the bottom, and never as an input accessory.
+    private var hostsToolbarInHUD: Bool {
+        #if !os(visionOS)
+        true
+        #else
+        false
+        #endif
+    }
+
+    /// Modifiers latched on the floating row, which the keys-only terminal
+    /// keyboard beneath it knows nothing of.
+    private var toolbarModifiers: KeyModifiers {
+        #if !os(visionOS)
+        guard hudModel.isFloating, hudModel.stripAvailable else { return [] }
+        return controller.keyboardAccessory?.toolbarView.activeModifiers ?? []
+        #else
+        return []
+        #endif
+    }
+
+    private func clearOneShotToolbarModifiers() {
+        #if !os(visionOS)
+        guard hudModel.isFloating, hudModel.stripAvailable else { return }
+        controller.keyboardAccessory?.toolbarView.clearOneShotModifiers()
+        #endif
+    }
+
+    private func syncHUD(_ presentation: Presentation) {
+        #if !os(visionOS)
+        #if targetEnvironment(macCatalyst)
+        // No chevron for a toolbar nobody asked for: with the toolbar off the
+        // menu button keeps its round chrome, as it had before Mac had a toolbar.
+        let hiddenBySetting = false
+        let stripAvailable = presentation != .hidden
+        let barEnabled = stripAvailable
+        #else
+        // Docked, the terminal keyboard brings its own toolbar row and the bar steps aside.
+        let barEnabled = hudModel.isFloating || !controller.usesFullTouchKeyboard
+        // The hardware-keyboard setting hides the presentation and, by default,
+        // the keys; the bar keeps its chevron to show them. Input views stay
+        // on the package default.
+        let hiddenBySetting = presentation == .hidden && effectivePreference == .followAppSetting
+            && !manuallyDismissed && !controller.keyboardToolbarCollapsed
+            && controller.keyboardAccessory != nil
+        let stripAvailable = barEnabled && effectivePreference != .off
+            && (presentation != .hidden || hiddenBySetting)
+        #endif
+        if hudModel.keysHiddenBySetting != hiddenBySetting { hudModel.keysHiddenBySetting = hiddenBySetting }
+        let keysRequested = keyboardCapture.softwareKeyboardRequested
+        if hudModel.keysRequested != keysRequested { hudModel.keysRequested = keysRequested }
+        if hudModel.barEnabled != barEnabled { hudModel.barEnabled = barEnabled }
+        if hudModel.stripAvailable != stripAvailable {
+            // A modifier latched on a row that is going away must not linger unseen.
+            if !stripAvailable { controller.keyboardAccessory?.toolbarView.clearModifiers() }
+            hudModel.stripAvailable = stripAvailable
+        }
+        controller.toolbarIsDetachedFromScreenEdge = true
+        refreshHUDMetrics()
+        if !stripAvailable { reclaimToolbarFromHUD() }
+        #endif
+    }
+
+    #if !os(visionOS)
+    /// Moves the toolbar between the floating bar and its docked place.
+    func setToolbarFloating(_ floating: Bool) {
+        guard hudModel.isFloating != floating else { return }
+        controller.keyboardAccessory?.toolbarView.clearModifiers()
+        hudModel.isFloating = floating
+        controller.refreshTouchKeyboardToolbarRow()
+        reconcilePresentation(forceReload: true)
+        EffectManager.shared.notifyKeyboardToolbarLayoutChanged()
+    }
+
+    /// The HUD's keys button. Captures first, as the HUD menu item does.
+    func toggleKeysFromHUD() {
+        manuallyDismissed = false
+        keyboardCapture.capture()
+        keyboardSetSoftwareKeyboardRequested(!keyboardCapture.softwareKeyboardRequested)
+    }
+
+    /// Returns the row once it is in `container`. `trailingReserve` is the
+    /// width of the HUD's buttons, which cover the main row's trailing end.
+    @discardableResult
+    func mountToolbarInHUD(_ container: UIView, trailingReserve: CGFloat) -> KeyboardToolbarView? {
+        guard hudModel.stripAvailable, let accessory = controller.keyboardAccessory else { return nil }
+        let toolbar = accessory.toolbarView
+        if toolbar.superview !== container {
+            _ = accessory.lendToolbar()
+            // The HUD supplies the glass and the insets.
+            toolbar.usesHostChrome = true
+            container.addSubview(toolbar)
+            // Height stays the row's own; open drawers grow it upward.
+            NSLayoutConstraint.activate([
+                toolbar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                toolbar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                toolbar.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+        }
+        if abs(toolbar.hostTrailingReserve - trailingReserve) > 0.5 {
+            toolbar.hostTrailingReserve = trailingReserve
+        }
+        return toolbar
+    }
+
+    func unmountToolbarFromHUD(_ container: UIView) {
+        guard controller.keyboardAccessory?.toolbarView.superview === container else { return }
+        reclaimToolbarFromHUD()
+    }
+
+    private func reclaimToolbarFromHUD() {
+        guard let accessory = controller.keyboardAccessory,
+              accessory.toolbarView.superview !== accessory else { return }
+        accessory.toolbarView.usesHostChrome = false
+        accessory.toolbarView.hostTrailingReserve = 0
+        accessory.reclaimToolbar()
+    }
+
+    /// The bar is sized from the toolbar's own key metrics, so every button matches.
+    private func refreshHUDMetrics() {
+        guard pane != nil, let toolbar = controller.keyboardAccessory?.toolbarView else { return }
+        let sizes = keyboardSizes
+        let metrics = RemoteScreenHUDKeysModel.Metrics(
+            bar: toolbar.hostBarGeometry(),
+            rowHeight: sizes.toolbar.height,
+            symbolPointSize: sizes.button.symbolSize)
+        let height = toolbar.intrinsicContentSize.height
+        if hudModel.metrics != metrics { hudModel.metrics = metrics }
+        if height > 0, hudModel.stripHeight != height { hudModel.stripHeight = height }
+    }
+    #endif
+}
+
 // MARK: - TerminalKeyboardAccessoryHost
 
 extension VNCKeyboardAccessoryCoordinator: TerminalKeyboardAccessoryHost {
-    var keyboardHostView: UIView { pane ?? UIView() }
+    var keyboardHostView: UIView { (pane as UIView?) ?? UIView() }
 
     /// The package's remote input view holds real first-responder status and
     /// keeps it while captured; capture state is the truthful proxy.
@@ -230,8 +567,16 @@ extension VNCKeyboardAccessoryCoordinator: TerminalKeyboardAccessoryHost {
     }
 
     var keyboardAIAgentOverlayActive: Bool { false }
+    var keyboardToolbarContext: ToolbarContext { pane?.keyboardToolbarContext ?? .screenSharing }
+    var keyboardGlassBarIsFloating: Bool? {
+        #if !os(visionOS)
+        hudModel.isFloating
+        #else
+        nil
+        #endif
+    }
     var keyboardToolbarOnlyMode: Bool { controller.toolbarOnlyMode }
-    var keyboardAccessoryHasBottomSafeAreaSpacer: Bool { true }
+    var keyboardAccessoryOmitsBottomSafeAreaStrip: Bool { true }
 
     @discardableResult
     func keyboardBecomeFirstResponder() -> Bool {
@@ -261,21 +606,29 @@ extension VNCKeyboardAccessoryCoordinator: TerminalKeyboardAccessoryHost {
     }
 
     func keyboardReloadInputViews() {
+        #if targetEnvironment(macCatalyst)
+        // Nothing of ours is in the responder's input views to reload.
+        reconcilePresentation()
+        #else
         if !reconcilePresentation() {
             keyboardCapture.setNeedsInputViewsReload()
         }
+        #endif
     }
 
     func keyboardInvalidateKeyCommands() {}
     func keyboardDidFinishAnimationLayout() {}
 
     func keyboardUpdateAccessoryForTraitCollection() {
-        guard let pane else { return }
-        controller.keyboardAccessory?.updateForTraitCollection(pane.traitCollection)
+        guard pane != nil else { return }
+        controller.keyboardAccessory?.updateSizes(keyboardSizes)
+        #if !os(visionOS)
+        refreshHUDMetrics()
+        #endif
     }
 
     func keyboardPaste() {
-        pane?.clipboardSynchronizer.sendClipboard()
+        pane?.pasteFromKeyboardToolbar()
     }
 
     func keyboardToggleCompose() {}
@@ -284,10 +637,139 @@ extension VNCKeyboardAccessoryCoordinator: TerminalKeyboardAccessoryHost {
         keyboardCapture.toggleCaptureMode()
     }
 
+    /// Screen Sharing has its own trackpad pointer in the HUD.
+    func keyboardToggleTrackpadCursor() {}
+
     func keyboardToggleBrightnessHUD() {
         pane?.toggleBrightnessHUD()
     }
+
+    func keyboardShowRemoteDisplays() {
+        (pane as? VNCPaneView)?.showDisplayPicker()
+    }
+
+    func keyboardTogglePictureInPicture() {
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        (pane as? VNCPaneView)?.togglePictureInPicture()
+        #endif
+    }
+
+    func keyboardTypePassword(pressingReturn: Bool) {
+        inputGeneration &+= 1
+        pane?.typePasswordFromKeyboardToolbar(pressingReturn: pressingReturn)
+    }
+
+    /// Two taps of the key, for shortcuts bound to a double modifier press. The
+    /// modifier is never left down across a suspension, where it would join other input.
+    func keyboardSendModifierDoublePress(_ modifier: KeyModifiers) {
+        let keysyms = Self.modifierKeysyms(modifier, appleModifierConvention: appleModifierConvention)
+        guard !keysyms.isEmpty, let pane, keyboardIsFirstResponder else { return }
+        inputGeneration &+= 1
+        Task { @MainActor in
+            for press in 0..<2 {
+                if press > 0 { try? await Task.sleep(for: .milliseconds(80)) }
+                for keysym in keysyms { pane.sendKeyboardToolbarKeysym(down: true, keysym: keysym) }
+                for keysym in keysyms.reversed() { pane.sendKeyboardToolbarKeysym(down: false, keysym: keysym) }
+            }
+        }
+    }
 }
+
+// MARK: - Terminal keyboard
+
+#if !os(visionOS) && !targetEnvironment(macCatalyst)
+extension VNCKeyboardAccessoryCoordinator: TerminalTouchKeyboardHost {
+    var keyboardTouchKeyboardHost: TerminalTouchKeyboardHost? { self }
+    var keyboardTabID: UUID? { pane?.containingTabID }
+    var keyboardSoftwareKeyboardRequest: Bool? { keyboardCapture.softwareKeyboardRequested }
+
+    var touchKeyboardThemeColors: ThemeManager.ThemeInfo.ThemeColors? {
+        guard let pane else { return nil }
+        let (name, _) = ThemeOverrideManager.shared.resolveTheme(tabId: pane.containingTabID, windowId: pane.windowId)
+        return ThemeManager.shared.themeInfo(for: name)?.colors
+    }
+
+    /// Keys go straight to the session, so a card keeps typing even while
+    /// the system briefly holds first responder (a Duo fold).
+    var touchKeyboardCanSend: Bool { keyboardIsFirstResponder }
+    var touchKeyboardSuggestionContext: TerminalTouchKeyboardModel.SuggestionContext? { nil }
+
+    /// Floating, the keyboard shows keys only and the HUD row is its toolbar.
+    /// Docked, it keeps its own row and the HUD bar steps aside.
+    var keyboardTouchKeyboardShowsToolbar: Bool { !hudModel.isFloating || effectivePreference == .off }
+
+    func keyboardToggleToolbarFloating() {
+        setToolbarFloating(!hudModel.isFloating)
+    }
+
+    func touchKeyboardInsert(_ text: String) {
+        guard touchKeyboardCanSend else { return }
+        // A modifier latched on the HUD row applies to the next typed key.
+        let held = toolbarModifiers
+        if !held.isEmpty, text.count == 1 {
+            keyPressed(text, modifiers: held, shifted: nil)
+            clearOneShotToolbarModifiers()
+            return
+        }
+        inputGeneration &+= 1
+        sendTranslated(text)
+    }
+
+    func touchKeyboardSend(_ key: String, modifiers: KeyModifiers, shifted: Character?) {
+        guard touchKeyboardCanSend else { return }
+        keyPressed(key, modifiers: modifiers.union(toolbarModifiers), shifted: shifted)
+        clearOneShotToolbarModifiers()
+    }
+
+    func touchKeyboardAccept(_ text: String, context: TerminalTouchKeyboardModel.SuggestionContext) {}
+    func touchKeyboardInvalidateSuggestions() {}
+}
+#endif
+
+#if canImport(FluidAudio) && !CHINA_BUILD
+/// The keyboard's Dictation page types into the remote screen.
+extension VNCKeyboardAccessoryCoordinator: DictationTarget {
+    var dictationCanReceive: Bool { keyboardIsFirstResponder }
+    var dictationAgentName: String? { nil }
+    var dictationScreenText: String? { nil }
+    /// Keys sent here, plus the ones the package responder sent itself.
+    var dictationInputGeneration: UInt64 { inputGeneration &+ keyboardCapture.keyboardInputGeneration }
+    var dictationPreferredStyle: DictationFormatter.Style? { .prose }
+    /// Return acts on whatever the remote screen has focused.
+    var dictationAllowsAutoSubmit: Bool { false }
+
+    func dictationInsert(_ text: String) {
+        guard dictationCanReceive else { return }
+        sendTranslated(text)
+    }
+
+    func dictationSubmit() {
+        dictationTap(KeyboardInputHandler.keysymReturn)
+    }
+
+    func dictationSend(_ key: DictationKey) {
+        switch key {
+        case .escape: dictationTap(KeyboardInputHandler.keysymEscape)
+        case .tab: dictationTap(KeyboardInputHandler.keysymTab)
+        case .up: dictationTap(KeyboardInputHandler.keysymUp)
+        case .down: dictationTap(KeyboardInputHandler.keysymDown)
+        case .backspace: dictationTap(KeyboardInputHandler.keysymBackspace)
+        case .control(let character):
+            dictationTap(KeyboardInputHandler.keysymForCharacter(character),
+                         modifiers: [KeyboardInputHandler.keysymControlL])
+        }
+    }
+
+    func dictationDeleteBackward(_ count: Int) {
+        for _ in 0..<max(0, count) { dictationTap(KeyboardInputHandler.keysymBackspace) }
+    }
+
+    private func dictationTap(_ keysym: UInt32, modifiers: [UInt32] = []) {
+        guard dictationCanReceive else { return }
+        sendStroke(KeyStroke(modifiers: modifiers, keysym: keysym))
+    }
+}
+#endif
 
 // MARK: - KeyboardButtonDelegate (keysym bridge)
 
@@ -297,22 +779,32 @@ extension VNCKeyboardAccessoryCoordinator: KeyboardButtonDelegate {
     /// so Option/Alt must be sent as `Meta_L` rather than `Alt_L` (which Apple
     /// reads as Command).
     private var appleModifierConvention: Bool {
-        session.serverUsesAppleModifierConvention
+        pane?.usesAppleModifierConvention ?? false
     }
 
     func keyPressed(_ key: String, modifiers: KeyModifiers) {
-        if let keysym = Self.namedKeysyms[key] {
+        keyPressed(key, modifiers: modifiers, shifted: nil)
+    }
+
+    /// `shifted` is a keyboard layout's Shift output for the key; nil keeps US casing.
+    private func keyPressed(_ key: String, modifiers: KeyModifiers, shifted: Character?) {
+        inputGeneration &+= 1
+        if let keysym = Self.namedKeysyms[key] ?? Self.functionKeysym(key) {
             sendStroke(KeyStroke(
                 modifiers: Self.modifierKeysyms(
                     modifiers, appleModifierConvention: appleModifierConvention),
                 keysym: keysym))
             return
         }
-        if key.count == 1, let char = key.first {
+        if key.count == 1, var char = key.first {
+            // A chord names a key: another script's letter is sent as the
+            // QWERTY key in its place, as the terminal sends it.
+            let chordKey = PositionalKeyMap.chordKey(for: key, modifiers: modifiers.uiKeyModifierFlags)?.first
+            char = chordKey ?? char
             // Shifted characters carry the shifted keysym (like a real
             // keyboard) with the Shift modifier still pressed around them.
             let effective = modifiers.contains(.shift)
-                ? Ghostty.TerminalView.shiftedCharacter(char)
+                ? (chordKey == nil ? shifted : nil) ?? Ghostty.TerminalView.shiftedCharacter(char)
                 : char
             sendStroke(KeyStroke(
                 modifiers: Self.modifierKeysyms(
@@ -326,27 +818,34 @@ extension VNCKeyboardAccessoryCoordinator: KeyboardButtonDelegate {
     }
 
     func sendRawData(_ data: Data) {
+        inputGeneration &+= 1
         sendTranslated(String(decoding: data, as: UTF8.self))
+    }
+
+    /// "F1" through "F12", as the terminal keyboard names them.
+    private static func functionKeysym(_ key: String) -> UInt32? {
+        guard key.hasPrefix("F"), let number = UInt32(key.dropFirst()), (1...12).contains(number) else { return nil }
+        return KeyboardInputHandler.keysymF1 + number - 1
     }
 
     // MARK: Stroke primitives
 
-    private struct KeyStroke {
+    fileprivate struct KeyStroke {
         var modifiers: [UInt32]
         var keysym: UInt32
     }
 
     /// Modifier chord: modifiers down in order, key down+up, modifiers up in
     /// reverse.
-    private func sendStroke(_ stroke: KeyStroke) {
-        guard stroke.keysym != 0 else { return }
+    fileprivate func sendStroke(_ stroke: KeyStroke) {
+        guard stroke.keysym != 0, let pane else { return }
         for modifier in stroke.modifiers {
-            session.sendKeyEvent(downFlag: true, key: modifier)
+            pane.sendKeyboardToolbarKeysym(down: true, keysym: modifier)
         }
-        session.sendKeyEvent(downFlag: true, key: stroke.keysym)
-        session.sendKeyEvent(downFlag: false, key: stroke.keysym)
+        pane.sendKeyboardToolbarKeysym(down: true, keysym: stroke.keysym)
+        pane.sendKeyboardToolbarKeysym(down: false, keysym: stroke.keysym)
         for modifier in stroke.modifiers.reversed() {
-            session.sendKeyEvent(downFlag: false, key: modifier)
+            pane.sendKeyboardToolbarKeysym(down: false, keysym: modifier)
         }
     }
 
@@ -394,7 +893,7 @@ extension VNCKeyboardAccessoryCoordinator: KeyboardButtonDelegate {
     /// sequences, swipe bindings) into keysym strokes: recognizes the
     /// CSI/SS3 sequences the app's own toolbar generates, maps C0 controls
     /// to Ctrl chords, and taps everything else as a character keysym.
-    private func sendTranslated(_ text: String) {
+    fileprivate func sendTranslated(_ text: String) {
         for stroke in Self.strokes(
             for: text, appleModifierConvention: appleModifierConvention) {
             sendStroke(stroke)

@@ -2,201 +2,330 @@
 //  HardwareKeyIllustrations.swift
 //  rootshell
 //
-//  Procedural illustrations for HardwareKeyPromptView: a little YubiKey that
-//  glides up to its port and asks to be let in, and a sonar-ringed touch
-//  contact for the touch phase. Pure SwiftUI shapes, no assets, modeled on
-//  the YubiKey 5C profile: matte black body, protruding silver USB-C
-//  connector, centered gold touch disc, rimmed keyring hole.
+//  The security key drawn on the YubiKey screens and in the PIN, insert and
+//  touch prompts: a 3D model of the key's own form factor, rendered by
+//  HardwareKeyModel.metal, that turns under the light, shakes off a wrong PIN,
+//  slides into its port, or waits to be touched.
 //
 //  Copyright (c) 2026 Kit Knox / Rootshell LLC
 //
 
 import SwiftUI
 
-/// The gold gradient shared by the key's touch contact and the touch-phase disc.
-private let contactGold = LinearGradient(
-    colors: [
-        Color(red: 0.95, green: 0.78, blue: 0.34),
-        Color(red: 0.80, green: 0.62, blue: 0.20),
-    ],
-    startPoint: .topLeading,
-    endPoint: .bottomTrailing
-)
+extension SecurityKeyShape {
+    /// Lengths along the key in 10 mm units, from the model's origin.
+    struct Geometry {
+        let middle: CGFloat
+        /// Where it is touched.
+        let contact: CGFloat
+        /// Where the plug starts, and how far it goes into the port.
+        let shoulder: CGFloat
+        let plug: CGFloat
+        let plugWidth: CGFloat
+        /// Room for the key at any turn used here.
+        let extent: CGSize
+        /// Nanos are drawn larger than life, or they would be specks.
+        let magnification: CGFloat
+        /// Lit so the gold shows.
+        let rest: SecurityKeyModelView.Turn
+    }
 
-/// Deeper gold used for rims and the disc's embossed ring.
-private let rimGold = Color(red: 0.63, green: 0.47, blue: 0.13)
+    var geometry: Geometry {
+        switch self {
+        case .keychainC:
+            Geometry(middle: 0.585, contact: 0.2, shoulder: 2.15, plug: 0.67, plugWidth: 0.84,
+                     extent: CGSize(width: 4.8, height: 2.3), magnification: 1,
+                     rest: .init(pitch: -0.46, yaw: 0.10, roll: 0.07))
+        case .keychainA:
+            Geometry(middle: 0.585, contact: 0.2, shoulder: 1.65, plug: 1.17, plugWidth: 1.24,
+                     extent: CGSize(width: 4.8, height: 2.3), magnification: 1,
+                     rest: .init(pitch: -0.46, yaw: 0.10, roll: 0.07))
+        case .nanoC:
+            Geometry(middle: 0, contact: -0.335, shoulder: -0.175, plug: 0.68, plugWidth: 0.84,
+                     extent: CGSize(width: 1.7, height: 1.64), magnification: 1.4,
+                     rest: .init(pitch: -0.46, yaw: 0.42, roll: 0.10))
+        case .nanoA:
+            Geometry(middle: 0, contact: -0.57, shoulder: -0.49, plug: 1.14, plugWidth: 1.24,
+                     extent: CGSize(width: 1.7, height: 1.64), magnification: 1.4,
+                     rest: .init(pitch: -0.46, yaw: 0.22, roll: 0.10))
+        case .generic:
+            Geometry(middle: 0.31, contact: 0, shoulder: 0.98, plug: 0.62, plugWidth: 0.84,
+                     extent: CGSize(width: 3.1, height: 2.3), magnification: 1,
+                     rest: .init(pitch: -0.42, yaw: 0.16, roll: 0.07))
+        }
+    }
 
-/// Brushed-metal gradient for the USB-C connector shield.
-private let connectorSilver = LinearGradient(
-    colors: [
-        Color(white: 0.88),
-        Color(white: 0.62),
-    ],
-    startPoint: .top,
-    endPoint: .bottom
-)
+    /// Points per 10 mm once drawn at `scale`.
+    func unit(_ scale: CGFloat) -> CGFloat { scale * geometry.magnification }
 
-/// Gold touch contact with an embossed ring, shared by the key body and the
-/// touch-phase illustration.
-struct GoldContactDisc: View {
-    var diameter: CGFloat
-
-    var body: some View {
-        Circle()
-            .fill(contactGold)
-            .overlay(
-                Circle()
-                    .inset(by: diameter * 0.18)
-                    .stroke(rimGold.opacity(0.6), lineWidth: 1)
-            )
-            .frame(width: diameter, height: diameter)
+    /// Where the contact sits from the middle of the view, in points.
+    func contactOffset(scale: CGFloat) -> CGFloat {
+        (geometry.contact - geometry.middle) * unit(scale)
     }
 }
 
-/// Side profile of a YubiKey 5C: black body with keyring hole and gold touch
-/// disc, silver USB-C connector protruding toward the port. ~72x22.
-struct YubiKeyShapeView: View {
+/// The key at a given attitude. Zero turn is flat to the viewer with the
+/// connector to the right.
+struct SecurityKeyModelView: View {
+    struct Turn: Equatable {
+        var pitch: Double
+        var yaw: Double
+        var roll: Double
+    }
+
+    var shape = SecurityKeyShape.generic
+    /// The shape's own resting attitude when nil.
+    var turn: Turn?
+    /// Points per 10 mm of a keychain key, which is 4.5 of these long.
+    let scale: CGFloat
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.displayScale) private var displayScale
+
     var body: some View {
-        HStack(spacing: 0) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [Color(white: 0.28), Color(white: 0.10)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(.white.opacity(0.18), lineWidth: 1)
-                HStack {
-                    Circle()
-                        .fill(.black.opacity(0.7))
-                        .overlay(Circle().strokeBorder(rimGold.opacity(0.8), lineWidth: 1.5))
-                        .frame(width: 9, height: 9)
-                        .padding(.leading, 6)
-                    Spacer()
+        let geometry = shape.geometry
+        let unit = shape.unit(scale)
+        let turn = turn ?? geometry.rest
+        let size = CGSize(width: geometry.extent.width * unit, height: geometry.extent.height * unit)
+        Rectangle()
+            .fill(.white)
+            .frame(width: size.width, height: size.height)
+            .colorEffect(ShaderLibrary.hardwareKeyModel(
+                .float2(size.width / 2 - geometry.middle * unit, size.height / 2),
+                .float(unit),
+                .float3(turn.pitch, turn.yaw, turn.roll),
+                .float(CGFloat(shape.rawValue)),
+                .float(colorScheme == .light ? 1 : 0),
+                .float(1 / displayScale)
+            ))
+            .shadow(color: .black.opacity(0.28), radius: scale * 0.12, y: scale * 0.1)
+            .accessibilityHidden(true)
+    }
+}
+
+/// The key at rest, turning once under the light when it appears or `trigger`
+/// changes, and over and over while `isActive`. With `refuses` it shakes its
+/// head instead, once.
+struct SecurityKeyTurntable: View {
+    var shape = SecurityKeyShape.generic
+    let scale: CGFloat
+    var isActive = false
+    var trigger = false
+    var refuses = false
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var turns = 0
+
+    private static let duration = 3.0
+
+    var body: some View {
+        let rest = shape.geometry.rest
+        SecurityKeyModelView(shape: shape, scale: scale)
+            .hidden()
+            .overlay {
+                Color.clear.keyframeAnimator(initialValue: rest, trigger: turns) { _, turn in
+                    SecurityKeyModelView(shape: shape, turn: turn, scale: scale)
+                } keyframes: { _ in
+                    KeyframeTrack(\.yaw) {
+                        if refuses {
+                            CubicKeyframe(rest.yaw - 0.42, duration: 0.12)
+                            CubicKeyframe(rest.yaw + 0.36, duration: 0.15)
+                            CubicKeyframe(rest.yaw - 0.24, duration: 0.14)
+                            CubicKeyframe(rest.yaw + 0.12, duration: 0.13)
+                            CubicKeyframe(rest.yaw, duration: 0.16)
+                        } else {
+                            CubicKeyframe(rest.yaw - 0.52, duration: 1.0)
+                            CubicKeyframe(rest.yaw + 0.28, duration: 1.2)
+                            CubicKeyframe(rest.yaw, duration: 0.8)
+                        }
+                    }
+                    KeyframeTrack(\.pitch) {
+                        if refuses {
+                            LinearKeyframe(rest.pitch, duration: 0.7)
+                        } else {
+                            CubicKeyframe(rest.pitch + 0.16, duration: 1.0)
+                            CubicKeyframe(rest.pitch - 0.10, duration: 1.2)
+                            CubicKeyframe(rest.pitch, duration: 0.8)
+                        }
+                    }
                 }
-                GoldContactDisc(diameter: 13)
             }
-            .frame(width: 60, height: 22)
+            .onChange(of: trigger) { turn() }
+            .task(id: isActive) {
+                turn()
+                while isActive {
+                    do { try await Task.sleep(for: .seconds(Self.duration)) } catch { return }
+                    turn()
+                }
+            }
+    }
 
-            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .fill(connectorSilver)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                        .strokeBorder(Color(white: 0.45), lineWidth: 0.5)
-                )
-                .frame(width: 12, height: 10)
-        }
+    private func turn() {
+        if !reduceMotion { turns += 1 }
     }
 }
 
-/// The side of a device with a port slot, for the key to aim at. One slot
-/// shape serves both USB-C and Lightning.
-private struct PortSlotView: View {
+/// The edge of a device, standing in front of the key so the connector
+/// disappears into it.
+private struct PortEdgeView: View {
+    let width: CGFloat
+    let slotHeight: CGFloat
+
     var body: some View {
-        ZStack {
-            UnevenRoundedRectangle(
-                topLeadingRadius: 3,
-                bottomLeadingRadius: 3,
-                style: .continuous
-            )
-            .fill(.secondary.opacity(0.35))
-            // Sized to just fit the connector so it reads as a USB-C receptacle.
-            Capsule()
-                .fill(.black.opacity(0.55))
-                .frame(width: 4, height: 13)
-        }
-        .frame(width: 10, height: 60)
+        UnevenRoundedRectangle(topLeadingRadius: 5, bottomLeadingRadius: 5, style: .continuous)
+            .fill(LinearGradient(
+                stops: [
+                    .init(color: Color(white: 0.80), location: 0),
+                    .init(color: Color(white: 0.56), location: 0.10),
+                    .init(color: Color(white: 0.44), location: 0.35),
+                    .init(color: Color(white: 0.38), location: 1),
+                ],
+                startPoint: .leading, endPoint: .trailing
+            ))
+            .overlay(alignment: .leading) {
+                UnevenRoundedRectangle(bottomTrailingRadius: 2, topTrailingRadius: 2, style: .continuous)
+                    .fill(.black.opacity(0.7))
+                    .frame(width: 2.5, height: slotHeight)
+            }
+            // The rest of the device trails off.
+            .mask(LinearGradient(stops: [.init(color: .black, location: 0.62), .init(color: .clear, location: 1)],
+                                 startPoint: .leading, endPoint: .trailing))
+            .frame(width: width)
     }
 }
 
-/// Insert phase: the key glides toward the slot, bumps, recoils with a small
-/// tilt, retreats, and waits before trying again.
+/// Insert phase: the key squares up to the port, slides home, seats with a
+/// small nudge, then backs out to try again.
 struct YubiKeyInsertIllustration: View {
+    var shape = SecurityKeyShape.generic
+
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private struct Pose {
-        var x: CGFloat = -34
-        var tiltDegrees: Double = 0
+        var x: CGFloat
+        var turn = SecurityKeyModelView.Turn(pitch: -0.42, yaw: 0.42, roll: 0)
+    }
+
+    private static let scale: CGFloat = 21
+    private static let portWidth: CGFloat = 30
+
+    /// Far enough out for the plug to clear the port.
+    private var out: CGFloat { -(shape.geometry.plug * shape.unit(Self.scale) + 20) }
+
+    /// The key at its furthest out, and the port.
+    private var width: CGFloat {
+        let geometry = shape.geometry
+        let behind = geometry.shoulder - geometry.middle + geometry.extent.width / 2
+        return behind * shape.unit(Self.scale) - out + Self.portWidth
     }
 
     var body: some View {
-        HStack(spacing: 2) {
+        ZStack(alignment: .trailing) {
             if reduceMotion {
-                YubiKeyShapeView()
-                    .offset(x: -10)
+                key(Pose(x: out * 0.35, turn: .init(pitch: -0.36, yaw: 0, roll: 0)))
             } else {
-                YubiKeyShapeView()
-                    .keyframeAnimator(initialValue: Pose()) { view, pose in
-                        view
-                            .offset(x: pose.x)
-                            .rotationEffect(.degrees(pose.tiltDegrees))
-                    } keyframes: { _ in
-                        // Both tracks total 3.4s so the loop stays in sync.
-                        KeyframeTrack(\.x) {
-                            SpringKeyframe(-4, duration: 0.7, spring: .smooth)
-                            LinearKeyframe(0, duration: 0.12)
-                            SpringKeyframe(-12, duration: 0.38, spring: .bouncy)
-                            SpringKeyframe(-34, duration: 0.8, spring: .smooth)
-                            LinearKeyframe(-34, duration: 1.4)
-                        }
-                        KeyframeTrack(\.tiltDegrees) {
-                            LinearKeyframe(0, duration: 0.82)
-                            SpringKeyframe(-4, duration: 0.15, spring: .bouncy)
-                            SpringKeyframe(3, duration: 0.2, spring: .bouncy)
-                            SpringKeyframe(0, duration: 0.4, spring: .smooth)
-                            LinearKeyframe(0, duration: 1.83)
-                        }
+                Color.clear.keyframeAnimator(initialValue: Pose(x: out)) { _, pose in
+                    key(pose)
+                } keyframes: { _ in
+                    // Every track totals 3.8s so the loop stays in sync.
+                    // Stops dead at the edge: a cubic hold would carry the body on into the port.
+                    KeyframeTrack(\.x) {
+                        CubicKeyframe(out * 0.47, duration: 0.9)
+                        CubicKeyframe(0, duration: 0.45, endVelocity: 0)
+                        LinearKeyframe(0, duration: 0.9)
+                        CubicKeyframe(out, duration: 0.8, startVelocity: 0, endVelocity: 0)
+                        LinearKeyframe(out, duration: 0.75)
                     }
-            }
-            PortSlotView()
-        }
-        .frame(width: 120, height: 60, alignment: .trailing)
-    }
-}
-
-/// Touch phase: the gold contact with expanding sonar rings and a fingertip
-/// nudging toward it.
-struct YubiKeyTouchIllustration: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            if !reduceMotion {
-                TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                    Canvas { g, size in
-                        let t = context.date.timeIntervalSinceReferenceDate
-                        let center = CGPoint(x: size.width / 2, y: size.height / 2)
-                        // Three rings phase-offset by a third of the cycle so
-                        // the stagger never drifts.
-                        for i in 0..<3 {
-                            let p = ((t / 1.8) + Double(i) / 3).truncatingRemainder(dividingBy: 1)
-                            let radius = 14 + p * 20
-                            let rect = CGRect(
-                                x: center.x - radius,
-                                y: center.y - radius,
-                                width: radius * 2,
-                                height: radius * 2
-                            )
-                            g.stroke(
-                                Circle().path(in: rect),
-                                with: .color(.orange.opacity((1 - p) * 0.55)),
-                                lineWidth: 2
-                            )
-                        }
+                    // Flat to the port before the connector reaches it.
+                    KeyframeTrack(\.turn.yaw) {
+                        CubicKeyframe(0, duration: 0.85)
+                        LinearKeyframe(0, duration: 1.4)
+                        CubicKeyframe(-0.25, duration: 0.75)
+                        CubicKeyframe(0.42, duration: 0.8)
+                    }
+                    KeyframeTrack(\.turn.pitch) {
+                        CubicKeyframe(-0.30, duration: 0.85)
+                        CubicKeyframe(-0.24, duration: 0.5)
+                        CubicKeyframe(-0.30, duration: 0.9)
+                        CubicKeyframe(-0.52, duration: 0.75)
+                        CubicKeyframe(-0.42, duration: 0.8)
                     }
                 }
             }
-            GoldContactDisc(diameter: 26)
+            PortEdgeView(width: Self.portWidth, slotHeight: shape.geometry.plugWidth * shape.unit(Self.scale))
+        }
+        .frame(width: width, height: 64)
+        .accessibilityHidden(true)
+    }
+
+    /// At x = 0 the plug is fully behind the device's edge.
+    private func key(_ pose: Pose) -> some View {
+        let geometry = shape.geometry
+        let shoulder = (geometry.shoulder - geometry.middle) * shape.unit(Self.scale)
+        return SecurityKeyModelView(shape: shape, turn: pose.turn, scale: Self.scale)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .offset(x: width / 2 - Self.portWidth - shoulder + pose.x)
+            // Nothing past the port's opaque part: the device fades out behind it,
+            // and a USB-A Nano is longer than what is drawn of it.
+            .mask {
+                Rectangle()
+                    .padding(.trailing, Self.portWidth / 2)
+                    .padding([.leading, .vertical], -8)
+            }
+    }
+}
+
+/// Touch phase: the key held up to the light with sonar rings leaving its gold
+/// contact and a fingertip nudging toward it.
+struct YubiKeyTouchIllustration: View {
+    var shape = SecurityKeyShape.generic
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let scale: CGFloat = 32
+
+    var body: some View {
+        let contact = shape.contactOffset(scale: Self.scale)
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            let turn = SecurityKeyModelView.Turn(
+                pitch: -0.40 + 0.07 * sin(t * 0.9), yaw: -0.10 + 0.24 * sin(t * 1.3), roll: 0
+            )
+            ZStack {
+                SecurityKeyModelView(shape: shape, turn: turn, scale: Self.scale)
+                if !reduceMotion {
+                    rings(at: t).offset(x: contact)
+                }
+            }
+        }
+        .overlay {
             Image(systemName: "hand.point.up.left.fill")
-                .font(.system(size: 22))
+                .font(.system(size: 24))
                 .foregroundStyle(.orange)
-                .offset(x: 18, y: 14)
+                .shadow(color: .black.opacity(0.35), radius: 2, y: 1)
+                .offset(x: contact + 17, y: 17)
                 .symbolEffect(.wiggle, options: .repeat(.periodic(delay: 2.0)), isActive: !reduceMotion)
         }
-        .frame(width: 120, height: 60)
+        .frame(width: 164, height: 78)
+        .accessibilityHidden(true)
+    }
+
+    private func rings(at t: TimeInterval) -> some View {
+        Canvas { g, size in
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            // Three rings phase-offset by a third of the cycle so the stagger
+            // never drifts.
+            for i in 0..<3 {
+                let p = ((t / 1.8) + Double(i) / 3).truncatingRemainder(dividingBy: 1)
+                let radius = 17 + p * 20
+                let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+                g.stroke(
+                    Circle().path(in: rect),
+                    with: .color(.orange.opacity((1 - p) * 0.6)),
+                    lineWidth: 2
+                )
+            }
+        }
     }
 }
 

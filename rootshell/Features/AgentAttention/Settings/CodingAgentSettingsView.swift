@@ -24,6 +24,7 @@ struct CodingAgentSettingsView: View {
 
                 NavigationLink {
                     AgentDetectionGuideView()
+                        .settingsCloseItem()
                 } label: {
                     Label("How Detection Works", systemImage: "questionmark.circle")
                 }
@@ -38,6 +39,7 @@ struct CodingAgentSettingsView: View {
 
                 NavigationLink {
                     AgentNotificationPolicyPickerView()
+                        .settingsCloseItem()
                 } label: {
                     HStack(spacing: 12) {
                         SettingsIcon(systemName: "bell.and.waves.left.and.right")
@@ -71,6 +73,15 @@ struct CodingAgentSettingsView: View {
             }
 
             Section {
+                SettingToggle(Settings.CodingAgents.imagePreviews, title: "Show Image Previews", icon: "photo.on.rectangle")
+                    .themedRow()
+            } header: {
+                SettingGroupHeader("Image Previews", group: .codingAgents)
+            } footer: {
+                Text("When Claude Code, Codex, pi, Oh My Pi or Antigravity views or creates an image, a preview appears in the corner of its pane. Tap it, or use the Images toolbar key, to look through the session's images. To find them, rootshell runs a short read-only script on the agent's computer, over the connection the pane already has. It reads the agent's session log when the agent opens an image or finishes a turn, and when you open the gallery. Images are deleted from this device when the pane closes. In Low Data Mode, those on other computers wait until you open them. When off, nothing is run.")
+            }
+
+            Section {
                 SettingToggle(Settings.CodingAgents.usageTracking, title: "Show Subscription Usage", icon: "gauge.with.needle") { enabled in
                     AgentUsageCenter.shared.setEnabled(enabled)
                 }
@@ -101,37 +112,15 @@ struct AgentNotificationPolicyPickerView: View {
         List {
             Section {
                 ForEach(AgentNotificationPolicy.allCases, id: \.rawValue) { option in
-                    Button {
+                    SettingsOptionRow(icon: option.iconName, title: option.displayName, detail: option.detail,
+                                      isSelected: policy == option) {
                         policy = option
                         // Selecting a live policy is the consent moment;
                         // without authorization nothing would ever fire.
                         if option != .off {
                             Task { _ = await NotificationManager.shared.requestPermissions() }
                         }
-                    } label: {
-                        HStack(spacing: 12) {
-                            Image(systemName: option.iconName)
-                                .foregroundColor(.accentColor)
-                                .frame(width: 26)
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(option.displayName)
-                                    .foregroundColor(.primary)
-                                Text(option.detail)
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer()
-                            if policy == option {
-                                Image(systemName: "checkmark")
-                                    .foregroundColor(.accentColor)
-                            }
-                        }
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
-                    .themedRow()
                 }
             } footer: {
                 Text("Notifications fire once per confirmed agent event, only for tabs you aren't looking at. Each tab keeps a single notification: a newer status replaces the older one, and opening the tab clears it. Bells never notify and never mark a tab.")

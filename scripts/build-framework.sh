@@ -75,9 +75,9 @@ fi
 
 if [[ -z "$ZIG_BIN" ]]; then
     if command -v brew >/dev/null 2>&1; then
-        ZIG_016_PREFIX="$(brew --prefix zig@0.16 2>/dev/null || true)"
-        if [[ -x "$ZIG_016_PREFIX/bin/zig" ]]; then
-            ZIG_BIN="$ZIG_016_PREFIX/bin/zig"
+        ZIG_017_PREFIX="$(brew --prefix zig@0.17 2>/dev/null || true)"
+        if [[ -x "$ZIG_017_PREFIX/bin/zig" ]]; then
+            ZIG_BIN="$ZIG_017_PREFIX/bin/zig"
         fi
     fi
 fi
@@ -89,15 +89,15 @@ if [[ -z "$ZIG_BIN" || ! -x "$ZIG_BIN" ]]; then
     exit 1
 fi
 ZIG_VERSION="$($ZIG_BIN version)"
-if [[ "$ZIG_VERSION" != 0.16.* ]]; then
-    echo "ERROR: GhosttyKit currently requires Zig 0.16.x; found $ZIG_VERSION" >&2
+if [[ "$ZIG_VERSION" != 0.17.* ]]; then
+    echo "ERROR: GhosttyKit currently requires Zig 0.17.x; found $ZIG_VERSION" >&2
     exit 1
 fi
 
 # Zig 0.15.x needed a locally patched stdlib (scripts/patch-zig.sh) to teach it
 # about visionOS/tvOS and to fix Mac Catalyst's 64-bit inode symbol selection.
-# Zig 0.16 handles all of that upstream — Catalyst is its own `.maccatalyst` OS
-# tag now — so we build against the stock toolchain.
+# Zig 0.16 and later handle all of that upstream (Catalyst is its own
+# `.maccatalyst` OS tag now), so we build against the stock toolchain.
 LOCAL_BUILD_DIR="$PROJECT_DIR/.build/ghosttykit"
 LOCAL_PACKAGE_DIR="$PROJECT_DIR/.local-packages/ghosttykit-rootshell"
 ARTIFACTS_DIR="$LOCAL_PACKAGE_DIR/Artifacts"
@@ -220,6 +220,14 @@ if [[ -d "$GHOSTTY_SOURCE/zig-out/share/terminfo" ]]; then
         rm -rf "$destination_entry"
         cp -RL "$source_entry" "$destination_entry"
     done < <(find "$GHOSTTY_SOURCE/zig-out/share/terminfo" -mindepth 1 -maxdepth 1 -type d -print)
+
+    # tic writes the "ghostty" alias as a symlink to xterm-ghostty, and the
+    # kit's install step leaves symlinks out. Recreate it as a plain copy.
+    TERMINFO_DIR="$PROJECT_DIR/Resources/terminfo"
+    if [[ -f "$TERMINFO_DIR/78/xterm-ghostty" && ! -e "$TERMINFO_DIR/67/ghostty" ]]; then
+        mkdir -p "$TERMINFO_DIR/67"
+        cp "$TERMINFO_DIR/78/xterm-ghostty" "$TERMINFO_DIR/67/ghostty"
+    fi
 fi
 
 APPSTORE_ID="$(cat "$ARTIFACTS_DIR/AppStore/current" 2>/dev/null || true)"

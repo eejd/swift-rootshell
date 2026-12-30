@@ -4,6 +4,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -52,7 +53,7 @@ Commands:
   test [label]             Send a test notification to one or all devices
   send --title T [opts]    Send a custom notification
   hook --agent TOOL        Agent hook entry point (reads JSON on stdin)
-  install <tool>           Install the hook (claude-code | codex) [--project]
+  install <tool>           Install a hook (claude-code | codex | pi | omp | hermes | agy) [--project]
   uninstall <tool>         Remove the hook [--project] [--purge] [--yes]
   status                   Show hook and pairing status
   upgrade                  Download and install the latest release
@@ -67,13 +68,13 @@ devices actions:
 setup options:
   --pair BUNDLE            Pairing bundle (or pipe it on stdin)
   --no-pair                Skip pairing; only install or refresh agent hooks
-  --hooks SPEC             auto (default) | claude-code,codex | none
-  --project                Install hooks into ./.claude or ./.codex
+  --hooks SPEC             auto (default) | claude-code,codex,pi,omp,hermes,agy | none
+  --project                Install project-local hooks or extensions
 
 upgrade options:
   --check                  Only report; exit 3 if an update is available
   --version X.Y.Z          Install a specific version
-  --hooks SPEC             Refresh hooks afterwards: auto (default) | claude-code,codex | none
+  --hooks SPEC             Refresh hooks afterwards: auto (default) | claude-code,codex,pi,omp,hermes,agy | none
   --server URL             Release server (default https://push.rootshell.com/releases)
 
 send options:
@@ -100,7 +101,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	cmd, rest := args[0], args[1:]
 	switch cmd {
 	case "hook":
-		return cmdHook(rest, stdin)
+		return cmdHook(rest, stdin, stdout)
 	case "setup":
 		return cmdSetup(rest, stdin, stdout, stderr)
 	case "pair":
@@ -498,8 +499,9 @@ func cmdSend(args []string, stdout, stderr io.Writer) int {
 	return sendTo(ctx, newClient(), devs, newEID(), h, client.Options{Priority: priority}, stdout, stderr)
 }
 
-func cmdHook(args []string, stdin io.Reader) int {
-	// Fail-open: never block the agent, never write to stdout.
+func cmdHook(args []string, stdin io.Reader, stdout io.Writer) int {
+	// Fail-open: never block the agent, never write to stdout except the empty
+	// result object Antigravity expects from every hook.
 	logger := log.New(io.Discard, "", log.LstdFlags)
 	if f, err := config.OpenLog(); err == nil {
 		defer f.Close()
@@ -516,15 +518,18 @@ func cmdHook(args []string, stdin io.Reader) int {
 			logger.Printf("panic: %v", r)
 		}
 	}()
-	f, err := parseFlags(args)
+	f, err := parseFlags(args, "parsed")
 	if err != nil || len(f.args) != 0 || !f.has("agent") {
-		logger.Printf("usage: rootshell-notify hook --agent claude-code|codex")
+		logger.Printf("usage: rootshell-notify hook --agent claude-code|codex|pi|omp|hermes|agy")
 		return exitOK
 	}
 	agent, err := hook.ParseAgent(f.vals["agent"])
 	if err != nil {
 		logger.Printf("agent: %v", err)
 		return exitOK
+	}
+	if agent == hook.Antigravity {
+		defer fmt.Fprint(stdout, "{}")
 	}
 
 	cfg, err := config.Load()
@@ -544,13 +549,32 @@ func cmdHook(args []string, stdin io.Reader) int {
 		logger.Printf("stdin: %v", err)
 		return exitOK
 	}
-	ev, err := hook.Parse(agent, data)
+	var ev *hook.Event
+	if f.has("parsed") && os.Getenv(hookChildEnv) != "" {
+		ev = new(hook.Event)
+		err = json.Unmarshal(data, ev)
+	} else {
+		ev, err = hook.Parse(agent, data)
+	}
 	if errors.Is(err, hook.ErrIgnore) {
 		return exitOK
 	}
 	if err != nil {
 		logger.Printf("parse: %v", err)
 		return exitOK
+	}
+	// Codex and Antigravity wait for this hook (one-shot exec keeps its
+	// notification); a detached child delivers so interactive turns never wait.
+	// The child gets the parsed event: a reparse could read a later transcript.
+	if (agent == hook.Codex || agent == hook.Antigravity) && os.Getenv(hookChildEnv) == "" {
+		parsed, err := json.Marshal(ev)
+		if err == nil {
+			err = detachHook(append(append([]string{}, args...), "--parsed"), parsed)
+		}
+		if err == nil {
+			return exitOK
+		}
+		logger.Printf("detach: %v; delivering inline", err)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), hookDeadline)
 	defer cancel()
@@ -572,7 +596,7 @@ func toolArg(args []string, stderr io.Writer, bools ...string) (installer.Tool, 
 		return "", nil, exitUsage
 	}
 	if len(f.args) != 1 {
-		fmt.Fprintln(stderr, "usage: rootshell-notify install|uninstall claude-code|codex [--project]")
+		fmt.Fprintln(stderr, "usage: rootshell-notify install|uninstall claude-code|codex|pi|omp|hermes|agy [--project]")
 		return "", nil, exitUsage
 	}
 	t, err := installer.ParseTool(f.args[0])
@@ -607,8 +631,17 @@ func installHook(t installer.Tool, project bool, stdout io.Writer) error {
 	}
 	if t == installer.Codex {
 		fmt.Fprintln(stdout, installer.CodexTrustNote)
+	} else if t == installer.Hermes {
+		fmt.Fprintln(stdout, installer.HermesEnableNote)
 	}
 	return nil
+}
+
+func projectFlag(project bool) string {
+	if project {
+		return " --project"
+	}
+	return ""
 }
 
 func warnPath(stdout io.Writer) {
@@ -617,37 +650,108 @@ func warnPath(stdout io.Writer) {
 	}
 }
 
-// hookTools resolves a --hooks spec; auto picks tools whose config dir exists.
-func hookTools(spec string) ([]installer.Tool, error) {
-	switch spec {
-	case "none":
-		return nil, nil
-	case "", "auto":
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, err
-		}
-		var tools []installer.Tool
+// hookTools resolves a --hooks spec. Auto picks tools whose user (or, with
+// --project, project) config dir exists and skips any it cannot install,
+// returning why; an explicit spec fails instead.
+func hookTools(spec string, project bool) ([]installer.Tool, []string, error) {
+	var candidates []installer.Tool
+	auto := spec == "" || spec == "auto"
+	switch {
+	case spec == "none":
+		return nil, nil, nil
+	case auto:
 		for _, t := range installer.Tools {
-			dir := ".claude"
-			if t == installer.Codex {
-				dir = ".codex"
-			}
-			if st, err := os.Stat(filepath.Join(home, dir)); err == nil && st.IsDir() {
-				tools = append(tools, t)
+			if agentPresent(t, project) {
+				candidates = append(candidates, t)
 			}
 		}
-		return tools, nil
+	default:
+		for _, s := range strings.Split(spec, ",") {
+			t, err := installer.ParseTool(strings.TrimSpace(s))
+			if err != nil {
+				return nil, nil, err
+			}
+			candidates = append(candidates, t)
+		}
 	}
 	var tools []installer.Tool
-	for _, s := range strings.Split(spec, ",") {
-		t, err := installer.ParseTool(strings.TrimSpace(s))
-		if err != nil {
-			return nil, err
+	var skipped []string
+	paths := map[string]installer.Tool{}
+	for _, t := range candidates {
+		path, err := installer.Path(t, project)
+		if err == nil {
+			path, err = canonicalPath(path)
 		}
+		if err == nil {
+			if previous, ok := paths[path]; ok && previous != t {
+				err = fmt.Errorf("%s and %s share extension destination %s; use separate agent directories or select only one agent with --hooks", previous, t, path)
+			}
+		}
+		if err != nil {
+			if !auto {
+				return nil, nil, err
+			}
+			skipped = append(skipped, fmt.Sprintf("Skipping %s hook: %v", t.Name(), err))
+			continue
+		}
+		paths[path] = t
 		tools = append(tools, t)
 	}
-	return tools, nil
+	return tools, skipped, nil
+}
+
+func agentPresent(t installer.Tool, project bool) bool {
+	if t == installer.Agy {
+		return installer.AgyInstalled()
+	}
+	scopes := []bool{false}
+	if project {
+		scopes = append(scopes, true)
+	}
+	for _, scope := range scopes {
+		dir, err := installer.ConfigDir(t, scope)
+		if err != nil {
+			continue
+		}
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalPath resolves symlinks in the longest existing prefix of path.
+// projectIsUser reports whether the project hook file is the user one, as when run from $HOME.
+func projectIsUser(t installer.Tool) bool {
+	user, err := installer.Path(t, false)
+	if err == nil {
+		user, err = canonicalPath(user)
+	}
+	if err != nil {
+		return false
+	}
+	project, err := installer.Path(t, true)
+	if err == nil {
+		project, err = canonicalPath(project)
+	}
+	return err == nil && project == user
+}
+
+func canonicalPath(path string) (string, error) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	rest := ""
+	for dir := path; ; dir = filepath.Dir(dir) {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			return filepath.Join(resolved, rest), nil
+		}
+		if filepath.Dir(dir) == dir {
+			return path, nil
+		}
+		rest = filepath.Join(filepath.Base(dir), rest)
+	}
 }
 
 func cmdSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -656,11 +760,11 @@ func cmdSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 		}
-		fmt.Fprintln(stderr, "usage: rootshell-notify setup (--pair <bundle> | --no-pair) [--hooks auto|claude-code,codex|none] [--project]")
+		fmt.Fprintln(stderr, "usage: rootshell-notify setup (--pair <bundle> | --no-pair) [--hooks auto|claude-code,codex,pi,omp,hermes,agy|none] [--project]")
 		return exitUsage
 	}
 	spec := f.vals["hooks"]
-	tools, err := hookTools(spec)
+	tools, skipped, err := hookTools(spec, f.has("project"))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitUsage
@@ -684,13 +788,16 @@ func cmdSetup(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if spec == "none" {
 		return exitOK
 	}
-	refreshHooks(tools, f.has("project"), stdout, stderr)
+	refreshHooks(tools, skipped, f.has("project"), stdout, stderr)
 	return exitOK
 }
 
-func refreshHooks(tools []installer.Tool, project bool, stdout, stderr io.Writer) {
+func refreshHooks(tools []installer.Tool, skipped []string, project bool, stdout, stderr io.Writer) {
+	for _, note := range skipped {
+		fmt.Fprintln(stdout, note)
+	}
 	if len(tools) == 0 {
-		fmt.Fprintln(stdout, "No Claude Code or Codex config found; run `rootshell-notify install claude-code` or `install codex` later.")
+		fmt.Fprintln(stdout, "No agent config found; run `rootshell-notify install <claude-code|codex|pi|omp|hermes|agy>` later.")
 		return
 	}
 	for _, t := range tools {
@@ -707,11 +814,11 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 		if err != nil {
 			fmt.Fprintln(stderr, err)
 		}
-		fmt.Fprintln(stderr, "usage: rootshell-notify upgrade [--check] [--version x.y.z] [--hooks auto|claude-code,codex|none] [--server URL]")
+		fmt.Fprintln(stderr, "usage: rootshell-notify upgrade [--check] [--version x.y.z] [--hooks auto|claude-code,codex,pi,omp,hermes,agy|none] [--server URL]")
 		return exitUsage
 	}
 	spec := f.vals["hooks"]
-	tools, err := hookTools(spec)
+	tools, skipped, err := hookTools(spec, false)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return exitUsage
@@ -768,7 +875,7 @@ func cmdUpgrade(args []string, stdout, stderr io.Writer) int {
 	fmt.Fprintf(stdout, "Verified: %s\n", strings.TrimSpace(string(out)))
 
 	if spec != "none" {
-		refreshHooks(tools, false, stdout, stderr)
+		refreshHooks(tools, skipped, false, stdout, stderr)
 	}
 	return exitOK
 }
@@ -848,6 +955,9 @@ func cmdStatus(stdout, stderr io.Writer) int {
 	code := exitOK
 	for _, t := range installer.Tools {
 		for _, project := range []bool{false, true} {
+			if project && projectIsUser(t) {
+				continue
+			}
 			st, err := installer.GetStatus(t, project)
 			scope := "user"
 			if project {
@@ -862,6 +972,8 @@ func cmdStatus(stdout, stderr io.Writer) int {
 				code = exitError
 			case st.Installed:
 				fmt.Fprintf(stdout, "%-12s %s hook installed (%s)\n", t.Name()+":", scope, st.Path)
+			case st.Outdated:
+				fmt.Fprintf(stdout, "%-12s %s hook outdated (%s); run `rootshell-notify install %s`%s\n", t.Name()+":", scope, st.Path, t, projectFlag(project))
 			default:
 				fmt.Fprintf(stdout, "%-12s %s hook not installed (%s)\n", t.Name()+":", scope, st.Path)
 			}

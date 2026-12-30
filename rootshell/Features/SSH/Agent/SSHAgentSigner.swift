@@ -241,7 +241,7 @@ class SSHAgentSigner {
         let dataBytes = Data(buffer: data)
 
         switch keyVariant {
-        case .nioSSH(let nioKey), .secureEnclaveP256(let nioKey):
+        case .nioSSH(let nioKey), .secureEnclave(let nioKey):
             return try signWithNIOSSH(key: nioKey, keyType: keyType, data: dataBytes, flags: flags)
         case .rsa(let rsaKey):
             return try signWithRSA(key: rsaKey, data: dataBytes, flags: flags)
@@ -275,7 +275,21 @@ class SSHAgentSigner {
         let dataBytes = Data(buffer: data)
 
         switch keyVariant {
-        case .nioSSH(let nioKey), .secureEnclaveP256(let nioKey):
+        case .nioSSH(let nioKey), .secureEnclave(let nioKey):
+            if keyType == .nativeFIDO2 {
+                #if os(iOS) && (!targetEnvironment(macCatalyst) || STANDALONE)
+                // Resolve the exact public key just approved. Going through the
+                // synchronous NIOSSH bridge here would lose task cancellation.
+                let blob = Data(buffer: generatePublicKeyBlob(from: keyVariant, keyType: keyType))
+                guard !blob.isEmpty, let key = keyManager.savedKeys.first(where: {
+                    $0.keyType == .nativeFIDO2 && $0.publicKeyBlob == blob
+                }) else { throw SSHKeyManager.LoadError.keyNotFound }
+                let provider = try keyManager.nativeSecurityKey(for: key)
+                return ByteBuffer(data: try await provider.signInteractively(dataBytes))
+                #else
+                throw SSHKeyManager.LoadError.nativeSecurityKeyUnavailable
+                #endif
+            }
             return try signWithNIOSSH(key: nioKey, keyType: keyType, data: dataBytes, flags: flags)
         case .rsa(let rsaKey):
             return try signWithRSA(key: rsaKey, data: dataBytes, flags: flags)
@@ -326,32 +340,10 @@ class SSHAgentSigner {
 
         // Create signer and perform signing
         let signer = AppleFIDO2Signer()
-        let result = try await signer.signSSHData(
-            credentialID: reference.credentialID,
-            backing: reference.backing,
-            sessionData: data
-        )
-
-        let signature = AppleFIDO2ECDSASKP256Signature(
-            flags: result.flags,
-            counter: result.counter,
-            signatureData: result.sshSignatureData,
-            origin: result.origin,
-            clientDataJSON: result.clientDataJSON
-        )
-
-        // SSH agents return the signature algorithm followed by the encoded
-        // signature body. Use the same WebAuthn representation as direct
-        // NIOSSH authentication.
-        var buffer = ByteBufferAllocator().buffer(capacity: 256)
-        writeSSHString(&buffer, AppleFIDO2ECDSASKP256Signature.signaturePrefix)
-
-        var signatureBuffer = ByteBufferAllocator().buffer(capacity: 256)
-        _ = signature.write(to: &signatureBuffer)
-        writeSSHBuffer(&buffer, signatureBuffer)
-
-        Self.logger.info("Apple FIDO2 signature: \(buffer.readableBytes) bytes")
-        return buffer
+        let result = try await signer.signSSHData(reference: reference, sessionData: data)
+        // SK flags/counter and WebAuthn fields follow the inner signature string
+        // directly. The agent response encloses the entire blob exactly once.
+        return ByteBuffer(data: result.agentBlob)
     }
 
     // MARK: - YubiKey Signing
@@ -361,7 +353,9 @@ class SSHAgentSigner {
         data: Data,
         flags: UInt32
     ) async throws -> ByteBuffer {
-        let signer = YubiKeySigner()
+        // The shared signer: its queue and PIN prompt serialise agent requests
+        // with direct SSH signing.
+        let signer = YubiKeySigner.shared
 
         // YubiKey PIV signing only - FIDO2 is handled via Apple AuthenticationServices
         guard let slot = reference.pivSlot else {
@@ -370,8 +364,10 @@ class SSHAgentSigner {
 
         Self.logger.info("Signing with YubiKey PIV slot \(slot.rawValue)")
         return try await signer.signWithPIV(
+            serialNumber: reference.serialNumber,
             slot: slot,
             algorithm: reference.algorithm,
+            pinPolicy: reference.pinPolicy,
             data: data,
             flags: flags
         )
@@ -431,9 +427,10 @@ class SSHAgentSigner {
         var buffer = ByteBufferAllocator().buffer(capacity: 256)
 
         switch keyVariant {
-        case .nioSSH(let nioKey), .secureEnclaveP256(let nioKey):
-            // Preserve the actual wire type, including legacy hybrid keys.
-            if keyType == .mldsa44Ed25519 {
+        case .nioSSH(let nioKey), .secureEnclave(let nioKey):
+            // Composite keys write their own blob: this preserves the wire
+            // type of legacy hybrid keys and the nested ML-DSA-87 + P-384 layout.
+            if keyType == .nativeFIDO2 || keyType == .mldsa44Ed25519 || keyType == .mldsa87P384 || keyType == .secureEnclaveMLDSA87P384 {
                 let exported = String(openSSHPublicKey: nioKey.publicKey)
                 if let encoded = exported.split(separator: " ").dropFirst().first,
                    let bytes = Data(base64Encoded: String(encoded)) {
@@ -455,15 +452,15 @@ class SSHAgentSigner {
                 if let publicData = extractEd25519PublicKey(publicKey) {
                     writeSSHBuffer(&buffer, ByteBuffer(data: publicData))
                 }
-            case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+            case .mldsa44Ed25519, .mldsa87P384, .secureEnclaveMLDSA87P384, .mldsa44, .mldsa65, .mldsa87:
                 // ML-DSA blobs are one SSH string of raw key bytes. The
                 // extractor is format-agnostic (skips the name, returns the
                 // next SSH string), which is exactly this layout.
                 if let publicData = extractEd25519PublicKey(publicKey) {
                     writeSSHBuffer(&buffer, ByteBuffer(data: publicData))
                 }
-            case .ecdsaP256, .ecdsaP384, .ecdsaP521, .secureEnclaveP256:
-                // ECDSA (incl. Secure Enclave P-256): curve identifier + point
+            case .ecdsaP256, .ecdsaP384, .ecdsaP521, .secureEnclaveP256, .secureEnclaveP384:
+                // ECDSA (incl. Secure Enclave): curve identifier + point
                 let curveId = getECDSACurveIdentifier(keyType: keyType)
                 writeSSHString(&buffer, curveId)
                 if let publicData = extractECDSAPublicKey(publicKey) {
@@ -477,7 +474,7 @@ class SSHAgentSigner {
                 break  // Should not happen for nioSSH keys
             case .applePasskey:
                 break  // Should not happen for nioSSH keys
-            case .externalAgent:
+            case .externalAgent, .nativeFIDO2:
                 break  // Should not happen for nioSSH keys
             }
 
@@ -529,8 +526,12 @@ class SSHAgentSigner {
         case .appleFIDO2: return "sk-ecdsa-sha2-nistp256@openssh.com"  // Apple FIDO2 SK format
         case .applePasskey: return "sk-ecdsa-sha2-nistp256@openssh.com"
         case .secureEnclaveP256: return "ecdsa-sha2-nistp256"  // Standard ECDSA P-256 from the Secure Enclave
+        case .secureEnclaveP384: return "ecdsa-sha2-nistp384"
+        case .secureEnclaveMLDSA87P384: return MLDSA87P384SSH.algorithmName
+        case .nativeFIDO2: return "sk"
         case .externalAgent: return "ssh-ed25519"  // Placeholder; agent keys always use their cached blob
         case .mldsa44Ed25519: return MLDSA44Ed25519SSH.algorithmName
+        case .mldsa87P384: return MLDSA87P384SSH.algorithmName
         case .mldsa44: return "ssh-mldsa44"
         case .mldsa65: return "ssh-mldsa65"
         case .mldsa87: return "ssh-mldsa87"
@@ -557,10 +558,15 @@ class SSHAgentSigner {
             return "sk-ecdsa-sha2-nistp256@openssh.com"
         case .secureEnclaveP256:
             return "ecdsa-sha2-nistp256"
+        case .secureEnclaveP384:
+            return "ecdsa-sha2-nistp384"
+        case .nativeFIDO2: return "OpenSSH security key"
         case .externalAgent:
             return "ssh-agent"  // Logging only; the agent's blob carries the real algorithm
         case .mldsa44Ed25519:
             return MLDSA44Ed25519SSH.algorithmName
+        case .mldsa87P384, .secureEnclaveMLDSA87P384:
+            return MLDSA87P384SSH.algorithmName
         case .mldsa44:
             return "ssh-mldsa44"
         case .mldsa65:
@@ -573,7 +579,7 @@ class SSHAgentSigner {
     private func getECDSACurveIdentifier(keyType: SSHKey.KeyType) -> String {
         switch keyType {
         case .ecdsaP256, .secureEnclaveP256: return "nistp256"
-        case .ecdsaP384: return "nistp384"
+        case .ecdsaP384, .secureEnclaveP384: return "nistp384"
         case .ecdsaP521: return "nistp521"
         default: return ""
         }

@@ -113,7 +113,7 @@ struct TmuxSessionDashboardView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.close("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
@@ -169,6 +169,23 @@ struct TmuxSessionDashboardView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .tmuxAttachedSessionDidChange)) { note in
             guard isOurGateway(note) else { return }
+            Task { await refresh() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .tmuxClientDidChange)) { note in
+            guard isOurGateway(note) else { return }
+            // What these ask about may now be something else with the same id.
+            renameTarget = nil
+            killTarget = nil
+            switchTarget = nil
+            switchTargetWindow = nil
+            renameWindowTarget = nil
+            killWindowTarget = nil
+            pendingLastWindowMove = nil
+            cancelAllPreviewLoaders()
+            sessions = []
+            windowsBySession = [:]
+            windowPreviewStates = [:]
+            hiddenBySession = [:]
             Task { await refresh() }
         }
         .onReceive(NotificationCenter.default.publisher(for: .tmuxControlModeDidEnd)) { note in
@@ -539,7 +556,7 @@ struct TmuxSessionDashboardView: View {
                 Label("Kill", systemImage: "trash")
             }
         }
-        .contextMenu {
+        .contextMenuWithIcons {
             if !isCurrent {
                 Button {
                     requestSwitch(to: session)
@@ -729,7 +746,7 @@ struct TmuxSessionDashboardView: View {
             guard !controller.didEnd, pendingWindowSelectionId == nil else { return }
             selectWindow(window, in: session)
         }
-        .contextMenu {
+        .contextMenuWithIcons {
             windowContextMenu(window, in: session)
         }
         .accessibilityLabel("Open tmux window \(window.index), \(window.name.isEmpty ? "Untitled" : window.name)")
@@ -883,7 +900,7 @@ struct TmuxSessionDashboardView: View {
 
             TmuxPreviewContainer(
                 content: content,
-                previewSize: CGSize(width: virtualWidth, height: virtualHeight)
+                presentationScale: previewScale
             )
             .frame(width: virtualWidth, height: virtualHeight)
             .scaleEffect(previewScale, anchor: .topLeading)

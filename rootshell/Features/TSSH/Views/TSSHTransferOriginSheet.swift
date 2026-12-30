@@ -75,7 +75,7 @@ struct TrzszTransferOriginSheet: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.readableProminent)
                         .controlSize(.large)
                         .padding(.horizontal)
                         .padding(.bottom)
@@ -88,7 +88,7 @@ struct TrzszTransferOriginSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     if !originator.isTerminalStatus {
-                        Button(String(localized: "Cancel")) {
+                        PanelBarButton.close(title: String(localized: "Cancel")) {
                             originator.cancel()
                             onDismiss()
                         }

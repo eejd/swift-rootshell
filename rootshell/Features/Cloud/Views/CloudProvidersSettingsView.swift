@@ -75,7 +75,7 @@ struct CloudProvidersSettingsView: View {
                         Text("Add Account")
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.readableProminent)
                 .padding(.top, 8)
             }
             .frame(maxWidth: .infinity)
@@ -91,6 +91,7 @@ struct CloudProvidersSettingsView: View {
             ForEach(accountManager.accounts) { account in
                 NavigationLink {
                     CloudAccountDetailView(account: account)
+                        .settingsCloseItem()
                 } label: {
                     CloudAccountRowView(account: account)
                 }

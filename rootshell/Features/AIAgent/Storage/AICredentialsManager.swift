@@ -118,22 +118,30 @@ final class AICredentialsManager {
     /// Model IDs we no longer offer, mapped to their replacement. Stored selections
     /// are rewritten on launch — an unmapped ID resolves to no provider at all.
     private nonisolated static let legacyModelMigrations: [String: String] = [
-        "gpt-5.4": "gpt-6-astra",
-        "gpt-5.4-mini-2026-03-17": "gpt-6-sol",
+        "gpt-5.4": "gpt-6.2-astra",
+        "gpt-5.4-mini-2026-03-17": "gpt-6.2-sol",
         "gpt-5.4-nano-2026-03-17": "gpt-6-luna",
-        "gpt-5.5-2026-04-23": "gpt-6-astra",
-        "gpt-5.6-sol": "gpt-6-astra",
-        "gpt-5.6-terra": "gpt-6-sol",
+        "gpt-5.5-2026-04-23": "gpt-6.2-astra",
+        "gpt-5.6-sol": "gpt-6.2-astra",
+        "gpt-5.6-terra": "gpt-6.2-sol",
         "gpt-5.6-luna": "gpt-6-luna",
-        "claude-opus-4-8": "claude-opus-5-5",
-        "claude-opus-5": "claude-opus-5-5",
-        "claude-sonnet-4-6": "claude-sonnet-5-5",
-        "claude-sonnet-5": "claude-sonnet-5-5",
+        "gpt-6-astra": "gpt-6.2-astra",
+        "gpt-6-sol": "gpt-6.2-sol",
+        "claude-fable-5-1": "claude-fable-5-2",
+        "claude-opus-4-8": "claude-opus-5-6",
+        "claude-opus-5": "claude-opus-5-6",
+        "claude-opus-5-5": "claude-opus-5-6",
+        "claude-sonnet-4-6": "claude-sonnet-5-6",
+        "claude-sonnet-5": "claude-sonnet-5-6",
+        "claude-sonnet-5-5": "claude-sonnet-5-6",
         "claude-haiku-4-5-20251001": "claude-haiku-5-5",
-        "bedrock-claude-opus-4-8": "bedrock-claude-opus-5-5",
-        "bedrock-claude-opus-5": "bedrock-claude-opus-5-5",
-        "bedrock-claude-sonnet-4-6": "bedrock-claude-sonnet-5-5",
-        "bedrock-claude-sonnet-5": "bedrock-claude-sonnet-5-5",
+        "bedrock-claude-fable-5-1": "bedrock-claude-fable-5-2",
+        "bedrock-claude-opus-4-8": "bedrock-claude-opus-5-6",
+        "bedrock-claude-opus-5": "bedrock-claude-opus-5-6",
+        "bedrock-claude-opus-5-5": "bedrock-claude-opus-5-6",
+        "bedrock-claude-sonnet-4-6": "bedrock-claude-sonnet-5-6",
+        "bedrock-claude-sonnet-5": "bedrock-claude-sonnet-5-6",
+        "bedrock-claude-sonnet-5-5": "bedrock-claude-sonnet-5-6",
         "bedrock-claude-haiku-4-5": "bedrock-claude-haiku-5-5",
     ]
 
@@ -517,10 +525,11 @@ final class AICredentialsManager {
     private func migrateLegacyModelSelections() {
         let defaults = UserDefaults.standard
         // Runs before `_openAIAuthMode` loads. ChatGPT sign-in discovers its own
-        // gpt-5.6 lineup, so shared selections of those IDs stay put in that mode.
+        // lineup, and GPT-6.2 rolls out per plan, so gpt-5.6 and gpt-6 selections
+        // stay put in that mode.
         let isChatGPTMode = defaults.string(forKey: openAIAuthModeKey) == OpenAIAuthMode.chatgptSignIn.rawValue
         func sharedMigration(for id: String) -> String? {
-            if isChatGPTMode, id.hasPrefix("gpt-5.6") { return nil }
+            if isChatGPTMode, id.hasPrefix("gpt-5.6") || id.hasPrefix("gpt-6-") { return nil }
             return Self.legacyModelMigrations[id]
         }
 
@@ -656,9 +665,19 @@ final class AICredentialsManager {
         // its own init so every path lands on the same endpoint.
         switch config.apiFormat {
         case .openAIResponses, .openAIChatCompletions:
-            return OpenAIProvider(apiKey: apiKey, baseURL: config.endpointURL, selectedModelID: modelID)
+            return OpenAIProvider(
+                apiKey: apiKey,
+                baseURL: config.endpointURL,
+                selectedModelID: modelID,
+                customProviderID: config.id
+            )
         case .anthropicMessages:
-            return AnthropicProvider(apiKey: apiKey, baseURL: config.endpointURL, selectedModelID: modelID)
+            return AnthropicProvider(
+                apiKey: apiKey,
+                baseURL: config.endpointURL,
+                selectedModelID: modelID,
+                customProviderID: config.id
+            )
         }
     }
 
@@ -1340,17 +1359,8 @@ final class AICredentialsManager {
 
     // MARK: - Temperature Settings
 
-    /// Default temperatures per provider (matches existing hardcoded values)
-    static let defaultTemperatures: [String: Double] = [
-        OpenAIProvider.providerID: 0.4,
-        AnthropicProvider.providerID: 0.4,
-        BedrockProvider.providerID: 0.4,
-        GeminiProvider.providerID: 0.4,
-        OpenRouterProvider.providerID: 0.4
-    ]
-
-    /// Default temperature for custom providers
-    static let defaultCustomProviderTemperature: Double = 0.4
+    /// Sent when the user hasn't set one. Only Gemini, OpenRouter, and custom endpoints take a temperature.
+    static let defaultTemperature: Double = 0.4
 
     /// Get user-configured temperature for a built-in provider
     /// - Parameter providerID: The provider identifier (e.g., "openai", "anthropic")
@@ -1402,32 +1412,6 @@ final class AICredentialsManager {
             UserDefaults.standard.removeObject(forKey: key)
             Self.logger.debug("Reset temperature for custom provider \(customProviderID) to default")
         }
-    }
-
-    /// Get effective temperature for a built-in provider (user setting or default)
-    /// - Parameters:
-    ///   - providerID: The provider identifier
-    ///   - supportsTemperature: Whether the current model supports temperature
-    /// - Returns: The temperature to use, or nil if not supported
-    func effectiveTemperature(for providerID: String, supportsTemperature: Bool) -> Double? {
-        guard supportsTemperature else { return nil }
-        if let userTemp = temperature(for: providerID) {
-            return userTemp
-        }
-        return Self.defaultTemperatures[providerID]
-    }
-
-    /// Get effective temperature for a custom provider (user setting or default)
-    /// - Parameters:
-    ///   - customProviderID: The custom provider UUID
-    ///   - supportsTemperature: Whether the current model supports temperature
-    /// - Returns: The temperature to use, or nil if not supported
-    func effectiveTemperature(for customProviderID: UUID, supportsTemperature: Bool) -> Double? {
-        guard supportsTemperature else { return nil }
-        if let userTemp = temperature(for: customProviderID) {
-            return userTemp
-        }
-        return Self.defaultCustomProviderTemperature
     }
 
     // MARK: - Provider Factory

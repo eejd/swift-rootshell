@@ -10,6 +10,7 @@ import Combine
 import Foundation
 import NIOCore
 import NIOSSH
+import os
 import OSLog
 import UIKit
 
@@ -34,7 +35,7 @@ private final class TerminationProgress {
 }
 
 @MainActor
-final class TrzszSession: TerminalSession {
+final class TrzszSession: TerminalSession, MainChannelReplacing {
 
     // MARK: - TerminalSession Protocol
 
@@ -42,7 +43,9 @@ final class TrzszSession: TerminalSession {
     let pty: TerminalPTY
 
     /// Whether the session is currently running
-    private(set) var isRunning: Bool = false
+    private(set) var isRunning: Bool = false {
+        didSet { directInput.setRunning(isRunning) }
+    }
 
     /// Prevent double-cleanup / duplicate onSessionEnd callbacks
     private var didEndSession: Bool = false
@@ -104,7 +107,8 @@ final class TrzszSession: TerminalSession {
             hostKeyAlgorithm: bootstrapHostKey,
             cipherAlgorithm: bootstrapCipher,
             macAlgorithm: bootstrapMac,
-            agentForwardingEnabled: config.sshConfig.agentConfig.enabled
+            agentForwardingEnabled: config.sshConfig.agentConfig.enabled,
+            extraJumpHops: (sshConfig.extraJumpHosts ?? []).map { "\($0.host):\($0.port)" }
         ), transportMode: mode?.rawValue, transportRef: goTransport?.activeTransportRef)
     }
 
@@ -200,7 +204,7 @@ final class TrzszSession: TerminalSession {
     /// across transport drops because Go reconnects internally (see the
     /// `.disconnected` case in `transport(_:didChangeState:)`). This combines
     /// the real health views instead: the live Go-side timeout flag, the
-    /// health-monitor loss timestamp (set on a >3s contact timeout or a
+    /// health-monitor loss timestamp (set on a long contact timeout or a
     /// `.reconnecting` transition, cleared on positive health or real inbound
     /// data), and the roam banner. Used by the tmux blackout escalation to
     /// distinguish "transport healthy yet silent" (unrecoverable stall) from
@@ -213,7 +217,13 @@ final class TrzszSession: TerminalSession {
     // MARK: - Private State
 
     /// Go-backed transport layer (native KCP/QUIC implementation)
-    private var goTransport: TrzszGoTransport?
+    private var goTransport: TrzszGoTransport? {
+        didSet { directInput.setTransport(goTransport) }
+    }
+
+    /// Lock-protected input state shared between `@MainActor` (`sendInput`) and
+    /// off-main fast paths (`TerminalResponsePipeline`).
+    private let directInput = TrzszDirectInputState()
 
     /// A `tmux -CC` or herdr control gateway is LIVE on this session, so the tsshd server must KEEP
     /// pending input across a roam rather than discard it. Sticky across transport
@@ -263,8 +273,35 @@ final class TrzszSession: TerminalSession {
     /// Port forward manager for TSSH transport
     private var trzszPortForwardManager: TrzszPortForwardManager?
 
+    /// Forwarder for ports started from the remote-port pill, created on
+    /// demand when the connection has no configured forwards to reuse.
+    private var adHocTrzszPortForwardManager: TrzszPortForwardManager?
+
+    /// A byte stream to a Unix socket on the remote host: a stream-local
+    /// channel on this session's transport.
+    func dialUnixSocket(_ path: String) async throws -> any AsyncBytePipe {
+        guard let transportRef = goTransport?.activeTransportRef else {
+            throw TrzszError.connectionFailed("No transport for a stream-local channel")
+        }
+        let channel = try await TSSHCallGate.shared.dialUnix(on: transportRef, remotePath: path)
+        return TrzszStreamLocalPipe(channelRef: channel, transportRef: transportRef)
+    }
+
+    /// An on-demand manager that already exists wins over the configured one,
+    /// so its forwards stay findable when the configured one is rebuilt.
+    func adHocForwarding(create: Bool) -> AdHocForwarding? {
+        if let adHocTrzszPortForwardManager { return adHocTrzszPortForwardManager }
+        if let trzszPortForwardManager { return trzszPortForwardManager }
+        guard create, let transportRef = goTransport?.activeTransportRef else { return nil }
+        let manager = TrzszPortForwardManager(transportRef: transportRef, config: .none)
+        adHocTrzszPortForwardManager = manager
+        return manager
+    }
+
     /// SSH agent manager for agent forwarding
     private var agentManager: SSHAgentManager?
+    /// Pump for `agentManager.approvalRequests`; the stream never finishes, so cancel on teardown.
+    private var agentApprovalTask: Task<Void, Never>?
 
     /// Agent bridge (strong ref to prevent dealloc while Go holds it)
     private var agentBridge: TrzszAgentBridge?
@@ -382,9 +419,6 @@ final class TrzszSession: TerminalSession {
     /// Resize requested before session became running
     private var pendingResize: TerminalPTY.TerminalSize?
 
-    /// Last resize sent to server
-    private var lastSentResize: TerminalPTY.TerminalSize?
-
     /// Whether this session was resumed from saved credentials
     private(set) var wasResumed: Bool = false
 
@@ -403,6 +437,7 @@ final class TrzszSession: TerminalSession {
 
     /// Session credentials for resume
     private var savedCredentials: TrzszSessionCredentials?
+    private var mainChannelSwapInFlight = false
     private var relayRebuildRequested = false
     private var resumeLoopActive = false
     private var relayRecoveryTask: Task<Void, Never>?
@@ -410,7 +445,7 @@ final class TrzszSession: TerminalSession {
     private var recoveringRemoteForwards: Set<UUID> = []
 
     var canRebuildJumpConnection: Bool {
-        config.sshConfig.jumpHost?.tsshRelay != nil && savedCredentials?.relay != nil
+        !config.sshConfig.relayHops.isEmpty && savedCredentials?.relay != nil
     }
 
     /// Explicit action: authenticate only to the jump and keep the target PTY.
@@ -429,6 +464,8 @@ final class TrzszSession: TerminalSession {
         stopPeriodicStateUpdates()
         let previousForwards = trzszPortForwardManager
         trzszPortForwardManager = nil
+        adHocTrzszPortForwardManager?.stopAllForwards()
+        adHocTrzszPortForwardManager = nil
         relayRecoveryTask = Task { [weak self] in
             guard let self else { return }
             defer { self.relayRecoveryTask = nil }
@@ -454,7 +491,8 @@ final class TrzszSession: TerminalSession {
     }
 
     private var pendingRelay: TrzszGoTransport?
-    private var relayCredentials: TrzszRelayCredentials?
+    /// Saved relay hops in order; the target connects through the last.
+    private var relayCredentials: [TrzszRelayCredentials] = []
     private var effectiveTransportMTU: Int?
 
     /// Task for periodic credential state updates
@@ -464,8 +502,7 @@ final class TrzszSession: TerminalSession {
     private var healthMonitorTask: Task<Void, Never>?
 
     /// 1 Hz ticker that re-renders the visible roam banner's "seconds since
-    /// contact" counter. Runs ONLY while a banner is showing; health state
-    /// itself arrives via pushed Go transitions, not this ticker.
+    /// contact" counter and re-checks health. Runs ONLY while a banner is showing.
     private var bannerRefreshTask: Task<Void, Never>?
 
     /// Defers tssh UI-affecting state after foreground resume so SwiftUI's
@@ -487,11 +524,33 @@ final class TrzszSession: TerminalSession {
     /// 1-second cadence without affecting detection latency.
     private static let healthReconcileInterval: TimeInterval = 10.0
 
-    /// Matches the TerminalScrollView foreground banner grace.
-    private static let foregroundStateHoldDuration: TimeInterval = 3.5
+    /// Outlasts one of Go's 1 s heartbeats, so a live link has been heard from
+    /// again. Ends before the TerminalScrollView foreground banner grace.
+    private static let foregroundStateHoldDuration: TimeInterval = 1.3
 
     /// Time to wait for an async Go heartbeat result before showing stale contact.
     private static let heartbeatResponseTimeout: TimeInterval = 5.0
+
+    /// Silence before the banner tells the user.
+    private static let bannerAfterSeconds = 3
+
+    /// Silence before the session counts as cut off, which has the program
+    /// redraw once contact is back. Apart from the banner: a slow link that
+    /// lost a packet is quiet for seconds, and redrawing each time makes it
+    /// slower still and disturbs what is being typed.
+    private static let contactLostAfterSeconds = 7
+
+    /// A banner that comes back this soon marks an unsteady link. It then
+    /// stays until contact has been steady, rather than blinking.
+    private static let unsteadyWithin: TimeInterval = 20
+    /// Longer than `bannerAfterSeconds`, so the next silence finds it still up.
+    private static let steadyAfter: Duration = .seconds(4)
+
+    /// Go flagged silence. Keeps the health refresh ticker running until
+    /// contact is back.
+    private var contactInDoubt = false
+    private var bannerClearedAt: Date?
+    private var bannerClearTask: Task<Void, Never>?
 
     /// Initial backoff between attach retries (seconds).
     private static let resumeInitialBackoff: TimeInterval = 2.0
@@ -529,9 +588,6 @@ final class TrzszSession: TerminalSession {
         category: "TrzszSession"
     )
 
-    /// OpenSSH-style escape-character filter (~. disconnect, ~? help, etc.)
-    private let escapeFilter = SSHEscapeFilter()
-
     // MARK: - Initialization
 
     /// Creates a new trzsz session
@@ -548,24 +604,22 @@ final class TrzszSession: TerminalSession {
     }
 
     private func wireEscapeFilter() {
-        escapeFilter.onEcho = { [weak self] text in
-            self?.onOutput?(text)
-        }
-        escapeFilter.onDisconnect = { [weak self] in
-            // Defer the teardown to the next main-actor turn so sendInput unwinds
-            // cleanly before stop() starts tearing down the transport.
-            Task { @MainActor in
+        directInput.configureHandlers(
+            onEcho: { [weak self] text in
+                self?.onOutput?(text)
+            },
+            onDisconnect: { [weak self] in
                 self?.stop()
+            },
+            onShowConnectionInfo: { [weak self] in
+                guard let self else { return }
+                self.onOutput?(self.formatConnectionInfoForEcho())
+            },
+            onListForwards: { [weak self] in
+                guard let self else { return }
+                self.onOutput?(self.formatForwardsForEcho())
             }
-        }
-        escapeFilter.onShowConnectionInfo = { [weak self] in
-            guard let self else { return }
-            self.onOutput?(self.formatConnectionInfoForEcho())
-        }
-        escapeFilter.onListForwards = { [weak self] in
-            guard let self else { return }
-            self.onOutput?(self.formatForwardsForEcho())
-        }
+        )
     }
 
     private func formatConnectionInfoForEcho() -> String {
@@ -620,7 +674,7 @@ final class TrzszSession: TerminalSession {
         didSignalDisconnect = false
         suppressSessionEnd = false
         lastNetworkLossAt = nil
-        escapeFilter.reset()
+        directInput.resetEscapeFilter()
         self.restoredLastConnectedAt = restoredLastConnectedAt
         self.lastConnectedAt = nil
 
@@ -651,6 +705,7 @@ final class TrzszSession: TerminalSession {
         }
 
         // Normal SSH spawn path
+        wasResumed = false
         try await spawnAndConnect()
     }
 
@@ -701,8 +756,8 @@ final class TrzszSession: TerminalSession {
             return .fallback(reason: "Saved session credentials could not be loaded")
         }
 
-        relayCredentials = credentials.relay
-        effectiveTransportMTU = credentials.transportMTU ?? credentials.relay?.targetMTU
+        relayCredentials = credentials.relayChain
+        effectiveTransportMTU = credentials.transportMTU ?? credentials.relayChain.last?.targetMTU
         let credHost = credentials.host
         let credPort = credentials.udpPort
         let credMode = credentials.mode.rawValue
@@ -761,6 +816,24 @@ final class TrzszSession: TerminalSession {
 
         var currentClientId = credentials.clientId
         var backoff = Self.resumeInitialBackoff
+        #if !CHINA_BUILD
+        let wakeOnTailnet: Bool = {
+            let routing = TailnetRouting.shared
+            guard routing.state.enabled else { return false }
+            if let firstRelayHost = credentials.relayChain.first?.host {
+                if routing.requiresEngine(for: firstRelayHost) { return true }
+                if let jumpHost = config.sshConfig.jumpHost?.host,
+                   routing.requiresEngine(for: jumpHost) {
+                    return true
+                }
+                return false
+            }
+            return routing.requiresEngine(for: credentials.host)
+                || routing.requiresEngine(for: config.sshConfig.host)
+        }()
+        #else
+        let wakeOnTailnet = false
+        #endif
 
         while true {
             if userInitiatedDisconnect {
@@ -790,12 +863,20 @@ final class TrzszSession: TerminalSession {
 
             if relayRebuildRequested {
                 relayRebuildRequested = false
+                let wakeGenBeforeRebuild = TSSHTransportWaker.shared.generation
+                #if !CHINA_BUILD
+                let tailnetGenBeforeRebuild = TailnetInAppEngine.shared.runningGeneration
+                let tailnetWasDownBeforeRebuild = wakeOnTailnet && !TailnetGo.isRunning
+                #else
+                let tailnetGenBeforeRebuild: UInt64 = 0
+                let tailnetWasDownBeforeRebuild = false
+                #endif
                 do {
                     let rebuilt = try await TrzszSpawnHelper.rebuildRelay(
                         config: config, onHostKeyValidation: onHostKeyValidation,
                         onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge)
-                    let requiredMTU = credentials.transportMTU ?? credentials.relay?.targetMTU ?? config.mtu
-                    guard rebuilt.credentials.targetMTU >= requiredMTU else {
+                    let requiredMTU = credentials.transportMTU ?? credentials.relayChain.last?.targetMTU ?? config.mtu
+                    guard let tail = rebuilt.credentials.last, tail.targetMTU >= requiredMTU else {
                         rebuilt.transport.disconnect()
                         throw TrzszError.connectionFailed("The new jump connection cannot carry this session's saved packet size.")
                     }
@@ -803,17 +884,25 @@ final class TrzszSession: TerminalSession {
                         rebuilt.transport.disconnect()
                         return .aborted
                     }
-                    var relay = rebuilt.credentials
-                    relay = TrzszRelayCredentials(host: relay.host, serverInfo: relay.serverInfo,
-                                                  mtu: relay.mtu, targetMTU: requiredMTU, connectTimeoutSec: relay.connectTimeoutSec)
+                    // The target keeps its saved packet size.
+                    var chain = rebuilt.credentials
+                    chain[chain.count - 1] = TrzszRelayCredentials(host: tail.host, serverInfo: tail.serverInfo,
+                                                                   mtu: tail.mtu, targetMTU: requiredMTU, connectTimeoutSec: tail.connectTimeoutSec)
                     pendingRelay = rebuilt.transport
-                    relayCredentials = relay
-                    credentials.relay = relay
+                    relayCredentials = chain
+                    credentials.relayChain = chain
                     credentials.transportMTU = requiredMTU
                     effectiveTransportMTU = requiredMTU
                 } catch {
                     publishRoamBannerState(.connectionLost(reason: error.localizedDescription))
-                    await sleepCancellable(seconds: backoff)
+                    let wokeEarly = await sleepCancellable(
+                        seconds: backoff,
+                        wakeGenBeforeAttempt: wakeGenBeforeRebuild,
+                        wakeOnTailnetReady: wakeOnTailnet,
+                        tailnetRunningGenBeforeAttempt: tailnetGenBeforeRebuild,
+                        tailnetWasDownBeforeAttempt: tailnetWasDownBeforeRebuild
+                    )
+                    if wokeEarly { backoff = Self.resumeInitialBackoff }
                     continue
                 }
             }
@@ -893,6 +982,15 @@ final class TrzszSession: TerminalSession {
             // (fired inside connectGoTransport) sees it and skips the launch command.
             wasResumed = true
 
+            let wakeGenBeforeAttempt = TSSHTransportWaker.shared.generation
+            #if !CHINA_BUILD
+            let tailnetRunningGenBeforeAttempt = TailnetInAppEngine.shared.runningGeneration
+            let tailnetWasDownBeforeAttempt = wakeOnTailnet && !TailnetGo.isRunning
+            #else
+            let tailnetRunningGenBeforeAttempt: UInt64 = 0
+            let tailnetWasDownBeforeAttempt = false
+            #endif
+
             do {
                 try await connectGoTransport(
                     host: credentials.host,
@@ -923,27 +1021,9 @@ final class TrzszSession: TerminalSession {
                 guard !userInitiatedDisconnect, !didEndSession else { return .aborted }
                 pendingResize = nil
 
-                // Force a full screen redraw by sending a resize "jiggle".
-                // The server's PTY may already have this size from the previous
-                // session, so attaching with the same dimensions won't trigger
-                // SIGWINCH. Send a slightly different size first, then the correct
-                // size — two SIGWINCHs that force the TUI app to fully redraw.
-                let jiggleCols: UInt16
-                let jiggleRows: UInt16
-                if initialSize.cols > 1 {
-                    jiggleCols = initialSize.cols - 1
-                    jiggleRows = initialSize.rows
-                } else if initialSize.rows > 1 {
-                    jiggleCols = initialSize.cols
-                    jiggleRows = initialSize.rows - 1
-                } else {
-                    jiggleCols = initialSize.cols + 1
-                    jiggleRows = initialSize.rows
-                }
-                sendResize(width: jiggleCols, height: jiggleRows)
-                sendResize(width: initialSize.cols, height: initialSize.rows)
-                lastSentResize = initialSize
-                Self.logger.info("Sent resume resize jiggle: \(jiggleCols)x\(jiggleRows) → \(initialSize.cols)x\(initialSize.rows)")
+                // Await/serialize the redraw steps in the transport. Two
+                // independent tasks could deliver the temporary size last.
+                transport.resize(cols: cols, rows: rows, forceRedraw: true)
 
                 // Post-connection setup (mirrors connectGoTransport's non-connectOnly path)
                 isRunning = true
@@ -986,24 +1066,75 @@ final class TrzszSession: TerminalSession {
                 }
                 // Keep credentials and stay in .resumingSession — server may still be alive.
 
-                await sleepCancellable(seconds: backoff)
-                backoff = min(backoff * 2, Self.resumeMaxBackoff)
+                let wokeEarly = await sleepCancellable(
+                    seconds: backoff,
+                    wakeGenBeforeAttempt: wakeGenBeforeAttempt,
+                    wakeOnTailnetReady: wakeOnTailnet,
+                    tailnetRunningGenBeforeAttempt: tailnetRunningGenBeforeAttempt,
+                    tailnetWasDownBeforeAttempt: tailnetWasDownBeforeAttempt
+                )
+                if wokeEarly {
+                    ResumeDebugLogger.shared.log("[\(debugPrefix)] RETRY woken early")
+                    backoff = Self.resumeInitialBackoff
+                } else {
+                    backoff = min(backoff * 2, Self.resumeMaxBackoff)
+                }
             }
         }
     }
 
     /// Sleeps for the given duration in 500ms slices, returning early when
-    /// the user closes the tab or the enclosing task is cancelled. Used by
-    /// the resume retry backoff so `terminate()` interrupts within ~500ms.
-    private func sleepCancellable(seconds: TimeInterval) async {
-        let sliceNs: UInt64 = 500_000_000
-        var remainingNs = UInt64(max(0, seconds) * 1_000_000_000)
-        while remainingNs > 0 {
-            if userInitiatedDisconnect || Task.isCancelled { return }
-            let chunk = min(remainingNs, sliceNs)
-            try? await Task.sleep(nanoseconds: chunk)
-            remainingNs -= chunk
+    /// the user closes the tab, the enclosing task is cancelled, the app comes
+    /// back, the network changes, or (when `wakeOnTailnetReady` is set) in-app
+    /// Tailscale transitions to `Running`. Returns `true` when one of the last
+    /// three ended it, or happened during the attempt before it.
+    @discardableResult
+    private func sleepCancellable(
+        seconds: TimeInterval,
+        wakeGenBeforeAttempt: UInt64,
+        wakeOnTailnetReady: Bool = false,
+        tailnetRunningGenBeforeAttempt: UInt64 = 0,
+        tailnetWasDownBeforeAttempt: Bool = false
+    ) async -> Bool {
+        if TSSHTransportWaker.shared.generation != wakeGenBeforeAttempt { return true }
+        #if !CHINA_BUILD
+        if wakeOnTailnetReady,
+           TailnetInAppEngine.shared.runningGeneration != tailnetRunningGenBeforeAttempt
+            || (tailnetWasDownBeforeAttempt && TailnetGo.isRunning) {
+            return true
         }
+        #endif
+        @MainActor final class WakeFlag { var woken = false }
+        let wakeFlag = WakeFlag()
+        let sleepTask = Task { @MainActor in
+            let sliceNs: UInt64 = 500_000_000
+            var remainingNs = UInt64(max(0, seconds) * 1_000_000_000)
+            while remainingNs > 0 {
+                if userInitiatedDisconnect || Task.isCancelled { return }
+                let chunk = min(remainingNs, sliceNs)
+                try? await Task.sleep(nanoseconds: chunk)
+                remainingNs -= chunk
+            }
+        }
+        var wakeNames = [TSSHTransportWaker.didWakeNotification]
+        #if !CHINA_BUILD
+        if wakeOnTailnetReady { wakeNames.append(TailnetInAppEngine.didBecomeRunningNotification) }
+        #endif
+        let observers = wakeNames.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
+                MainActor.assumeIsolated {
+                    wakeFlag.woken = true
+                    sleepTask.cancel()
+                }
+            }
+        }
+        defer { observers.forEach(NotificationCenter.default.removeObserver) }
+        await withTaskCancellationHandler {
+            await sleepTask.value
+        } onCancel: {
+            sleepTask.cancel()
+        }
+        return wakeFlag.woken
     }
 
     // MARK: - SSH Spawn Path
@@ -1037,8 +1168,8 @@ final class TrzszSession: TerminalSession {
             Self.logger.error("trzsz session failed: \(error.localizedDescription)")
             onError?(error)
             throw error
-        } catch let error as OpenPubkeyError {
-            // A cancelled/failed inline opkssh sign-in during the tsshd SSH
+        } catch let error as ManagedCertificateError {
+            // A cancelled/failed inline certificate sign-in during the tsshd SSH
             // bootstrap. Preserve the typed error (don't flatten it into an opaque
             // sshConnectionFailed) so the retry layer classifies it as permanent.
             state = .failed
@@ -1061,6 +1192,7 @@ final class TrzszSession: TerminalSession {
         let result = try await TrzszSpawnHelper.spawnTsshd(
             config: config,
             resolvedHost: resolvedHost,
+            interactive: true,
             onHostKeyValidation: onHostKeyValidation,
             onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge,
             authBannerObserver: authBannerCardModel.makeBufferObserver(
@@ -1191,10 +1323,10 @@ final class TrzszSession: TerminalSession {
         // config cannot see), and the auto-start config — the last suppressed once
         // control mode has ended, since a rebuilt transport does not relaunch tmux.
         // ROOTSHELL-TMUX (id=tmux-keep-pending-rebind)
-        if pendingRelay == nil, let relayCredentials {
+        if pendingRelay == nil, !relayCredentials.isEmpty {
             pendingRelay = try await TrzszSpawnHelper.resumeRelay(relayCredentials)
         }
-        if config.sshConfig.jumpHost?.tsshRelay != nil && pendingRelay == nil {
+        if !config.sshConfig.relayHops.isEmpty && pendingRelay == nil {
             throw TrzszError.connectionFailed("Jump relay credentials are missing; direct fallback is disabled.")
         }
         let transport = try TrzszGoTransport(
@@ -1245,8 +1377,9 @@ final class TrzszSession: TerminalSession {
             self.agentManager = manager
 
             // Forward approval requests to UI
-            Task { @MainActor [weak self] in
-                for await request in manager.approvalRequestPublisher.values {
+            agentApprovalTask?.cancel()
+            agentApprovalTask = Task { @MainActor [weak self] in
+                for await request in manager.approvalRequests {
                     self?.onAgentApprovalRequest?(request)
                 }
             }
@@ -1377,18 +1510,16 @@ final class TrzszSession: TerminalSession {
         let rows = Int(initialSize.rows > 0 ? initialSize.rows : 24)
 
         try await transport.openSessionStream(cols: cols, rows: rows, execCommand: execCommand, agentEnabled: agentEnabled)
-        lastSentResize = initialSize
         pendingResize = nil
 
         // When using exec (e.g. tmux), the process may read the PTY size before
         // dimensions fully propagate. Send a WindowChange after a brief delay to
         // trigger SIGWINCH, forcing the process to re-read the correct size.
         if execCommand != nil {
-            let resizeCols = cols
-            let resizeRows = rows
-            Task { @MainActor [weak self] in
+            Task { @MainActor [weak self, weak transport] in
                 try? await Task.sleep(for: .milliseconds(10))
-                self?.goTransport?.resize(cols: resizeCols, rows: resizeRows)
+                guard let self, let transport, self.goTransport === transport else { return }
+                self.synchronizeTerminalSize(forceRedraw: true)
             }
         }
 
@@ -1410,6 +1541,56 @@ final class TrzszSession: TerminalSession {
         onReady?()
 
         await startConfiguredPortForwards(on: transport)
+    }
+
+    /// Swaps the main PTY for one running `execCommand`. The old session has to
+    /// close first, so a failed open or one that never shows `readyMarker`
+    /// reopens the pane on `fallbackCommand`.
+    func replaceMainChannel(execCommand: String, fallbackCommand: String, readyMarker: Data) async throws {
+        guard isRunning, !userInitiatedDisconnect, !didEndSession, !mainChannelSwapInFlight,
+              let transport = goTransport else {
+            throw MainChannelSwapError.unavailable
+        }
+        mainChannelSwapInFlight = true
+        defer { mainChannelSwapInFlight = false }
+        let size = pty.windowSize
+        let cols = Int(size.cols > 0 ? size.cols : 80)
+        let rows = Int(size.rows > 0 ? size.rows : 24)
+        let agentEnabled = config.sshConfig.agentConfig.enabled
+        do {
+            try await transport.replaceSessionStream(
+                cols: cols, rows: rows, execCommand: execCommand, readyMarker: readyMarker, agentEnabled: agentEnabled
+            )
+        } catch {
+            Self.logger.warning("Main session swap failed: \(error.localizedDescription)")
+            if goTransport === transport {
+                do {
+                    try await transport.openSessionStream(cols: cols, rows: rows, execCommand: fallbackCommand, agentEnabled: agentEnabled)
+                    recordMainSessionID(transport.sessionID)
+                } catch {
+                    // No main session is left, so end the pane rather than leave it dead.
+                    Self.logger.error("Reopening the replaced session failed: \(error.localizedDescription)")
+                    endSession(shouldDeleteCredentials: true, shouldCloseTransport: true, emitSessionEnd: true)
+                }
+            }
+            throw error
+        }
+        guard goTransport === transport else { throw MainChannelSwapError.unavailable }
+        pendingResize = nil
+        recordMainSessionID(transport.sessionID)
+        // Same SIGWINCH nudge as the first open: the exec'd program may read the size early.
+        Task { @MainActor [weak self, weak transport] in
+            try? await Task.sleep(for: .milliseconds(10))
+            guard let self, let transport, self.goTransport === transport else { return }
+            self.synchronizeTerminalSize(forceRedraw: true)
+        }
+    }
+
+    /// Points resume at the main session that replaced the saved one.
+    private func recordMainSessionID(_ id: UInt64?) {
+        guard var credentials = savedCredentials, credentials.sessionID != id else { return }
+        credentials.sessionID = id
+        persist(credentials, reason: "main session swap")
     }
 
     /// Run after either opening a new PTY or attaching an existing one.
@@ -1453,7 +1634,7 @@ final class TrzszSession: TerminalSession {
         )
         // Save the session ID for future Attach() after app restart
         credentials.sessionID = goTransport?.sessionID
-        credentials.relay = relayCredentials
+        credentials.relayChain = relayCredentials
         credentials.transportMTU = effectiveTransportMTU ?? config.mtu
         self.savedCredentials = credentials
 
@@ -1537,6 +1718,39 @@ final class TrzszSession: TerminalSession {
         foregroundStateHoldUntil = nil
         pendingRoamBannerStateDuringHold = nil
         currentHeartbeatProbeStartedAt = nil
+        contactInDoubt = false
+        clearRoamBanner()
+    }
+
+    /// The server was heard from: the banner goes, at once unless the link
+    /// has been coming and going.
+    private func contactDidReturn() {
+        guard roamBannerState != nil else {
+            // One still held back by the foreground hold must not appear later.
+            publishRoamBannerState(nil)
+            return
+        }
+        guard let bannerClearedAt, Date().timeIntervalSince(bannerClearedAt) < Self.unsteadyWithin else {
+            clearRoamBanner()
+            return
+        }
+        guard bannerClearTask == nil else { return }
+        bannerClearTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.steadyAfter)
+            guard let self, !Task.isCancelled else { return }
+            self.clearRoamBanner()
+        }
+    }
+
+    /// There is something to show again: a clear on its way is off.
+    private func keepRoamBanner() {
+        bannerClearTask?.cancel()
+        bannerClearTask = nil
+    }
+
+    private func clearRoamBanner() {
+        keepRoamBanner()
+        if roamBannerState != nil { bannerClearedAt = Date() }
         publishRoamBannerState(nil)
     }
 
@@ -1574,10 +1788,12 @@ final class TrzszSession: TerminalSession {
 
     /// Keeps a 1 Hz counter-refresh task alive exactly while a roam banner is
     /// visible. The ticker re-renders "seconds since contact" locally from the
-    /// wall clock — no Go calls, and zero work while the session is healthy.
-    /// Health transitions themselves are pushed from Go.
+    /// wall clock, with zero work while the session is healthy. It also asks
+    /// Go for fresh health: Go pushes a recovery only for a timeout it flagged
+    /// itself, so a banner raised from an old stamp would otherwise linger.
+    /// While contact is in doubt with no banner up it runs for that alone.
     private func syncBannerRefreshTicker() {
-        guard roamBannerState != nil else {
+        guard roamBannerState != nil || contactInDoubt else {
             bannerRefreshTask?.cancel()
             bannerRefreshTask = nil
             return
@@ -1587,8 +1803,9 @@ final class TrzszSession: TerminalSession {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 guard let self, self.isRunning, !Task.isCancelled else { return }
-                guard !Ghostty.isAppBackgroundedAtomic,
-                      let banner = self.roamBannerState else { continue }
+                guard !Ghostty.isAppBackgroundedAtomic else { continue }
+                self.requestHealthRefresh()
+                guard let banner = self.roamBannerState else { continue }
                 let lastContact = self.lastPositiveHeartbeatAt
                     ?? self.lastConnectedAt
                     ?? self.connectionStartTime
@@ -1607,15 +1824,19 @@ final class TrzszSession: TerminalSession {
     private func startForegroundStateHold() {
         foregroundStateHoldTask?.cancel()
         foregroundStateHoldUntil = Date().addingTimeInterval(Self.foregroundStateHoldDuration)
+        goTransport?.holdCallbackEvents()
 
         foregroundStateHoldTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(Self.foregroundStateHoldDuration))
-            guard let self,
-                  !Task.isCancelled,
-                  self.isRunning,
-                  !Ghostty.isAppBackgroundedAtomic else { return }
+            // The gate opens only once every session's backlog has drained.
+            // Giving up here would leave health updates ignored for good.
+            while !Task.isCancelled, Ghostty.isAppBackgroundedAtomic {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard let self, !Task.isCancelled else { return }
             self.foregroundStateHoldUntil = nil
             self.isResumingFromForeground = false
+            guard self.isRunning else { return }
             if let pending = self.pendingRoamBannerStateDuringHold {
                 self.pendingRoamBannerStateDuringHold = nil
                 if self.roamBannerState != pending {
@@ -1624,6 +1845,7 @@ final class TrzszSession: TerminalSession {
                 self.syncBannerRefreshTicker()
             }
             self.goTransport?.flushBackgroundedCallbacks()
+            self.synchronizeTerminalSize(forceRedraw: true)
             self.requestHealthRefresh()
             self.updateHeartbeatTimeoutBanner()
             self.startPeriodicStateUpdates()
@@ -1631,10 +1853,35 @@ final class TrzszSession: TerminalSession {
     }
 
     private func markHeartbeatPositive() {
+        // Roaming keeps the same PTY, but the phone's layout may have changed
+        // while disconnected. Retry pending sizes even when the dimensions
+        // equal the last attempted (but failed) WindowChange.
+        synchronizeTerminalSize(forceRedraw: lastNetworkLossAt != nil)
         let now = Date()
         lastPositiveHeartbeatAt = now
         lastConnectedAt = now
         currentHeartbeatProbeStartedAt = nil
+        if contactInDoubt {
+            contactInDoubt = false
+            syncBannerRefreshTicker()
+        }
+    }
+
+    /// Nothing heard for `seconds`: tell the user, count a long one as an
+    /// outage, and keep checking.
+    private func noteSilence(seconds: Int) {
+        contactInDoubt = true
+        if seconds >= Self.contactLostAfterSeconds, lastNetworkLossAt == nil {
+            lastNetworkLossAt = Date()
+            didSignalDisconnect = false
+        }
+        if seconds >= Self.bannerAfterSeconds {
+            currentHeartbeatProbeStartedAt = nil
+            keepRoamBanner()
+            publishRoamBannerState(.timeout(secondsSinceContact: seconds))
+        } else {
+            syncBannerRefreshTicker()
+        }
     }
 
     private func requestHealthRefresh() {
@@ -1690,11 +1937,10 @@ final class TrzszSession: TerminalSession {
                 guard let self = self, self.isRunning else { return }
                 guard !Ghostty.isAppBackgroundedAtomic, !self.isResumingFromForeground else { return }
                 Self.logger.info("Network connectivity restored for Trzsz session")
-                self.lastNetworkLossAt = nil
-                self.didSignalDisconnect = false
-                self.publishRoamBannerState(nil)
+                // A path is not contact: the banner stays until the server
+                // answers, which this refresh or Go's recovery reports.
+                // `TSSHTransportWaker` has the transport check its path.
                 self.requestHealthRefresh()
-                // Let transport handle reconnection; no forced reconnect on idle.
             }
             .store(in: &networkChangeCancellables)
 
@@ -1708,7 +1954,6 @@ final class TrzszSession: TerminalSession {
                 if self.state.isConnected, !Ghostty.isAppBackgroundedAtomic, !self.isForegroundStateHeld {
                     self.state = .roaming(previousNetwork: "network change")
                 }
-                // Let transport handle reconnection; no forced reconnect on idle.
             }
             .store(in: &networkChangeCancellables)
     }
@@ -1717,8 +1962,6 @@ final class TrzszSession: TerminalSession {
         networkChangeCancellables.forEach { $0.cancel() }
         networkChangeCancellables.removeAll()
     }
-
-    // No forced recovery on connectivity events; transport handles reconnection internally.
 
     private func handleTransportDisconnect(reason: ReconnectionManager.DisconnectReason, error: Error) {
         guard !didSignalDisconnect, !userInitiatedDisconnect else { return }
@@ -1731,6 +1974,7 @@ final class TrzszSession: TerminalSession {
         // The periodic tick (after the gate drops) will recompute banner state
         // from the current transport health.
         if !Ghostty.isAppBackgroundedAtomic {
+            keepRoamBanner()
             publishRoamBannerState(.connectionLost(reason: reason.description))
         }
 
@@ -1745,23 +1989,63 @@ final class TrzszSession: TerminalSession {
 
     /// Sends input data to the session
     func sendInput(_ data: Data) {
-        guard isRunning else {
-            Self.logger.warning("sendInput ignored: isRunning=false")
+        directInput.send(data)
+    }
+
+    // MARK: - Typing prediction
+
+    /// The link is slow enough that typing prediction should judge typed
+    /// input by the heartbeat (`TSSHPredictionReceipts`) rather than by
+    /// timing. KCP only: over QUIC the heartbeat has a stream of its own.
+    private(set) var predictsByHeartbeat = false
+    private var predictionLinkReadAt: ContinuousClock.Instant?
+    private static let heartbeatAboveMs: Int64 = 400
+    private static let timingBelowMs: Int64 = 250
+
+    /// Typing goes on over this session: keep `predictsByHeartbeat` current.
+    func refreshPredictionLink() {
+        guard let goTransport, goTransport.mode == .kcp, let ref = goTransport.activeTransportRef else {
+            predictsByHeartbeat = false
             return
         }
-
-        // Apply OpenSSH-style escape-character filtering (~. ~? ~# ~I ~~).
-        // Unknown and unsupported escapes fall through as literal bytes. Bracketed
-        // paste content bypasses escape detection so pasted `~.` never disconnects.
-        let filtered = escapeFilter.filter(data)
-        guard !filtered.isEmpty else { return }
-
-        guard goTransport != nil else {
-            Self.logger.warning("sendInput ignored: goTransport is nil")
-            return
+        guard predictionLinkReadAt.map({ $0.duration(to: .now) >= .seconds(1) }) ?? true else { return }
+        predictionLinkReadAt = .now
+        Task { [weak self] in
+            guard let stats = await TSSHCallGate.shared.transportStats(ref) else { return }
+            guard let self, self.goTransport?.activeTransportRef == ref else { return }
+            if stats.srttMs >= Self.heartbeatAboveMs {
+                self.predictsByHeartbeat = true
+            } else if stats.srttMs <= Self.timingBelowMs {
+                self.predictsByHeartbeat = false
+            }
         }
+    }
 
-        transportSend(filtered)
+    /// Calls back once all input this session was given so far has been
+    /// written to the transport.
+    func whenInputIsWritten(_ done: @escaping @Sendable () -> Void) {
+        goTransport?.whenSent(done)
+    }
+
+    /// When the newest answered heartbeat was sent (CLOCK_UPTIME_RAW).
+    func lastAnsweredHeartbeat() async -> UInt64? {
+        guard let ref = goTransport?.activeTransportRef else { return nil }
+        let sentMs = await TSSHCallGate.shared.lastActiveTimeMs(ref)
+        guard sentMs > 0 else { return nil }
+        let age = max(0, Int64(Date().timeIntervalSince1970 * 1000) - sentMs)
+        let now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+        return now - min(UInt64(age) * 1_000_000, now)
+    }
+
+    /// Returns a `@Sendable` sink that runs `SSHEscapeFilter` and hands bytes
+    /// straight to `TrzszGoTransport`'s FIFO send pipeline without hopping
+    /// through `@MainActor`. Used by `TerminalResponsePipeline` for
+    /// Ghostty-encoded keys, terminal query replies, and tmux -CC gateways.
+    nonisolated func makeNonisolatedInputSink() -> @Sendable (Data) -> Void {
+        let input = directInput
+        return { data in
+            input.send(data)
+        }
     }
 
     /// Sets the terminal size
@@ -1773,14 +2057,18 @@ final class TrzszSession: TerminalSession {
             return
         }
 
-        if let last = lastSentResize,
-           last.rows == size.rows,
-           last.cols == size.cols {
-            return
-        }
-
         sendResize(width: size.cols, height: size.rows)
-        lastSentResize = size
+    }
+
+    private func synchronizeTerminalSize(forceRedraw: Bool) {
+        guard isRunning, !isResumingFromForeground, !Ghostty.isAppBackgroundedAtomic,
+              let transport = goTransport else { return }
+        let size = pty.windowSize
+        if forceRedraw, let terminalId {
+            TerminalBellSuppressor.suppress(terminalId, for: TerminalBellSuppressor.forcedRedraw)
+            TerminalBellSuppressor.suppressRebuild(terminalId)
+        }
+        transport.resize(cols: Int(size.cols), rows: Int(size.rows), forceRedraw: forceRedraw)
     }
 
     /// Sends a resize command to the server
@@ -1896,8 +2184,13 @@ final class TrzszSession: TerminalSession {
 
         trzszPortForwardManager?.stopAllForwards()
         trzszPortForwardManager = nil
+        adHocTrzszPortForwardManager?.stopAllForwards()
+        adHocTrzszPortForwardManager = nil
 
+        agentApprovalTask?.cancel()
+        agentApprovalTask = nil
         agentManager = nil
+        agentBridge?.close()
         agentBridge = nil
 
         // Tear down GPG stream-local forward before the transport
@@ -2005,8 +2298,7 @@ final class TrzszSession: TerminalSession {
     private func startAskpassForwarding(transport: TrzszGoTransport, transportRef: TSSHTransportRef) {
         stopAskpassForwarding()
         let server = RemoteAskpassServer(
-            remoteHost: config.sshConfig.host,
-            remoteUser: config.sshConfig.username,
+            config: config.sshConfig,
             sessionName: config.displayName,
             onRequest: { [weak self] request in
                 guard let handler = self?.onAskpassRequest else { return request.completion(nil) }
@@ -2066,13 +2358,7 @@ extension TrzszSession: TrzszGoTransportDelegate {
         }
 
         if isTimeout {
-            currentHeartbeatProbeStartedAt = nil
-            if lastNetworkLossAt == nil {
-                lastNetworkLossAt = Date()
-                didSignalDisconnect = false
-            }
-            let seconds = max(1, transport.activitySnapshot?.secondsSinceActivity ?? 3)
-            publishRoamBannerState(.timeout(secondsSinceContact: seconds))
+            noteSilence(seconds: transport.secondsSinceLastActivity)
         } else {
             if lastNetworkLossAt != nil || roamBannerState != nil {
                 Self.logger.info("tssh heartbeat recovered, clearing roam banner")
@@ -2080,7 +2366,7 @@ extension TrzszSession: TrzszGoTransportDelegate {
             markHeartbeatPositive()
             lastNetworkLossAt = nil
             didSignalDisconnect = false
-            publishRoamBannerState(nil)
+            contactDidReturn()
         }
     }
 
@@ -2094,13 +2380,8 @@ extension TrzszSession: TrzszGoTransportDelegate {
             return
         }
 
-        if snapshot.isTimeout && snapshot.secondsSinceActivity > 3 {
-            currentHeartbeatProbeStartedAt = nil
-            if lastNetworkLossAt == nil {
-                lastNetworkLossAt = Date()
-                didSignalDisconnect = false
-            }
-            publishRoamBannerState(.timeout(secondsSinceContact: snapshot.secondsSinceActivity))
+        if snapshot.isTimeout {
+            noteSilence(seconds: snapshot.secondsSinceActivity)
         } else {
             if lastNetworkLossAt != nil || roamBannerState != nil {
                 Self.logger.info("tssh health refreshed, clearing roam banner")
@@ -2108,28 +2389,22 @@ extension TrzszSession: TrzszGoTransportDelegate {
             markHeartbeatPositive()
             lastNetworkLossAt = nil
             didSignalDisconnect = false
-            publishRoamBannerState(nil)
+            contactDidReturn()
         }
     }
 
     func transport(_ transport: TrzszGoTransport, didChangeState transportState: TrzszGoTransport.State) {
-        guard !Ghostty.isAppBackgroundedAtomic, !isResumingFromForeground else { return }
+        guard transport === goTransport,
+              !Ghostty.isAppBackgroundedAtomic, !isResumingFromForeground else { return }
 
         switch transportState {
         case .connected:
-            if !isRunning {
-                // Initial connection
-                markHeartbeatPositive()
-                state = .running(latencyMs: nil)
-            } else if let terminalId {
-                // A roam reconnect recovered. No resize goes out, but tsshd
-                // replays what it buffered while we were away — bells in
-                // that backlog are stale, and so is any agent state read
-                // off the replay.
-                TerminalBellSuppressor.suppress(
-                    terminalId, for: TerminalBellSuppressor.forcedRedraw)
-                TerminalBellSuppressor.suppressRebuild(terminalId)
-            }
+            // Transport authentication finishes before the PTY is opened or
+            // attached. Publishing .running here releases the restore gate too
+            // early and can apply the alternate-screen trailer twice. The
+            // open/attach path publishes .running once the session is ready.
+            guard isRunning else { return }
+            synchronizeTerminalSize(forceRedraw: true)
 
         case .disconnected:
             // Don't end session on disconnect - Go transport handles reconnection internally
@@ -2159,6 +2434,7 @@ extension TrzszSession: TrzszGoTransportDelegate {
             }
             if !Ghostty.isAppBackgroundedAtomic {
                 let seconds = goTransport?.secondsSinceLastActivity ?? 0
+                keepRoamBanner()
                 publishRoamBannerState(.reconnecting(attempt: 1, secondsSinceContact: seconds))
             }
         }
@@ -2177,7 +2453,7 @@ extension TrzszSession: TrzszGoTransportDelegate {
         if lastNetworkLossAt != nil || roamBannerState != nil {
             lastNetworkLossAt = nil
             didSignalDisconnect = false
-            publishRoamBannerState(nil)
+            contactDidReturn()
         }
     }
 
@@ -2213,7 +2489,12 @@ extension TrzszSession: TrzszGoTransportDelegate {
         // A lossy server-side OUTPUT discard: forward to whoever owns this session
         // (a tmux -CC gateway TerminalView), which triggers a full surface reset +
         // recapture. Pure signal — the controller owns debounce + recovery.
-        onOutputDiscarded?(lines, bytes)
+        if let onOutputDiscarded {
+            onOutputDiscarded(lines, bytes)
+        } else {
+            // The screen is missing output: have the program draw it again.
+            synchronizeTerminalSize(forceRedraw: true)
+        }
     }
 }
 
@@ -2452,8 +2733,8 @@ extension TrzszSession {
         try Task.checkCancellation()
 
         var credentials = payload.credentials
-        relayCredentials = credentials.relay
-        effectiveTransportMTU = credentials.transportMTU ?? credentials.relay?.targetMTU
+        relayCredentials = credentials.relayChain
+        effectiveTransportMTU = credentials.transportMTU ?? credentials.relayChain.last?.targetMTU
         guard let savedSessionID = credentials.sessionID else {
             throw TrzszTransferError.noSessionID
         }
@@ -2548,3 +2829,139 @@ extension TrzszSession {
 // MARK: - Auth banner card
 
 extension TrzszSession: SSHAuthBannerCardProviding {}
+
+// MARK: - AdHocForwardingProviding
+
+extension TrzszSession: AdHocForwardingProviding {
+    func tunnelDial() -> SOCKS5ProxyServer.Dial? {
+        goTransport?.activeTransportRef.map { TSSHStreamChannel.dial(on: $0) }
+    }
+}
+
+/// Lock-protected input path for `TrzszSession`, mirroring `CitadelSSHSession`'s
+/// `DirectInputState`. Serializes `SSHEscapeFilter` and hands filtered bytes
+/// straight to `TrzszGoTransport`'s FIFO send pipeline without hopping through
+/// `@MainActor`.
+private nonisolated final class TrzszDirectInputState: @unchecked Sendable {
+    private static let logger = Logger(
+        subsystem: "com.kk2.rootshell",
+        category: "TrzszSession"
+    )
+
+    private enum EscapeEffect: Sendable {
+        case notRunning
+        case noTransport
+        case echo(String)
+        case disconnect
+        case showConnectionInfo
+        case listForwards
+    }
+
+    private final class EffectCollector {
+        var effects: [EscapeEffect] = []
+    }
+
+    private struct State {
+        var isRunning = false
+        var transport: TrzszGoTransport?
+        let escapeFilter = SSHEscapeFilter()
+        let collector = EffectCollector()
+
+        init() {
+            let collector = self.collector
+            escapeFilter.onEcho = { text in collector.effects.append(.echo(text)) }
+            escapeFilter.onDisconnect = { collector.effects.append(.disconnect) }
+            escapeFilter.onShowConnectionInfo = { collector.effects.append(.showConnectionInfo) }
+            escapeFilter.onListForwards = { collector.effects.append(.listForwards) }
+        }
+    }
+
+    private struct Handlers: Sendable {
+        var onEcho: (@MainActor @Sendable (String) -> Void)?
+        var onDisconnect: (@MainActor @Sendable () -> Void)?
+        var onShowConnectionInfo: (@MainActor @Sendable () -> Void)?
+        var onListForwards: (@MainActor @Sendable () -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let handlers = OSAllocatedUnfairLock(initialState: Handlers())
+
+    func configureHandlers(
+        onEcho: @escaping @MainActor @Sendable (String) -> Void,
+        onDisconnect: @escaping @MainActor @Sendable () -> Void,
+        onShowConnectionInfo: @escaping @MainActor @Sendable () -> Void,
+        onListForwards: @escaping @MainActor @Sendable () -> Void
+    ) {
+        handlers.withLock {
+            $0.onEcho = onEcho
+            $0.onDisconnect = onDisconnect
+            $0.onShowConnectionInfo = onShowConnectionInfo
+            $0.onListForwards = onListForwards
+        }
+    }
+
+    func setRunning(_ running: Bool) {
+        state.withLock { $0.isRunning = running }
+    }
+
+    func setTransport(_ transport: TrzszGoTransport?) {
+        state.withLock { $0.transport = transport }
+    }
+
+    func resetEscapeFilter() {
+        state.withLock { $0.escapeFilter.reset() }
+    }
+
+    func send(_ data: Data) {
+        let effects: [EscapeEffect] = state.withLock { s in
+            guard s.isRunning else {
+                return [.notRunning]
+            }
+            s.collector.effects.removeAll(keepingCapacity: true)
+            let filtered = s.escapeFilter.filter(data)
+            let collected = s.collector.effects
+            s.collector.effects.removeAll(keepingCapacity: true)
+            if !filtered.isEmpty {
+                guard let transport = s.transport else {
+                    return collected + [.noTransport]
+                }
+                transport.send(filtered)
+            }
+            return collected
+        }
+
+        guard !effects.isEmpty else { return }
+        var uiEffects: [EscapeEffect] = []
+        for effect in effects {
+            switch effect {
+            case .notRunning:
+                Self.logger.warning("sendInput ignored: isRunning=false")
+            case .noTransport:
+                Self.logger.warning("sendInput ignored: goTransport is nil")
+            case .echo, .disconnect, .showConnectionInfo, .listForwards:
+                uiEffects.append(effect)
+            }
+        }
+        guard !uiEffects.isEmpty else { return }
+        let currentHandlers = handlers.withLock { $0 }
+        let orderedEffects = uiEffects
+        // Deliver all effects from one escape command in order on a single
+        // MainActor turn so echoes precede disconnect/info/forward output.
+        Task { @MainActor in
+            for effect in orderedEffects {
+                switch effect {
+                case .echo(let text):
+                    currentHandlers.onEcho?(text)
+                case .disconnect:
+                    currentHandlers.onDisconnect?()
+                case .showConnectionInfo:
+                    currentHandlers.onShowConnectionInfo?()
+                case .listForwards:
+                    currentHandlers.onListForwards?()
+                case .notRunning, .noTransport:
+                    break
+                }
+            }
+        }
+    }
+}

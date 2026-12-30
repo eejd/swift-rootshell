@@ -100,7 +100,8 @@ enum WebSearchParser {
         output += "\n---\n\n"
 
         // Main content
-        let remainingChars = maxChars - output.count - 500 // Reserve space for links
+        // Reserve space for links; a huge header can leave nothing for the body.
+        let remainingChars = max(0, maxChars - output.count - 500)
         let mainText: String
         if content.mainText.count > remainingChars {
             mainText = truncateAtSentence(content.mainText, maxChars: remainingChars)
@@ -142,6 +143,9 @@ enum WebSearchParser {
     /// Format an error for LLM output
     static func formatError(_ error: WebBrowserError) -> String {
         switch error {
+        case .invalidMaxResults:
+            return "Error: \(error.localizedDescription)"
+
         case .timeout(let url):
             return "Error: The page at \(url.host ?? url.absoluteString) took too long to load (timeout after 15 seconds). The site may be slow or unresponsive."
 

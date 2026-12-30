@@ -29,6 +29,7 @@ final class ConfigOverlayManager {
         let rawValues: [String]
         let file: URL
         let line: Int
+        var hasIncludedValues = false
     }
 
     private(set) var status: Status = .notFound
@@ -113,10 +114,11 @@ final class ConfigOverlayManager {
         if let external = ConfigOverlayLocation.externalURL(bookmark: bookmark, path: path) {
             activeURL = external.url
             isExternal = true
+            // A bookmark can only be made while the scope is held.
+            if external.url.startAccessingSecurityScopedResource() { securityScopeActive = true }
             if external.isStale, let fresh = ConfigOverlayLocation.makeBookmark(for: external.url) {
                 store.set(Settings.System.configOverlayBookmark, fresh)
             }
-            if external.url.startAccessingSecurityScopedResource() { securityScopeActive = true }
         } else {
             activeURL = ConfigOverlayLocation.canonicalURL
             isExternal = false
@@ -131,6 +133,9 @@ final class ConfigOverlayManager {
     }
 
     func setExternalFile(_ url: URL) {
+        // Picker URLs are security-scoped; bookmarkData fails until access starts.
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         if ConfigOverlayLocation.supportsDirectExternalPath {
             store.set(Settings.System.configOverlayExternalPath, url.path)
             store.reset(Settings.System.configOverlayBookmark)
@@ -218,6 +223,24 @@ final class ConfigOverlayManager {
             // The current spelling wins regardless of file order, including reset.
             if let current = SettingsRegistry.legacyConfigKeyAliases[configKey], grouped[current] != nil { continue }
             guard let item = grouped[configKey] else { continue }
+            if configKey == "key-remap" {
+                let swap = Settings.Keyboard.swapCommandOption
+                // An explicit rootshell setting wins regardless of file order.
+                if grouped["swap-command-option"] != nil { continue }
+                let reset = item.values == [""]
+                guard reset || CommandOptionSwap.matchesGhosttyRemaps(item.values) else {
+                    diags.append(ConfigOverlayDiagnostic(severity: .warning, file: item.entry.sourceFile,
+                        line: item.entry.lineNumber, key: configKey,
+                        message: String(localized: "Only a pair of key-remap entries swapping Command and Option is supported.")))
+                    continue
+                }
+                values[swap.name] = .bool(!reset)
+                let included = loaded.entries.contains { $0.key == configKey && $0.sourceFile != activeURL }
+                bound[swap.name] = BoundEntry(key: swap.name, configKey: configKey, rawValues: item.values,
+                                             file: item.entry.sourceFile, line: item.entry.lineNumber,
+                                             hasIncludedValues: included)
+                continue
+            }
             guard let def = registry.definition(forConfigKey: configKey) else {
                 diags.append(ConfigOverlayDiagnostic(severity: .info, file: item.entry.sourceFile, line: item.entry.lineNumber, key: configKey,
                                                      message: String(localized: "Unknown key \(configKey)", comment: "Config overlay note")))
@@ -295,9 +318,19 @@ final class ConfigOverlayManager {
         let affected = change.keys.filter { boundEntries[$0] != nil }
         guard !affected.isEmpty else { return }
         var document = loadDocument()
+        var addedOverride = false
         for key in affected {
             guard let entry = boundEntries[key], let def = registry.definition(for: key) else { continue }
-            if let value = store.codableValue(key), let lines = ConfigOverlayCodec.encode(value, for: def) {
+            if entry.configKey == "key-remap", case .bool(let enabled)? = store.codableValue(key) {
+                if entry.hasIncludedValues {
+                    // At least one line came from an include. Keep it intact
+                    // and override it with the higher-priority scalar here.
+                    document?.set(configKey: "swap-command-option", values: [enabled ? "true" : "false"])
+                    addedOverride = true
+                } else {
+                    document?.set(configKey: entry.configKey, values: enabled ? ["super=alt", "alt=super"] : [""])
+                }
+            } else if let value = store.codableValue(key), let lines = ConfigOverlayCodec.encode(value, for: def) {
                 document?.set(configKey: entry.configKey, values: lines)
             } else {
                 document?.commentOut(configKey: entry.configKey)
@@ -305,6 +338,7 @@ final class ConfigOverlayManager {
         }
         guard let document else { return }
         writeDocument(document)
+        if addedOverride { reload() }
     }
 
     /// Add the key's current value to the file (pinning it here).

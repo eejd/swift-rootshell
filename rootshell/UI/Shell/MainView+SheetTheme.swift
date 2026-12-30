@@ -27,6 +27,31 @@ struct SheetThemeColors: Equatable {
     let rowBackground: Color
     /// Accent color derived from the terminal theme (cursor/palette), propagated to sub-sheets
     let accentColor: Color?
+    /// The terminal theme these colours came from, for content that follows its palette.
+    let terminal: ThemeManager.ThemeInfo.ThemeColors?
+    let labels: ThemeContrast.Labels?
+    let rowLabels: ThemeContrast.Labels?
+    let rowAccent: Color?
+
+    @MainActor
+    init(background: Color, rowBackground: Color, accentColor: Color?,
+         terminal: ThemeManager.ThemeInfo.ThemeColors? = nil) {
+        self.background = background
+        self.rowBackground = rowBackground
+        self.terminal = terminal
+        guard PaletteManager.shared.improveTextContrast else {
+            self.accentColor = accentColor
+            rowAccent = accentColor
+            labels = nil
+            rowLabels = nil
+            return
+        }
+        let row = rowBackground.composited(over: background)
+        labels = ThemeContrast.Labels(on: background)
+        rowLabels = ThemeContrast.Labels(on: row)
+        self.accentColor = accentColor.map { ThemeContrast.ink($0, on: background) }
+        rowAccent = accentColor.map { ThemeContrast.ink($0, on: row) }
+    }
 }
 
 private struct SheetThemeColorsKey: EnvironmentKey {
@@ -51,13 +76,16 @@ extension MainView {
             return nil
         }
         let overrides = effectiveThemeName.map { themeUIOverridesManager.overrides(for: $0) } ?? .empty
-        return overrides.sheetAccent.flatMap { Color(hex: $0) } ?? derived.sheetAccent
+        let background = overrides.sheetBackground.flatMap { Color(hex: $0) } ?? derived.sheetBackground
+        let tint = overrides.sheetAccent.flatMap { Color(hex: $0) } ?? derived.sheetAccent
+        return tint.map { ThemeContrast.ink($0, on: background) }
     }
 
     var sheetColorSchemeForSheets: ColorScheme? {
         guard themedUIEnabled, let themeColors = effectiveThemeColors else { return nil }
-        guard let base = Color(hex: themeColors.background) else { return nil }
-        return base.isLight ? .light : .dark
+        if PaletteManager.shared.improveTextContrast { return resolvedSheetTheme().colorScheme }
+        guard let surface = EffectiveSurface.resolve(backgroundHex: themeColors.background) else { return nil }
+        return surface.isLight ? .light : .dark
     }
 
     /// Resolve all three sheet-styling properties once per body evaluation.
@@ -68,20 +96,35 @@ extension MainView {
     /// resolution, threaded through the modifier chain via
     /// `ResolvedSheetTheme`.
     func resolvedSheetTheme() -> ResolvedSheetTheme {
-        guard themedUIEnabled,
-              let themeColors = effectiveThemeColors,
+        guard themedUIEnabled else { return .none }
+        return .resolve(themeColors: effectiveThemeColors, themeName: effectiveThemeName)
+    }
+}
+
+extension ResolvedSheetTheme {
+    /// Sheet styling derived from a terminal theme and its per-theme UI
+    /// overrides; `.none` when the theme has no usable colors.
+    @MainActor
+    static func resolve(
+        themeColors: ThemeManager.ThemeInfo.ThemeColors?,
+        themeName: String?
+    ) -> ResolvedSheetTheme {
+        guard let themeColors,
               let derived = ThemeUIColorDerivation.derive(from: themeColors) else {
             return .none
         }
-        let overrides = effectiveThemeName.map { themeUIOverridesManager.overrides(for: $0) } ?? .empty
+        let overrides = themeName.map { ThemeUIOverridesManager.shared.overrides(for: $0) } ?? .empty
         let bg = overrides.sheetBackground.flatMap { Color(hex: $0) } ?? derived.sheetBackground
         let rowBase = overrides.sheetRowBackground.flatMap { Color(hex: $0) } ?? derived.sheetRowBackground
         let row = rowBase.opacity(0.92)
         let accent = overrides.sheetAccent.flatMap { Color(hex: $0) } ?? derived.sheetAccent
+        let surface = EffectiveSurface.resolve(backgroundHex: themeColors.background)
+        let sheet = SheetThemeColors(background: bg, rowBackground: row, accentColor: accent, terminal: themeColors)
         return ResolvedSheetTheme(
-            themeColors: SheetThemeColors(background: bg, rowBackground: row, accentColor: accent),
-            accentColor: accent,
-            colorScheme: derived.isLight ? .light : .dark
+            themeColors: sheet,
+            accentColor: sheet.accentColor,
+            colorScheme: sheet.labels?.scheme ?? (derived.isLight ? .light : .dark),
+            translucentBackground: surface?.translucentFill(showing: bg)
         )
     }
 }

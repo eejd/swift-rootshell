@@ -40,6 +40,12 @@ extension LocalShellSession {
         let arrowDesc = String(localized: "Navigate command history", comment: "Help: Up/Down description")
         let footer = String(localized: "For command-specific help, try: <command> --help or <command> -h", comment: "Help: footer tip")
         let vimDesc = String(localized: "Full-featured text editor", comment: "Help: vim description")
+        #if os(iOS) && !targetEnvironment(macCatalyst)
+        let nvimDesc = String(localized: "Neovim text editor with Lua support", comment: "Help: nvim description")
+        let nvimEntry = NeovimCommand.available ? "\n  nvim      - \(nvimDesc)" : ""
+        #else
+        let nvimEntry = ""
+        #endif
         let hxDesc = String(localized: "Helix modal text editor", comment: "Help: hx (Helix) description")
         let rfDesc = String(localized: "TUI file browser (miller columns)", comment: "Help: rf description")
         let devToolsHeader = String(localized: "Developer Tools:", comment: "Help: developer tools section header")
@@ -47,6 +53,17 @@ extension LocalShellSession {
         let jqDesc = String(localized: "JSON processor", comment: "Help: jq description")
         let gitDesc = String(localized: "Git operations (libgit2)", comment: "Help: git description")
         let rgDesc = String(localized: "Fast regex search (ripgrep)", comment: "Help: rg description")
+        #if canImport(Merry) && !CHINA_BUILD
+        let merryDesc = String(localized: "Launch the Merry coding agent", comment: "Help: merry description")
+        let merryEntry = "\n  merry     - \(merryDesc)"
+        #else
+        let merryEntry = ""
+        #endif
+        #if ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+        let toolsEntry = "\n  toolchain - Manage developer tools (toolchain available)"
+        #else
+        let toolsEntry = ""
+        #endif
         // say command disabled - crashes app (ios_system AVSpeechSynthesizer issue)
         #if CHINA_BUILD
         let vpnEntry = ""
@@ -62,7 +79,7 @@ extension LocalShellSession {
   chmod, chown, chflags, readlink
 
 \(textEditorsHeader)
-  vim, vi   - \(vimDesc)
+  vim, vi   - \(vimDesc)\(nvimEntry)
   hx        - \(hxDesc)
   rf        - \(rfDesc)
 
@@ -73,7 +90,7 @@ extension LocalShellSession {
   tar, cpio, unzip, bsdcat, gzip, gunzip, compress, uncompress, xz, unxz, xzcat
 
 \(networkHeader)
-  curl, ssh, scp, sftp, ssh-copy-id, mosh, roam, tssh, trzsz, croc,
+  curl, ssh, scp, sftp, ssh-copy-id, mosh, roam, tssh, trzsz, croc, rex cp,
   ping, ping6, mtr, mtr6, traceroute, traceroute6,
   nc, dig, host, nslookup, whois, ifconfig, wol,
   bssid, whatismyip, whatismyip4, whatismyip6\(vpnEntry)
@@ -82,7 +99,7 @@ extension LocalShellSession {
   git       - \(gitDesc)
   bat       - \(batDesc)
   jq        - \(jqDesc)
-  rg        - \(rgDesc)
+  rg        - \(rgDesc)\(toolsEntry)\(merryEntry)
 
 \(mediaHeader)
   imgcat    - \(imgcatDesc)
@@ -210,9 +227,23 @@ Use this after editing the file from a local shell or through a symlink in your 
         let examplesHeader = String(localized: "Examples:", comment: "Command help: examples section header")
 
         let helpText = """
-usage: ssh [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--herdr|--zmx] [--path] [-o option] destination [command]
+usage: ssh [-246AaGnNqTtv] [-p port] [-l user] [-i identity] [-J jump,...]
+           [-L spec] [-R spec] [-D [bind:]port] [-o option] [--] destination [command ...]
+       ssh -V | -Q query
 
 \(optionsHeader)
+  -4 / -6       Use IPv4 or IPv6 for a direct connection
+  -C            Request compression (currently falls back to uncompressed)
+  -V            Show the rootshell version
+  -Q help       List supported capability queries
+  -G            Print parsed connection settings without connecting
+  -q / -v       Suppress progress or print connection details (up to -vvv)
+  -t / -T       Request or disable a pseudo-terminal
+  -n            Send EOF instead of reading input for a remote command
+  -N            Forward ports without a shell (Ctrl-C to stop)
+  -L / -R       Forward [bind:]port:host:hostport locally or remotely
+  -D            Start a local SOCKS proxy on [bind:]port
+  -a            Disable agent forwarding
   -p port       \(String(localized: "Connect to this port (default: 22)", comment: "SSH help: -p option"))
   -l user       \(String(localized: "Log in as this user", comment: "SSH help: -l option"))
   -i identity   \(String(localized: "Use this key (matches saved key names)", comment: "SSH help: -i option"))
@@ -223,9 +254,12 @@ usage: ssh [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--he
   --herdr       \(String(localized: "Auto-start herdr on the remote host", comment: "SSH help: --herdr option"))
   --zmx         \(String(localized: "Auto-start zmx on the remote host", comment: "SSH help: --zmx option"))
   --path        \(String(localized: "Prepend Rootshell's PATH wrapper for remote exec commands", comment: "SSH help: --path option"))
-  -o option     \(String(localized: "Set SSH option (Port, User, ProxyJump, IdentityFile)", comment: "SSH help: -o option"))
+  -o option     Use Name=value or "Name value". Supported options include
+                HostName, Port, User, ProxyJump, IdentityFile, BatchMode,
+                ForwardAgent, RequestTTY, RemoteCommand and StdinNull
 
 \(destHeader)
+  ssh://[user@]host[:port]
   [user@]host[:port]    \(String(localized: "Standard format", comment: "SSH help: standard destination format"))
   [IPv6]:port           \(String(localized: "IPv6 with port", comment: "SSH help: IPv6 destination format"))
   command               \(String(localized: "Execute command on remote host instead of interactive shell", comment: "SSH help: remote command description"))
@@ -246,6 +280,8 @@ usage: ssh [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--he
   \(hssConfigure)
 
 \(examplesHeader)
+  ssh -G -o "User ops" alias
+  ssh -ND1080 user@host
   ssh user@host.example.com
   ssh -p 2222 admin@server
   ssh -i mykey user@host
@@ -287,23 +323,30 @@ usage: ssh [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--he
         let examplesHeader = String(localized: "Examples:", comment: "Command help: examples section header")
 
         let helpText = """
-usage: scp [-prqvC] [-P port] [-i identity] [-J jump_host] [-o option]
-           [-l limit] source ... target
+usage: scp [-246BprqsvV] [-P port] [-i identity] [-J jump_host] [-o option]
+           [-l limit] [-X option] [--] source ... target
 
 \(optionsHeader)
+  -4 / -6     Use IPv4 or IPv6 for a direct connection
+  -C          Request compression (currently falls back to uncompressed)
+  -V          Show the rootshell version
+  -B          Batch mode (disable interactive prompts)
+  -s          Use SFTP (default)
   -r          \(String(localized: "Recursively copy directories", comment: "SCP help: -r option"))
   -p          \(String(localized: "Preserve modification times and permissions", comment: "SCP help: -p option"))
   -q          \(String(localized: "Quiet mode (no progress)", comment: "SCP help: -q option"))
   -v          \(String(localized: "Verbose mode", comment: "SCP help: -v option"))
-  -C          \(String(localized: "Enable compression", comment: "SCP help: -C option"))
+  -X option   Set SFTP buffer=bytes (up to 256K) or nrequests=1..64
   -P port     \(String(localized: "Remote port (default: 22)", comment: "SCP help: -P option"))
   -i file     \(String(localized: "Identity file (matches saved key names)", comment: "SCP help: -i option"))
   -J host     \(String(localized: "Jump host (ProxyJump)", comment: "SCP help: -J option"))
   -o option   \(String(localized: "SSH option (Port, User, ProxyJump, IdentityFile)", comment: "SCP help: -o option"))
-  -l limit    \(String(localized: "Bandwidth limit in KB/s", comment: "SCP help: -l option"))
+  -l limit    \(String(localized: "Bandwidth limit in Kbit/s", comment: "SCP help: -l option"))
 
 \(fileSpecHeader)
   /local/path           \(String(localized: "Local file or directory", comment: "SCP help: local path"))
+  scp://[user@]host[:port]/path  Use // for an absolute path
+  user@[IPv6]:path
   user@host:path        \(String(localized: "Remote file or directory", comment: "SCP help: remote path"))
   host:path             \(String(localized: "Remote (uses current username)", comment: "SCP help: remote path no user"))
   'user@host:*.txt'     \(String(localized: "Remote with wildcard (quote to prevent local expansion)", comment: "SCP help: remote wildcard"))
@@ -404,11 +447,12 @@ usage: sftp [-P port] [-i identity] [-J jump_host] [-o option] [user@]host
         let examplesHeader = String(localized: "Examples:", comment: "Command help: examples section header")
 
         let helpText = """
-usage: roam [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--herdr|--zmx] [--predict mode] [--predict-overwrite] destination
-       mosh [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--herdr|--zmx] [--predict mode] [--predict-overwrite] destination
+usage: roam [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--herdr|--zmx] [--port N[:N]] [--predict mode] [--predict-overwrite] destination
+       mosh [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--herdr|--zmx] [--port N[:N]] [--predict mode] [--predict-overwrite] destination
 
 \(optionsHeader)
-  -p port         \(String(localized: "Connect to this port (default: 22)", comment: "Mosh help: -p option"))
+  -p port         \(String(localized: "SSH port (default: 22)", comment: "Mosh help: -p option"))
+  --port N[:N]    \(String(localized: "Mosh UDP port or inclusive range", comment: "Mosh help: --port option"))
   -l user         \(String(localized: "Log in as this user", comment: "Mosh help: -l option"))
   -i identity     \(String(localized: "Use this key (matches saved key names)", comment: "Mosh help: -i option"))
   -J jumphost     \(String(localized: "Connect via jump host (ProxyJump)", comment: "Mosh help: -J option"))
@@ -444,6 +488,7 @@ usage: roam [-p port] [-l user] [-i identity] [-J jumphost] [-A|-AA] [--tmux|--h
   mosh -p 2222 admin@server
   roam -i mykey user@host
   roam -AA user@host
+  mosh --port=60060:60069 user@host
   mosh --predict=adaptive user@host
   roam -J bastion user@internal
   mosh --tmux user@host

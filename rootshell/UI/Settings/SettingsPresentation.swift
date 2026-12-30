@@ -12,12 +12,13 @@ struct SettingsSplitView: View {
     var onClose: (() -> Void)? = nil
 
     @Environment(\.dismiss) var dismiss
-    @ObservedObject private var menuShortcuts = MenuShortcutState.shared
     @State private var navigationPath = NavigationPath()
     @State private var hasNavigatedToInitialDestination = false
 
     @State private var showDebugSettings = false
     @State private var searchReservedHeight: CGFloat = 88
+    @State private var isSearchPresented = false
+    @State private var searchText = ""
 
     private var showsRootSearch: Bool {
         navigationPath.isEmpty
@@ -36,7 +37,7 @@ struct SettingsSplitView: View {
                     .navigationBarTitleDisplayMode(.inline)
                     .toolbar {
                         ToolbarItem(placement: .navigationBarTrailing) {
-                            Button("Done") {
+                            PanelBarButton.close("Done") {
                                 if let onClose {
                                     onClose()
                                 } else {
@@ -45,24 +46,7 @@ struct SettingsSplitView: View {
                             }
                         }
                     }
-                    .navigationDestination(for: SettingsSection.self) { section in
-                        sectionDetail(for: section)
-                    }
-                    .navigationDestination(for: SettingsDestination.self) { destination in
-                        switch destination {
-                        case .vpn:
-                            #if !CHINA_BUILD
-                            VPNSettingsView()
-                            #else
-                            EmptyView()
-                            #endif
-                        case .touchKeyboard:
-                            settingsSearchDestinationView(for: .touchKeyboard)
-                        }
-                    }
-                    .navigationDestination(for: SettingsSearchDestination.self) { destination in
-                        settingsSearchDestinationView(for: destination)
-                    }
+                    .settingsNavigationDestinations(showDebugSettings: $showDebugSettings)
                     .onAppear {
                         handleInitialDestination()
                     }
@@ -71,62 +55,16 @@ struct SettingsSplitView: View {
             if showsRootSearch {
                 SettingsFloatingSearchChrome(
                     reservedHeight: $searchReservedHeight,
+                    isPresented: $isSearchPresented,
+                    searchText: $searchText,
                     onSelect: handleSearchSelection
                 )
             }
         }
-        .background(toggleShortcutCatcher)
-    }
-
-    /// Catches the `open_settings` shortcut (CMD-, by default) while Settings
-    /// is presented so a second press closes it — mirrors the tab sidebar's
-    /// `toggleShortcutCatcher`. The terminal has resigned first responder
-    /// behind the cover, so its UIKeyCommand can't catch the second press.
-    /// Skipped where a menu bar exists: `.openSettings` toggles both ways from
-    /// the menu item, and a duplicate shortcut would blank that item's glyph.
-    /// Single-chord bindings only (sequence bindings keep working through the
-    /// normal KeySequenceTracker path).
-    @ViewBuilder
-    private var toggleShortcutCatcher: some View {
-        if !MenuShortcutState.menuRailOwnsShortcuts,
-           let binding = KeybindManager.shared.activeBindings
-            .first(where: { $0.action == .open_settings }),
-           !binding.sequence.isSequence,
-           let shortcut = menuShortcuts.shortcuts[.open_settings] {
-            Button("") {
-                if let onClose {
-                    onClose()
-                } else {
-                    dismiss()
-                }
+        .background {
+            SettingsToggleShortcut {
+                if let onClose { onClose() } else { dismiss() }
             }
-            .keyboardShortcut(shortcut)
-            .opacity(0)
-            .accessibilityHidden(true)
-        }
-    }
-
-    @ViewBuilder
-    private func sectionDetail(for section: SettingsSection) -> some View {
-        switch section {
-        case .appearance:
-            SettingsAppearanceSection()
-        case .terminal:
-            SettingsTerminalSection()
-        case .connections:
-            SettingsConnectionsSection()
-        case .aiAssistant:
-            SettingsAISection()
-        case .general:
-            SettingsGeneralSection()
-        case .vpn:
-            #if !CHINA_BUILD
-            VPNSettingsView()
-            #else
-            EmptyView()
-            #endif
-        case .about:
-            SettingsAboutSection(externalShowDebugSettings: $showDebugSettings)
         }
     }
 
@@ -134,22 +72,42 @@ struct SettingsSplitView: View {
         guard let initialDestination, !hasNavigatedToInitialDestination else { return }
         hasNavigatedToInitialDestination = true
         DispatchQueue.main.async {
-            switch initialDestination {
-            case .vpn:
-                navigationPath.append(SettingsSection.vpn)
-            case .touchKeyboard:
-                navigationPath.append(SettingsSection.terminal)
-                navigationPath.append(SettingsSearchDestination.touchKeyboard)
-            }
+            navigationPath.push(initialDestination)
         }
     }
 
     private func handleSearchSelection(_ entry: SettingsSearchEntry) {
-        switch entry.action {
-        case .section(let section):
-            navigationPath.append(section)
-        case .destination(let destination):
-            navigationPath.append(destination)
+        navigationPath.push(entry)
+    }
+}
+
+/// Opening Settings resigns the terminal, restoring the menu's normal
+/// modifiers. Keep the terminal's physical toggle available in Settings
+/// without changing the shortcuts for text fields or other windows.
+struct SettingsToggleShortcut: View {
+    @ObservedObject private var menu = MenuShortcutState.shared
+    @Setting(Settings.Keyboard.swapCommandOption) private var swap
+    let close: () -> Void
+
+    private var shortcut: KeyboardShortcut? {
+        guard !menu.isRecordingCapture,
+              let binding = KeybindManager.shared.activeBindings.first(where: { $0.action == .open_settings }),
+              !binding.sequence.isSequence, let logical = binding.sequence.first else { return nil }
+        let physical = swap ? CommandOptionSwap.trigger(logical) : logical
+        if MenuShortcutState.menuRailOwnsShortcuts {
+            // Duplicating a menu equivalent hides its shortcut glyph.
+            guard physical != logical, !menu.swapsCommandOption else { return nil }
+        }
+        guard let key = physical.swiftUIKeyEquivalent else { return nil }
+        return KeyboardShortcut(key, modifiers: physical.swiftUIEventModifiers)
+    }
+
+    var body: some View {
+        if let shortcut {
+            Button("", action: close)
+                .keyboardShortcut(shortcut)
+                .opacity(0)
+                .accessibilityHidden(true)
         }
     }
 }
@@ -182,9 +140,11 @@ extension EnvironmentValues {
 /// Presents settings differently based on device:
 /// - iPhone: standard `.sheet()` with `SettingsView`
 /// - visionOS: standard `.sheet()` with `SettingsSplitView`
-/// - iPad/Catalyst: the shared deterministic `SidePanelOverlay` (trailing
-///   edge), the same binding-driven overlay the tab and connection sidebars
-///   use — so CMD-, toggles instantly and every dismiss animates identically.
+/// - iPad: the shared deterministic `SidePanelOverlay` (trailing edge), the
+///   same binding-driven overlay the tab and connection sidebars use — so
+///   CMD-, toggles instantly and every dismiss animates identically.
+/// - Mac: nothing here. Settings is its own window (`SettingsWindowController`),
+///   and `showSettings` never turns on.
 struct SettingsSheetModifier: ViewModifier {
     @Binding var showSettings: Bool
     var settingsDestination: SettingsDestination?
@@ -195,10 +155,10 @@ struct SettingsSheetModifier: ViewModifier {
     let accentColor: Color?
     let colorScheme: ColorScheme?
 
-    // Re-injected into the iPad/Catalyst overlay below: SidePanelOverlay hosts
+    // Re-injected into the iPad overlay below: SidePanelOverlay hosts
     // its content in a window-level UIHostingController that inherits none of
-    // MainView's environment, and cursor settings read this object
-    // (CursorEffectPreviewContainer). The sheet branches inherit it naturally.
+    // MainView's environment, so settings views that read this object would
+    // crash there. The sheet branches inherit it naturally.
     @EnvironmentObject private var ghosttyApp: Ghostty.App
 
     @Setting(Settings.Theme.themedUI) private var themedUIEnabled
@@ -212,12 +172,21 @@ struct SettingsSheetModifier: ViewModifier {
     }
 
     func body(content: Content) -> some View {
+        #if targetEnvironment(macCatalyst)
+        content
+        #else
         if isPhone {
             content
                 .sheet(isPresented: $showSettings, onDismiss: { onDismiss?() }) {
                     SettingsView(initialDestination: settingsDestination)
                         .environment(\.openHTTPCapture, openHTTPCapture)
-                        .themedSheet(themeColors: themeColors, accentColor: accentColor, colorScheme: colorScheme)
+                        .sheetPalette(themeColors, accentColor: accentColor)
+                        // Keep the theme local to Settings. A light presentation
+                        // override flashes above the tabs as iOS scales down
+                        // the presenting view in a dark window.
+                        .transformEnvironment(\.colorScheme) { scheme in
+                            if let colorScheme { scheme = colorScheme }
+                        }
                 }
         } else {
         #if os(visionOS)
@@ -228,7 +197,7 @@ struct SettingsSheetModifier: ViewModifier {
                         .themedSheet(themeColors: themeColors, accentColor: accentColor, colorScheme: colorScheme)
                 }
         #else
-            // iPad/Catalyst: the SAME deterministic, binding-driven overlay the
+            // iPad: the SAME deterministic, binding-driven overlay the
             // tab and connection sidebars use. Flipping `showSettings` animates
             // the slide-out directly (no deferred flip, no gate), so rapid
             // back-to-back CMD-, presses toggle reliably and every dismiss —
@@ -264,12 +233,14 @@ struct SettingsSheetModifier: ViewModifier {
                 }
         #endif
         }
+        #endif
     }
 }
 
 // MARK: - Settings Sidebar Panel
 
-/// Panel content hosted inside the shared `SidePanelOverlay` (iPad/Catalyst).
+#if !targetEnvironment(macCatalyst) && !os(visionOS)
+/// Panel content hosted inside the shared `SidePanelOverlay` (iPad).
 /// The overlay owns the backdrop and the slide transform; this view only
 /// supplies the panel chrome (rounded background, shadow, theming) plus the
 /// Escape catcher — mirroring `ConnectionSidebarPanelView`.
@@ -283,19 +254,6 @@ private struct SettingsSidebarPanelView: View {
     private let sidebarMaxWidth: CGFloat = 420
     private let sidebarCornerRadius: CGFloat = 20
     private let sidebarVerticalContentPadding: CGFloat = 6
-
-    @Setting(Settings.Window.hideTitleBar) private var hideWindowTitleBar
-
-    /// With the title bar hidden the OS may still report a top safe-area
-    /// inset for chrome that isn't there, leaving a gap above the panel;
-    /// extend to the top edge like the main content does.
-    private var hiddenTitlebarTopEdges: Edge.Set {
-        #if targetEnvironment(macCatalyst)
-        hideWindowTitleBar ? .top : []
-        #else
-        []
-        #endif
-    }
 
     private var sheetBackground: Color {
         themeColors?.background ?? Color(uiColor: .systemBackground)
@@ -318,7 +276,7 @@ private struct SettingsSidebarPanelView: View {
             panelShape.fill(sheetBackground)
 
             SettingsSplitView(initialDestination: settingsDestination, onClose: onClose)
-                .environment(\.sheetThemeColors, themeColors)
+                .sheetPalette(themeColors, accentColor: accentColor)
                 .padding(.vertical, sidebarVerticalContentPadding)
 
             // Escape closes from inside the panel (the terminal is no longer
@@ -340,14 +298,11 @@ private struct SettingsSidebarPanelView: View {
         .optionalColorSchemeEnvironment(colorScheme)
         .clipShape(panelShape)
         .shadow(color: .black.opacity(0.3), radius: 20, x: -5)
-        .tint(accentColor)
         .ignoresSafeArea(.keyboard)
-        .ignoresSafeArea(.container, edges: hiddenTitlebarTopEdges)
-        #if os(iOS)
         .onKeyPress(.escape) {
             onClose()
             return .handled
         }
-        #endif
     }
 }
+#endif

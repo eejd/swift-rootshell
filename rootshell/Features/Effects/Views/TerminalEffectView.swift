@@ -5,30 +5,9 @@
 //  Container view that displays the active terminal background effect
 //
 
+import RootshellEffects
 import SwiftUI
-
-private struct TerminalEffectAvoidsKeyboardKey: EnvironmentKey {
-    static let defaultValue = true
-}
-
-private struct TerminalEffectRetainsStateKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
-extension EnvironmentValues {
-    /// Keyboard effects keep their presentation while UIKit reparents the input
-    /// hierarchy. Reappearance should resume an existing animation, not respawn it.
-    var terminalEffectRetainsState: Bool {
-        get { self[TerminalEffectRetainsStateKey.self] }
-        set { self[TerminalEffectRetainsStateKey.self] = newValue }
-    }
-
-    /// A surface inside the keyboard already has the correct drawing bounds.
-    var terminalEffectAvoidsKeyboard: Bool {
-        get { self[TerminalEffectAvoidsKeyboardKey.self] }
-        set { self[TerminalEffectAvoidsKeyboardKey.self] = newValue }
-    }
-}
+import QuartzCore
 
 private struct BackgroundEffectSelectionPicker: View {
     let title: LocalizedStringKey
@@ -55,7 +34,8 @@ private struct BackgroundEffectSelectionPicker: View {
             }
             if let effect = effectManager.selectedEffect(id: effectID) {
                 NavigationLink {
-                    EffectSettingsView(configurationEffect: effect)
+                    EffectDetailView(effect: effect)
+                        .settingsCloseItem()
                 } label: {
                     Text("Configure Effect")
                 }
@@ -65,31 +45,9 @@ private struct BackgroundEffectSelectionPicker: View {
             if let solar = effectManager.selectedEffect(id: effectID)?.asEffect(SolarGraphEffect.self) {
                 Task { await solar.onActivated() }
             }
-        }
-    }
-}
-
-struct SidebarBackgroundEffectPicker: View {
-    @Setting(Settings.Shaders.sidebarEffectId) private var effectID
-    @Setting(Settings.Shaders.effectIncludesPinnedSidebar) private var includesSidebar
-
-    private var selection: Binding<String> {
-        Binding(get: {
-            // Preserve the old Include Pinned Sidebar preference.
-            effectID == BackgroundEffectSelection.followTerminalID && !includesSidebar ? "" : effectID
-        }, set: {
-            effectID = $0
-            if $0 == BackgroundEffectSelection.followTerminalID { includesSidebar = true }
-        })
-    }
-
-    var body: some View {
-        Group {
-            BackgroundEffectSelectionPicker(title: "Sidebar Effect", effectID: selection)
-                .settingContextMenu(Settings.Shaders.sidebarEffectId)
-            Text("Choose an effect for the pinned tab sidebar. Set the terminal effect to None to show effects only in the sidebar. Same as Terminal extends the terminal's effect across both areas. Settings are shared when areas use the same effect.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            #if !CHINA_BUILD
+            effectManager.selectedEffect(id: effectID)?.asEffect(LiveWeatherEffect.self)?.onActivated()
+            #endif
         }
     }
 }
@@ -107,11 +65,10 @@ struct KeyboardBackgroundEffectPicker: View {
                 }
             }
             .settingContextMenu(Settings.Shaders.keyboardBackgroundEffect)
-            BackgroundEffectSelectionPicker(title: "Keyboard Effect", effectID: $effectID)
-                .settingContextMenu(Settings.Shaders.keyboardEffectId)
-            Text("Choose a keyboard effect independently of the terminal. Set the terminal effect to None for effects only in the keyboard. Photos and downloaded videos are also available. Settings are shared when areas use the same effect.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if placement != .off {
+                BackgroundEffectSelectionPicker(title: "Keyboard Effect", effectID: $effectID)
+                    .settingContextMenu(Settings.Shaders.keyboardEffectId)
+            }
         }
     }
 }

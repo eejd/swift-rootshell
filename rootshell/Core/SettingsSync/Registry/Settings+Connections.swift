@@ -22,7 +22,48 @@ extension ScreenSharingPanningDefault: SettingValue {}
 extension ScreenSharingPointerModeDefault: SettingValue {}
 extension ScreenSharingCursorRenderingDefault: SettingValue {}
 extension ScreenSharingCursorSizeDefault: SettingValue {}
+extension ScreenSharingSwipeAction: SettingValue {}
 extension PasteInsertFormat: SettingValue {}
+extension HostKeyDNSVerification: SettingValue {}
+extension SSHFPDoHProvider: SettingValue {}
+extension FloatingTaskbarCorner: SettingValue {}
+
+/// The corner of a tab where its minimized floating panes line up.
+nonisolated enum FloatingTaskbarCorner: String, CaseIterable, Sendable {
+    case topLeading
+    case topTrailing
+    case bottomLeading
+    case bottomTrailing
+
+    var displayName: String {
+        switch self {
+        case .topLeading: String(localized: "Top Left", comment: "Corner of a tab for minimized floating panes")
+        case .topTrailing: String(localized: "Top Right", comment: "Corner of a tab for minimized floating panes")
+        case .bottomLeading: String(localized: "Bottom Left", comment: "Corner of a tab for minimized floating panes")
+        case .bottomTrailing: String(localized: "Bottom Right", comment: "Corner of a tab for minimized floating panes")
+        }
+    }
+
+    var isTop: Bool { self == .topLeading || self == .topTrailing }
+    var isLeading: Bool { self == .topLeading || self == .bottomLeading }
+}
+
+/// SSHFP host-key checking, mirroring OpenSSH `VerifyHostKeyDNS` no/ask/yes.
+nonisolated enum HostKeyDNSVerification: String, CaseIterable, Sendable {
+    case off
+    case ask
+    case trust
+
+    var displayName: String {
+        switch self {
+        case .off: String(localized: "Off", comment: "SSHFP host key verification mode")
+        case .ask: String(localized: "Show in Prompt", comment: "SSHFP host key verification mode")
+        case .trust: String(localized: "Trust DNSSEC Matches", comment: "SSHFP host key verification mode")
+        }
+    }
+}
+
+extension FileManagerEditorPreference: SettingValue {}
 
 nonisolated extension Settings {
     enum Connections {
@@ -38,6 +79,19 @@ nonisolated extension Settings {
         static let healthProbeInterval = SettingKey(
             "sshHealthProbeInterval", default: 15, group: .connections, configKey: "ssh-health-probe-interval", range: 1...3600,
             title: String(localized: "Probe Interval", comment: "Setting title"))
+        static let typingPrediction = SettingKey(
+            "sshTypingPredictionEnabled", default: true, group: .connections, configKey: "ssh-typing-prediction-enabled",
+            title: String(localized: "Typing Prediction", comment: "Setting title"))
+        /// Echo round trip, in milliseconds, above which predictions are shown.
+        static let typingPredictionCutoff = SettingKey(
+            "sshTypingPredictionCutoffMs", default: 1, group: .connections,
+            configKey: "ssh-typing-prediction-cutoff-ms", range: 1...200,
+            title: String(localized: "Typing Prediction Latency Cutoff", comment: "Setting title"))
+        /// Underline predictions on very slow connections and stalled echoes.
+        static let typingPredictionUnderline = SettingKey(
+            "sshTypingPredictionUnderline", default: false, group: .connections,
+            configKey: "ssh-typing-prediction-underline",
+            title: String(localized: "Underline Typing Predictions", comment: "Setting title"))
         static let publicKeyAuthProbe = SettingKey(
             "sshPublicKeyAuthProbeEnabled", default: false, group: .connections, configKey: "ssh-public-key-auth-probe-enabled",
             title: String(localized: "OpenSSH Public Key Compatibility", comment: "Setting title"))
@@ -109,6 +163,7 @@ nonisolated extension Settings {
 
         static let all: [AnySettingDefinition] = [
             hideNonPQKexWarning.erased, forceIPv4.erased, healthMonitoring.erased, healthProbeInterval.erased,
+            typingPrediction.erased, typingPredictionCutoff.erased, typingPredictionUnderline.erased,
             publicKeyAuthProbe.erased, backgroundKeepalive.erased, autoReconnectEnabled.erased,
             autoReconnectMaxAttempts.erased, profilesSortOrder.erased, passwordDefaultAuthRequirement.erased,
             passwordDefaultStorageLevel.erased, backgroundTunnelEnabledProfiles.erased,
@@ -163,6 +218,30 @@ nonisolated extension Settings {
         static let herdrControlHistoryLimitBytes = SettingKey(
             "herdrControlHistoryLimitBytes", default: 1_048_576, group: .multiplexer, configKey: "herdr-control-history-limit-bytes",
             title: String(localized: "herdr Control Scrollback Limit", comment: "Setting title"))
+        static let herdrCoreSessionDiscovery = SettingKey(
+            "herdrCoreSessionDiscoveryEnabled", default: true, group: .multiplexer, configKey: "herdr-core-session-discovery-enabled",
+            title: String(localized: "Discover herdr-core Terminals", comment: "Setting title"))
+        static let rexSessionDiscovery = SettingKey(
+            "rexSessionDiscoveryEnabled", default: true, group: .multiplexer, configKey: "rex-session-discovery-enabled",
+            title: String(localized: "Discover Rex Sessions", comment: "Setting title"))
+        static let rexAutoHideServerTab = SettingKey(
+            "rexAutoHideServerTab", default: false, group: .multiplexer, configKey: "rex-auto-hide-server-tab",
+            title: String(localized: "Auto-hide Rex Server Tab", comment: "Setting title"))
+        // A grant to this device only: it never syncs, and no shared config
+        // file turns it on.
+        static let rexRemoteControl = SettingKey(
+            "rexRemoteControlEnabled", default: false, group: .multiplexer, policy: .deviceOnly,
+            title: String(localized: "Rex Remote Control", comment: "Setting title"))
+        static let rexMinimizedCorner = SettingKey(
+            "rexMinimizedPaneCorner", default: FloatingTaskbarCorner.bottomTrailing, group: .multiplexer,
+            policy: .localByDefault, configKey: "rex-minimized-pane-corner",
+            title: String(localized: "Minimized Floating Panes", comment: "Setting title"))
+        static let herdrCoreHistoryLines = SettingKey(
+            "herdrCoreHistoryLines", default: 2000, group: .multiplexer, configKey: "herdr-core-history-lines",
+            title: String(localized: "herdr-core Scrollback Lines", comment: "Setting title"))
+        static let herdrCoreShowFinished = SettingKey(
+            "herdrCoreShowFinished", default: false, group: .multiplexer, configKey: "herdr-core-show-finished",
+            title: String(localized: "Show Finished herdr-core Terminals", comment: "Setting title"))
         static let zmxSessionName = SettingKey(
             "zmxSessionName", default: "", group: .multiplexer, configKey: "zmx-session-name",
             title: String(localized: "zmx Session Name", comment: "Setting title"))
@@ -201,6 +280,8 @@ nonisolated extension Settings {
             tabCloseAction.erased, zellijSessionDiscovery.erased, herdrSessionName.erased,
             herdrCustomCommand.erased, herdrSessionDiscovery.erased,
             herdrDiscoveryAttachMode.erased, herdrAutoHideGatewayOnAttach.erased, herdrControlHistoryLimitBytes.erased,
+            herdrCoreSessionDiscovery.erased, herdrCoreHistoryLines.erased, herdrCoreShowFinished.erased,
+            rexSessionDiscovery.erased, rexAutoHideServerTab.erased, rexRemoteControl.erased, rexMinimizedCorner.erased,
             zmxSessionName.erased, zmxCustomCommand.erased, zmxSessionDiscovery.erased, localSessionDiscovery.erased,
             remoteSessionDiscovery.erased, sessionDiscoverySortOrder.erased, tabExposeMultiplexer.erased,
             detachBanner.erased, tmuxHiddenWindowsBySession, tmuxLastSessionByConnection,
@@ -235,8 +316,18 @@ nonisolated extension Settings {
         static let trustedVNCCertificateFingerprints = AnySettingDefinition.opaque(
             "trustedVNCCertificateFingerprints", group: .hostTrust,
             title: String(localized: "Trusted Screen Sharing Certificates", comment: "Setting title"))
+        static let verifyHostKeyDNS = SettingKey(
+            "sshVerifyHostKeyDNS", default: HostKeyDNSVerification.off, group: .hostTrust,
+            configKey: "ssh-verify-host-key-dns",
+            title: String(localized: "Verify Host Keys via DNS", comment: "Setting title"))
+        static let verifyHostKeyDNSResolver = SettingKey(
+            "sshVerifyHostKeyDNSResolver", default: SSHFPDoHProvider.buildDefault, group: .hostTrust,
+            configKey: "ssh-verify-host-key-dns-resolver",
+            title: String(localized: "DNS Resolver", comment: "Setting title"))
 
-        static let all: [AnySettingDefinition] = [trustedVNCCertificateFingerprints]
+        static let all: [AnySettingDefinition] = [
+            trustedVNCCertificateFingerprints, verifyHostKeyDNS.erased, verifyHostKeyDNSResolver.erased,
+        ]
     }
 
     enum Roam {
@@ -260,6 +351,9 @@ nonisolated extension Settings {
             "trzszDefaultTransportMode", default: TrzszConfig.TransportMode.kcp, group: .roam,
             configKey: "trzsz-default-transport-mode",
             title: String(localized: "Default Transport", comment: "Setting title"))
+        static let moshUDPPorts = SettingKey(
+            "moshUDPPorts", default: "", group: .roam, configKey: "mosh-udp-ports",
+            title: String(localized: "Mosh UDP Port Range", comment: "Setting title"))
         static let trzszUDPPortMin = SettingKey(
             "trzszDefaultUDPPortMin", default: 61000, group: .roam, configKey: "trzsz-default-udp-port-min", range: 1...65535,
             title: String(localized: "UDP Port Range Min", comment: "Setting title"))
@@ -267,11 +361,11 @@ nonisolated extension Settings {
             "trzszDefaultUDPPortMax", default: 61999, group: .roam, configKey: "trzsz-default-udp-port-max", range: 1...65535,
             title: String(localized: "UDP Port Range Max", comment: "Setting title"))
         static let trzszKeepPendingInput = SettingKey(
-            "trzszKeepPendingInput", default: false, group: .roam, configKey: "trzsz-keep-pending-input",
+            "trzszKeepPendingInput", default: true, group: .roam, configKey: "trzsz-keep-pending-input",
             title: String(localized: "Keep Input While Offline", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
-            predictionMode.erased, predictOverwrite.erased, holePunch.erased, moshAltScreen.erased, multipathTCP.erased,
+            predictionMode.erased, predictOverwrite.erased, holePunch.erased, moshAltScreen.erased, moshUDPPorts.erased, multipathTCP.erased,
             trzszTransportMode.erased, trzszUDPPortMin.erased, trzszUDPPortMax.erased, trzszKeepPendingInput.erased,
         ]
     }
@@ -280,7 +374,7 @@ nonisolated extension Settings {
         static let routeReservedShortcutsToVNCDefault = SettingKey(
             "screenSharingRouteReservedShortcutsToVNCDefault", default: true, group: .screenSharing,
             configKey: "screen-sharing-route-reserved-shortcuts-to-vnc-default",
-            title: String(localized: "Route Reserved Shortcuts to VNC", comment: "Setting title"))
+            title: String(localized: "Route Reserved Shortcuts to Remote Computer", comment: "Setting title"))
         static let controlOptionAsCommandDefault = SettingKey(
             "screenSharingControlOptionAsCommandDefault", default: true, group: .screenSharing,
             configKey: "screen-sharing-control-option-as-command-default",
@@ -309,12 +403,63 @@ nonisolated extension Settings {
             "screenSharingCursorSizeDefault", default: ScreenSharingCursorSizeDefault.medium, group: .screenSharing,
             configKey: "screen-sharing-cursor-size-default",
             title: String(localized: "Cursor Size", comment: "Setting title"))
+        static let kvmLocalCursorDefault = SettingKey(
+            "screenSharingKVMLocalCursorDefault", default: false, group: .screenSharing,
+            configKey: "screen-sharing-kvm-local-cursor-default",
+            title: String(localized: "KVM Local Cursor", comment: "Setting title"))
+        static let touchHoldDelay = SettingKey(
+            "screenSharingTouchHoldDelay", default: 0.3, group: .screenSharing,
+            configKey: "screen-sharing-touch-hold-delay", range: 0.15...1.0,
+            title: String(localized: "Touch Hold Delay", comment: "Setting title"))
+        static let showsHeldButton = SettingKey(
+            "screenSharingShowsHeldButton", default: true, group: .screenSharing,
+            configKey: "screen-sharing-shows-held-button",
+            title: String(localized: "Show Held Button", comment: "Setting title"))
+        static let swipeUpAction = SettingKey(
+            "screenSharingSwipeUpAction", default: ScreenSharingSwipeAction.missionControl, group: .screenSharing,
+            configKey: "screen-sharing-swipe-up-action",
+            title: String(localized: "Three-Finger Swipe Up", comment: "Setting title"))
+        static let swipeDownAction = SettingKey(
+            "screenSharingSwipeDownAction", default: ScreenSharingSwipeAction.applicationWindows, group: .screenSharing,
+            configKey: "screen-sharing-swipe-down-action",
+            title: String(localized: "Three-Finger Swipe Down", comment: "Setting title"))
+        static let swipeLeftAction = SettingKey(
+            "screenSharingSwipeLeftAction", default: ScreenSharingSwipeAction.moveRightASpace, group: .screenSharing,
+            configKey: "screen-sharing-swipe-left-action",
+            title: String(localized: "Three-Finger Swipe Left", comment: "Setting title"))
+        static let swipeRightAction = SettingKey(
+            "screenSharingSwipeRightAction", default: ScreenSharingSwipeAction.moveLeftASpace, group: .screenSharing,
+            configKey: "screen-sharing-swipe-right-action",
+            title: String(localized: "Three-Finger Swipe Right", comment: "Setting title"))
+        static let fourFingerNavigation = SettingKey(
+            "screenSharingFourFingerNavigation", default: false, group: .screenSharing,
+            configKey: "screen-sharing-four-finger-navigation",
+            title: String(localized: "Four-Finger Tab and Pane Swipes", comment: "Setting title"))
+        static let floatingToolbarDefault = SettingKey(
+            "screenSharingFloatingToolbarDefault", default: true, group: .screenSharing,
+            configKey: "screen-sharing-floating-toolbar-default",
+            title: String(localized: "Floating Keyboard Toolbar", comment: "Setting title"))
+        static let automaticPictureInPicture = SettingKey(
+            "screenSharingAutomaticPictureInPicture", default: false, group: .screenSharing, policy: .deviceOnly,
+            title: String(localized: "Automatic Picture in Picture", comment: "Setting title"))
+        static let rememberLastScreen = SettingKey(
+            "screenSharingRememberLastScreen", default: true, group: .screenSharing,
+            configKey: "screen-sharing-remember-last-screen",
+            title: String(localized: "Remember Last Screen", comment: "Setting title"))
+        /// Profile IDs whose saved screen could not be deleted yet.
+        static let snapshotPendingDeletions = AnySettingDefinition.opaque(
+            "screenSharingSnapshotPendingDeletions", group: .screenSharing,
+            title: String(localized: "Saved Screens Awaiting Deletion", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
             clipboardSyncDefault.erased, panningDefault.erased,
             pointerModeDefault.erased, pointerSpeed.erased,
-            cursorRenderingDefault.erased, cursorSizeDefault.erased,
+            cursorRenderingDefault.erased, cursorSizeDefault.erased, kvmLocalCursorDefault.erased,
             controlOptionAsCommandDefault.erased, routeReservedShortcutsToVNCDefault.erased,
+            touchHoldDelay.erased, showsHeldButton.erased,
+            swipeUpAction.erased, swipeDownAction.erased, swipeLeftAction.erased, swipeRightAction.erased,
+            fourFingerNavigation.erased, floatingToolbarDefault.erased, rememberLastScreen.erased,
+            automaticPictureInPicture.erased, snapshotPendingDeletions,
         ]
     }
 
@@ -358,6 +503,21 @@ nonisolated extension Settings {
         static let fileManagerShortcutsTipShown = SettingKey(
             "fileManager.shortcutsTipShown", default: false, group: .transfer, policy: .deviceOnly,
             title: String(localized: "File Manager Shortcuts Tip Shown", comment: "Setting title"))
+        static let fileManagerEditorPreference = SettingKey(
+            "fileManager.editorPreference", default: FileManagerEditorPreference.inApp, group: .transfer,
+            configKey: "file-manager-editor",
+            title: String(localized: "Default Text File Editor", comment: "Setting title"))
+        static let fileManagerExternalEditorPath = SettingKey<String?>(
+            "fileManager.externalEditorPath", default: nil, group: .transfer, policy: .deviceOnly,
+            title: String(localized: "External Editor Application", comment: "Setting title"))
+        static let fileManagerEditorWrapLines = SettingKey(
+            "fileManager.editorWrapLines", default: true, group: .transfer,
+            configKey: "file-manager-editor-wrap-lines",
+            title: String(localized: "Wrap Editor Lines", comment: "Setting title"))
+        static let fileManagerEditorShowLineNumbers = SettingKey(
+            "fileManager.editorShowLineNumbers", default: true, group: .transfer,
+            configKey: "file-manager-editor-line-numbers",
+            title: String(localized: "Show Editor Line Numbers", comment: "Setting title"))
 
         static let attachmentUploadConfirm = SettingKey(
             "attachmentUpload.confirm", default: true, group: .transfer,
@@ -379,6 +539,8 @@ nonisolated extension Settings {
             fileManagerShowHidden.erased, fileManagerConcurrentJobs.erased,
             fileManagerPreserveAttributes.erased, fileManagerIdleDisconnectMinutes.erased,
             fileManagerPaneState.erased, fileManagerShortcutsTipShown.erased,
+            fileManagerEditorPreference.erased, fileManagerExternalEditorPath.erased,
+            fileManagerEditorWrapLines.erased, fileManagerEditorShowLineNumbers.erased,
             attachmentUploadConfirm.erased, attachmentUploadFormat.erased, attachmentUploadDirectory.erased,
         ]
     }

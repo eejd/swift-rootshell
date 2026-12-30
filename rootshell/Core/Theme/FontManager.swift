@@ -5,6 +5,19 @@ import UIKit
 import UniformTypeIdentifiers
 import os
 
+nonisolated enum TerminalTextBlending: String, CaseIterable, SettingValue {
+    case native, linear
+    case linearCorrected = "linear-corrected"
+
+    var displayName: String {
+        switch self {
+        case .native: String(localized: "Native", comment: "Terminal text blending mode")
+        case .linear: String(localized: "Linear", comment: "Terminal text blending mode")
+        case .linearCorrected: String(localized: "Linear Corrected", comment: "Terminal text blending mode")
+        }
+    }
+}
+
 /// An OpenType font feature discovered from a font via CoreText
 struct FontFeature: Identifiable, Hashable {
     let tag: String           // "ss01", "zero", etc.
@@ -57,6 +70,25 @@ class FontManager: ObservableObject {
         var isZero: Bool { widthPercent == 0 && heightPercent == 0 }
 
         static let zero = CellAdjustments()
+    }
+
+    /// The `wght` axis of a variable font.
+    struct FontWeightAxis: Equatable {
+        let range: ClosedRange<Int>
+        let defaultValue: Int
+
+        func clamped(_ weight: Int) -> Int { min(max(weight, range.lowerBound), range.upperBound) }
+    }
+
+    /// One installed face of a font family, with CoreText's normalized traits.
+    struct FontFace: Identifiable, Equatable {
+        let styleName: String
+        let weight: Double
+        let width: Double
+        let isBold: Bool
+        let isItalic: Bool
+
+        var id: String { styleName }
     }
 
     /// Sentinel key for cell adjustments stored against the Ghostty default font (nil family).
@@ -113,7 +145,9 @@ class FontManager: ObservableObject {
     /// Registered keys this manager reloads from the store; file-backed font lists stay raw.
     private static let ownedKeys: Set<String> = [
         Settings.Font.size.name, Settings.Font.family.name, Settings.Font.ligatures.name,
+        Settings.Font.smoothing.name, Settings.Font.blending.name,
         Settings.Font.featurePrefs.name, Settings.Font.cellAdjustmentPrefs.name,
+        Settings.Font.weightPrefs.name, Settings.Font.facePrefs.name,
     ]
 
     /// True while `reload(keys:)` re-assigns properties from the store.
@@ -185,6 +219,22 @@ class FontManager: ObservableObject {
         }
     }
 
+    @Published var fontSmoothing: Bool {
+        didSet {
+            guard !isReloading, oldValue != fontSmoothing, ProtectedDataGuard.isAvailable else { return }
+            SettingsStore.shared.set(Settings.Font.smoothing, fontSmoothing)
+            fontFeaturesDidChange.send()
+        }
+    }
+
+    @Published var textBlending: TerminalTextBlending {
+        didSet {
+            guard !isReloading, oldValue != textBlending, ProtectedDataGuard.isAvailable else { return }
+            SettingsStore.shared.set(Settings.Font.blending, textBlending)
+            fontFeaturesDidChange.send()
+        }
+    }
+
     /// Whether font ligatures are enabled
     @Published var ligaturesEnabled: Bool {
         didSet {
@@ -201,10 +251,18 @@ class FontManager: ObservableObject {
     /// `defaultFontKey` for the Ghostty default font (nil family).
     @Published private(set) var cellAdjustments: [String: CellAdjustments] = [:]
 
+    /// Per-family `wght` value for variable fonts; absent means the font's default.
+    @Published private(set) var fontWeights: [String: Int] = [:]
+
+    /// Per-family style name of the face that draws regular text; absent means Regular.
+    @Published private(set) var fontFaces: [String: String] = [:]
+
     // MARK: - Publishers
 
     let fontSizeDidChange = PassthroughSubject<Double, Never>()
     let fontFamilyDidChange = PassthroughSubject<String?, Never>()
+    /// The selected family became resolvable after surfaces may have fallen back.
+    let fontFamilyDidBecomeAvailable = PassthroughSubject<Void, Never>()
     let ligaturesDidChange = PassthroughSubject<Bool, Never>()
     let fontFeaturesDidChange = PassthroughSubject<Void, Never>()
     let cellAdjustmentsDidChange = PassthroughSubject<Void, Never>()
@@ -224,6 +282,8 @@ class FontManager: ObservableObject {
         self.currentFontFamily = store.get(Settings.Font.family)
 
         self.ligaturesEnabled = store.get(Settings.Font.ligatures)
+        self.fontSmoothing = store.get(Settings.Font.smoothing)
+        self.textBlending = store.get(Settings.Font.blending)
 
         // Clean up any previously-seeded legacy defaults (from earlier migration code)
         if UserDefaults.standard.bool(forKey: "fontFeatureMigrationV1Done") {
@@ -232,6 +292,8 @@ class FontManager: ObservableObject {
         }
         self.enabledFontFeatures = Self.decodeFontFeatures(store.get(Settings.Font.featurePrefs))
         self.cellAdjustments = Self.decodeCellAdjustments(store.get(Settings.Font.cellAdjustmentPrefs))
+        self.fontWeights = Self.decodeFontWeights(store.get(Settings.Font.weightPrefs))
+        self.fontFaces = Self.decodeFontFaces(store.get(Settings.Font.facePrefs))
 
         // One-time migration: map old Nerd Font Mono family names to unpatched equivalents.
         // Skip when protected data is unavailable — bool(forKey:) returns false (not migrated)
@@ -290,6 +352,7 @@ class FontManager: ObservableObject {
             // Bundled or system-installed. System fonts need no registration;
             // bundled registration is a no-op when the family isn't in the bundle.
             registerBundledFonts(matching: Set([selected]))
+            requestInstalledFontIfMissing(selected)
         }
     }
 
@@ -362,10 +425,23 @@ class FontManager: ObservableObject {
                     registerBundledFonts(matching: Set([family]))
                 }
             }
+            if let family = currentFontFamily { requestInstalledFontIfMissing(family) }
         }
         if keys.contains(Settings.Font.ligatures.name) { ligaturesEnabled = store.get(Settings.Font.ligatures) }
+        if keys.contains(Settings.Font.smoothing.name) { fontSmoothing = store.get(Settings.Font.smoothing) }
+        if keys.contains(Settings.Font.blending.name) { textBlending = store.get(Settings.Font.blending) }
         if keys.contains(Settings.Font.featurePrefs.name) {
             enabledFontFeatures = Self.decodeFontFeatures(store.get(Settings.Font.featurePrefs))
+        }
+        if keys.contains(Settings.Font.weightPrefs.name) {
+            fontWeights = Self.decodeFontWeights(store.get(Settings.Font.weightPrefs))
+        }
+        if keys.contains(Settings.Font.facePrefs.name) {
+            fontFaces = Self.decodeFontFaces(store.get(Settings.Font.facePrefs))
+        }
+        if keys.contains(Settings.Font.featurePrefs.name) || keys.contains(Settings.Font.smoothing.name)
+            || keys.contains(Settings.Font.blending.name) || keys.contains(Settings.Font.weightPrefs.name)
+            || keys.contains(Settings.Font.facePrefs.name) {
             fontFeaturesDidChange.send()
         }
         if keys.contains(Settings.Font.cellAdjustmentPrefs.name) {
@@ -381,6 +457,16 @@ class FontManager: ObservableObject {
 
     private static func decodeCellAdjustments(_ data: Data?) -> [String: CellAdjustments] {
         guard let data, let decoded = try? JSONDecoder().decode([String: CellAdjustments].self, from: data) else { return [:] }
+        return decoded
+    }
+
+    private static func decodeFontWeights(_ data: Data?) -> [String: Int] {
+        guard let data, let decoded = try? JSONDecoder().decode([String: Int].self, from: data) else { return [:] }
+        return decoded
+    }
+
+    private static func decodeFontFaces(_ data: Data?) -> [String: String] {
+        guard let data, let decoded = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         return decoded
     }
 
@@ -717,6 +803,77 @@ class FontManager: ObservableObject {
         systemFontFamilies = loader.systemFontFamilies
     }
 
+    // MARK: - Installed Font Access
+
+    /// Outcome of choosing a font in the system font picker.
+    enum InstalledFontSelection {
+        case selected
+        case notMonospace(family: String)
+    }
+
+    /// Select a font chosen in `UIFontPickerViewController`. iOS hides fonts
+    /// another app installed (Font Case etc.) until this app asks for them.
+    /// Request the whole family so bold and italic resolve too.
+    func selectInstalledFont(_ descriptor: UIFontDescriptor) async -> InstalledFontSelection {
+        let family = descriptor.object(forKey: .family) as? String
+            ?? UIFont(descriptor: descriptor, size: 16).familyName
+        await Self.requestFonts([Self.familyDescriptor(family)])
+        refreshSystemFonts()
+
+        let isListed = availableFamilies.contains { $0.configName == family }
+            || systemFontFamilies.contains { $0.configName == family }
+            || customFontFamilies.contains { $0.configName == family }
+        guard isListed else { return .notMonospace(family: family) }
+        // Reselecting the same family would keep Ghostty's fallback grid.
+        if currentFontFamily == family {
+            fontFamilyDidBecomeAvailable.send()
+        } else {
+            currentFontFamily = family
+        }
+        return .selected
+    }
+
+    /// Ask for a selected family Core Text can't find, e.g. one chosen on
+    /// another device. Access, once granted, survives relaunches.
+    private func requestInstalledFontIfMissing(_ family: String) {
+        #if !targetEnvironment(macCatalyst)
+        let descriptor = Self.familyDescriptor(family)
+        let mandatory = Set([kCTFontFamilyNameAttribute as String]) as CFSet
+        let matches = CTFontDescriptorCreateMatchingFontDescriptors(descriptor, mandatory) as? [CTFontDescriptor]
+        guard matches?.isEmpty ?? true else { return }
+
+        Task { [weak self] in
+            guard await Self.requestFonts([descriptor]),
+                  let self, self.currentFontFamily == family else { return }
+            self.logger.info("Granted access to installed font family '\(family)'")
+            if self.isCatalogLoaded { self.refreshSystemFonts() }
+            self.fontFamilyDidBecomeAvailable.send()
+        }
+        #endif
+    }
+
+    /// Rescan after a grant: gaining access to a font isn't known to post
+    /// kCTFontManagerRegisteredFontsChangedNotification.
+    private func refreshSystemFonts() {
+        completeCatalogLoadIfNeeded()
+        FontCatalogLoader.invalidateMonospaceCache()
+        loadSystemFonts()
+    }
+
+    private nonisolated static func familyDescriptor(_ family: String) -> CTFontDescriptor {
+        CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute: family] as CFDictionary)
+    }
+
+    /// Returns true when every descriptor resolved.
+    @discardableResult
+    private nonisolated static func requestFonts(_ descriptors: [CTFontDescriptor]) async -> Bool {
+        await withCheckedContinuation { continuation in
+            CTFontManagerRequestFonts(descriptors as CFArray) { unresolved in
+                continuation.resume(returning: CFArrayGetCount(unresolved) == 0)
+            }
+        }
+    }
+
     private func setupFontRegistrationObserver() {
         fontRegistrationObserver = NotificationCenter.default.addObserver(
             forName: NSNotification.Name(kCTFontManagerRegisteredFontsChangedNotification as String),
@@ -1015,10 +1172,172 @@ class FontManager: ObservableObject {
         return UIFont(descriptor: descriptor, size: font.pointSize)
     }
 
+    var renderingConfigLines: [String] {
+        ["font-thicken = \(fontSmoothing)", "alpha-blending = \(textBlending.rawValue)"]
+    }
+
     /// Generate Ghostty config lines for the current font's enabled features
     func fontFeatureConfigLines() -> [String] {
         let tags = enabledFeatureTags(for: currentFontFamily)
         return tags.sorted().map { "font-feature = \($0)" }
+    }
+
+    // MARK: - Variable Font Weight
+
+    private static let weightAxisTag: UInt32 = 0x7767_6874  // 'wght'
+    /// How much heavier bold faces are than the chosen regular weight.
+    private static let boldWeightOffset = 300
+
+    /// The built-in default font (variable JetBrains Mono) is not registered with CoreText.
+    private static let builtinWeightAxis = FontWeightAxis(range: 100...800, defaultValue: 400)
+
+    /// The `wght` axis of a family's regular face, or nil for static fonts.
+    func weightAxis(for fontFamily: String?) -> FontWeightAxis? {
+        guard let family = fontFamily else { return Self.builtinWeightAxis }
+        let ctFont = CTFontCreateWithName(family as CFString, 16, nil)
+        guard CTFontCopyFamilyName(ctFont) as String == family,
+              let axes = CTFontCopyVariationAxes(ctFont) as? [[String: Any]] else { return nil }
+        for axis in axes {
+            guard (axis[kCTFontVariationAxisIdentifierKey as String] as? NSNumber)?.uint32Value == Self.weightAxisTag,
+                  let lower = (axis[kCTFontVariationAxisMinimumValueKey as String] as? NSNumber)?.doubleValue,
+                  let upper = (axis[kCTFontVariationAxisMaximumValueKey as String] as? NSNumber)?.doubleValue,
+                  let initial = (axis[kCTFontVariationAxisDefaultValueKey as String] as? NSNumber)?.doubleValue,
+                  lower.isFinite, upper.isFinite, initial.isFinite else { continue }
+            // Whole-number bounds must still span a range; a slider needs distinct ends.
+            let minWeight = Int(lower.rounded(.up)), maxWeight = Int(upper.rounded(.down))
+            guard minWeight < maxWeight else { continue }
+            let range = minWeight...maxWeight
+            return FontWeightAxis(range: range, defaultValue: min(max(Int(initial.rounded()), range.lowerBound), range.upperBound))
+        }
+        return nil
+    }
+
+    /// The standard name for a `wght` value on the hundreds, such as Medium for 500.
+    static func weightName(_ weight: Int) -> String? {
+        switch weight {
+        case 100: String(localized: "Thin", comment: "Font weight name")
+        case 200: String(localized: "Extra Light", comment: "Font weight name")
+        case 300: String(localized: "Light", comment: "Font weight name")
+        case 400: String(localized: "Regular", comment: "Font weight name")
+        case 500: String(localized: "Medium", comment: "Font weight name")
+        case 600: String(localized: "Semibold", comment: "Font weight name")
+        case 700: String(localized: "Bold", comment: "Font weight name")
+        case 800: String(localized: "Extra Bold", comment: "Font weight name")
+        case 900: String(localized: "Black", comment: "Font weight name")
+        default: nil
+        }
+    }
+
+    /// The chosen weight for a family, or nil when it uses the font's default.
+    func fontWeight(for fontFamily: String?) -> Int? {
+        fontWeights[fontFamily ?? Self.defaultFontKey]
+    }
+
+    /// Set a family's weight; nil restores the font's default. Persists and reloads the config.
+    func setFontWeight(_ weight: Int?, for fontFamily: String?) {
+        let family = fontFamily ?? Self.defaultFontKey
+        guard fontWeights[family] != weight else { return }
+        fontWeights[family] = weight
+        if let data = try? JSONEncoder().encode(fontWeights) {
+            SettingsStore.shared.set(Settings.Font.weightPrefs, data)
+        }
+        fontFeaturesDidChange.send()
+    }
+
+    /// `font-variation` lines for the current family. Bold faces keep their contrast with
+    /// regular text; a static bold face ignores the axis.
+    func fontWeightConfigLines() -> [String] {
+        guard let weight = fontWeight(for: currentFontFamily),
+              let axis = weightAxis(for: currentFontFamily) else { return [] }
+        let regular = axis.clamped(weight)
+        let bold = axis.clamped(regular + Self.boldWeightOffset)
+        return [
+            "font-variation = wght=\(regular)",
+            "font-variation-italic = wght=\(regular)",
+            "font-variation-bold = wght=\(bold)",
+            "font-variation-bold-italic = wght=\(bold)",
+        ]
+    }
+
+    // MARK: - Installed Faces
+
+    /// Every installed face of a family, upright faces first, each lightest to heaviest.
+    func faces(for fontFamily: String?) -> [FontFace] {
+        guard let family = fontFamily else { return [] }
+        let request = CTFontDescriptorCreateWithAttributes([kCTFontFamilyNameAttribute: family] as CFDictionary)
+        let mandatory = Set([kCTFontFamilyNameAttribute as String]) as CFSet
+        let matches = (CTFontDescriptorCreateMatchingFontDescriptors(request, mandatory) as? [CTFontDescriptor]) ?? []
+        var seen = Set<String>()
+        return matches.compactMap { descriptor -> FontFace? in
+            let font = CTFontCreateWithFontDescriptor(descriptor, 16, nil)
+            guard CTFontCopyFamilyName(font) as String == family,
+                  let style = CTFontDescriptorCopyAttribute(descriptor, kCTFontStyleNameAttribute) as? String,
+                  seen.insert(style).inserted else { return nil }
+            let traits = CTFontCopyTraits(font) as? [String: Any] ?? [:]
+            let symbolic = CTFontGetSymbolicTraits(font)
+            return FontFace(
+                styleName: style,
+                weight: (traits[kCTFontWeightTrait as String] as? NSNumber)?.doubleValue ?? 0,
+                width: (traits[kCTFontWidthTrait as String] as? NSNumber)?.doubleValue ?? 0,
+                isBold: symbolic.contains(.traitBold),
+                isItalic: symbolic.contains(.traitItalic))
+        }
+        .sorted {
+            ($0.isItalic ? 1 : 0, $0.width, $0.weight, $0.styleName) < ($1.isItalic ? 1 : 0, $1.width, $1.weight, $1.styleName)
+        }
+    }
+
+    /// Upright faces to offer for regular text: only static families with a choice
+    /// beyond Regular and Bold. Variable fonts use the weight slider instead.
+    func selectableFaces(for fontFamily: String?) -> [FontFace] {
+        guard weightAxis(for: fontFamily) == nil else { return [] }
+        let upright = faces(for: fontFamily).filter { !$0.isItalic }
+        let hasChoice = upright.count > 2 || (upright.count == 2 && !upright.contains(where: \.isBold))
+        return hasChoice ? upright : []
+    }
+
+    /// The chosen face's style name, or nil for the family's Regular.
+    func fontFace(for fontFamily: String?) -> String? {
+        fontFamily.flatMap { fontFaces[$0] }
+    }
+
+    /// Picker contents: the family's Regular is the nil choice, so it isn't listed twice.
+    func faceChoices(for fontFamily: String?) -> (defaultName: String, faces: [FontFace]) {
+        let faces = selectableFaces(for: fontFamily)
+        let defaultName = faces.contains { $0.styleName == "Regular" }
+            ? String(localized: "Regular", comment: "Font face picker option")
+            : String(localized: "Default", comment: "Font face picker option")
+        return (defaultName, faces.filter { $0.styleName != "Regular" })
+    }
+
+    /// The stored face when the family still offers it.
+    func selectedFace(for fontFamily: String?) -> String? {
+        guard let stored = fontFace(for: fontFamily) else { return nil }
+        return faceChoices(for: fontFamily).faces.contains { $0.styleName == stored } ? stored : nil
+    }
+
+    /// Choose the face for regular text; nil restores Regular. Persists and reloads the config.
+    func setFontFace(_ styleName: String?, for fontFamily: String?) {
+        guard let family = fontFamily, fontFaces[family] != styleName else { return }
+        fontFaces[family] = styleName
+        if let data = try? JSONEncoder().encode(fontFaces) {
+            SettingsStore.shared.set(Settings.Font.facePrefs, data)
+        }
+        fontFeaturesDidChange.send()
+    }
+
+    /// `font-style` lines for the chosen face. Italic follows with the face of the same
+    /// weight and width when the family has one; bold keeps the family's Bold.
+    func fontFaceConfigLines() -> [String] {
+        guard let name = fontFace(for: currentFontFamily), weightAxis(for: currentFontFamily) == nil else { return [] }
+        let all = faces(for: currentFontFamily)
+        guard let chosen = all.first(where: { !$0.isItalic && $0.styleName == name }) else { return [] }
+        var lines = ["font-style = \(name)"]
+        let italic = all.first {
+            $0.isItalic && abs($0.weight - chosen.weight) < 0.01 && abs($0.width - chosen.width) < 0.01
+        }
+        if let italic { lines.append("font-style-italic = \(italic.styleName)") }
+        return lines
     }
 
     // MARK: - Cell Adjustments

@@ -75,6 +75,12 @@ extension MainView {
         guard terminals.indices.contains(selectedTabIndex),
               let terminal = terminals[selectedTabIndex].focusedTerminal
         else { return nil }
+        // Its folders are on a machine only the core reaches; browsing them
+        // through the gateway would open the wrong host's directory.
+        guard !terminal.isHerdrCoreMachinePane else { return nil }
+        if terminal.isRexPane, RexController.controller(for: terminal)?.reachesHostThroughPane(terminal) != true {
+            return nil
+        }
         let request = captureNewTabRequest()
         let support: InitialDirectorySupport
         switch request.target {
@@ -83,7 +89,7 @@ extension MainView {
         case .connection(let config, _):
             guard config.forNewSplit().startingIn(directory: "/") != nil else { return nil }
             support = config.initialDirectorySupport
-        case .local, .tmux, .herdr:
+        case .local, .tmux, .herdr, .herdrCore, .rex:
             support = .full
         }
         guard let owner = TerminalConnectionOwner.resolve(for: terminal) else { return nil }
@@ -142,6 +148,14 @@ extension MainView {
             return false
         case .herdr(let controller, let workspaceID, let afterTabID):
             return controller.requestNewTab(workspaceID: workspaceID, afterTabID: afterTabID, cwd: directory)
+        case .herdrCore(let controller, let target):
+            return controller.newTerminal(cwd: directory, target: target)
+        case .rex(let controller, let tabID):
+            guard controller.isActive, let tab = terminals.first(where: { $0.id == tabID }),
+                  let pane = tab.focusedTerminal, pane.uuid == target.sourcePaneID,
+                  controller.reachesHostThroughPane(pane) else { return false }
+            controller.requestNewWindow(near: tab, directory: directory)
+            return true
         case .connection(let original, let profileID):
             guard let config = original.forNewSplit().startingIn(directory: directory) else { return false }
             openConnectionTab(config, sourceProfileID: profileID)
@@ -157,6 +171,22 @@ extension MainView {
             tab.splitTree.terminalLeaves.contains { $0.uuid == target.sourcePaneID }
         }), let pane = terminals[tabIndex].splitTree.terminalLeaves.first(where: { $0.uuid == target.sourcePaneID })
         else { return false }
+        // herdr-core terminals have no splits; the folder opens as a new one.
+        if pane.isHerdrCorePane {
+            guard let controller = HerdrCoreController.controller(for: pane), controller.isActive else { return false }
+            let target = controller.launchTarget(near: pane.herdrCorePaneBinding?.address)
+            return controller.newTerminal(cwd: directory, target: target)
+        }
+        // A Rex block splits on its server, into the folder.
+        if pane.isRexPane {
+            guard let controller = RexController.controller(for: pane), controller.isActive, controller.reachesHostThroughPane(pane) else { return false }
+            controller.requestSplit(
+                of: pane,
+                horizontal: direction == .left || direction == .right,
+                before: direction == .left || direction == .up,
+                directory: directory)
+            return true
+        }
         if tabIndex != selectedTabIndex { selectedTabIndex = tabIndex }
         setFocusedTerminal(pane, inTab: tabIndex)
         createSplit(direction: direction, startDirectory: directory)

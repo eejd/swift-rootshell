@@ -7,6 +7,16 @@ struct PushAgentLogoAttachmentTests {
     @Test("Known hook agents resolve to bundled PNGs", arguments: [
         (agent: "claude-code", assetName: "ClaudeLogo"),
         (agent: "codex", assetName: "CodexLogo"),
+        (agent: "pi", assetName: "PiLogo"),
+        (agent: "omp", assetName: "OMPLogo"),
+        (agent: "dsh", assetName: "DeepSeekLogo"),
+        (agent: "hermes", assetName: "HermesLogo"),
+        (agent: "agy", assetName: "AntigravityLogo"),
+        // Hooks spell agents however their CLI does.
+        (agent: "claude", assetName: "ClaudeLogo"),
+        (agent: "Oh My Pi", assetName: "OMPLogo"),
+        (agent: "deepseek-harness", assetName: "DeepSeekLogo"),
+        (agent: "Antigravity", assetName: "AntigravityLogo"),
     ])
     func knownAgent(agent: String, assetName: String) throws {
         #expect(PushAgentLogoAttachment.assetName(for: agent) == assetName)
@@ -19,7 +29,6 @@ struct PushAgentLogoAttachmentTests {
         nil,
         "",
         "cursor",
-        "claude",
     ] as [String?])
     func unknownAgent(agent: String?) {
         #expect(PushAgentLogoAttachment.assetName(for: agent) == nil)

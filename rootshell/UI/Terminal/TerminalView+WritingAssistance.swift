@@ -1,9 +1,11 @@
 import UIKit
 import Combine
+import GhosttyKit
 
 extension Ghostty.TerminalView {
     func setupWritingAssistance() {
         writingAssistanceMode = SettingsStore.shared.value(Settings.Keyboard.writingAssistance)
+        lastWritingAssistanceInputMode = textInputMode
         for name in [Notification.Name.settingsDidChange,
                      UITextInputMode.currentInputModeDidChangeNotification,
                      UIResponder.keyboardDidShowNotification, UIResponder.keyboardDidHideNotification,
@@ -22,12 +24,21 @@ extension Ghostty.TerminalView {
                         self.invalidateWritingAssistance()
                         self.writingAssistanceSource = nil
                     } else if name == UITextInputMode.currentInputModeDidChangeNotification {
+                        let inputMode = self.textInputMode
+                        if inputMode != self.lastWritingAssistanceInputMode {
+                            self.lastWritingAssistanceInputMode = inputMode
+                            // Text tracked under another keyboard may be stale.
+                            if self.isLikelyThirdPartyKeyboard {
+                                self.invalidateWritingAssistance(resetDocument: true)
+                            }
+                        }
                         self.syncDictationSessionWithSignals()
                     } else if name == UIApplication.didBecomeActiveNotification,
                               self.writingAssistanceRequeryDeferred {
                         self.writingAssistanceRequeryDeferred = false
                         self.requestWritingAssistanceRequery()
                     }
+                    self.releaseKeyboardExtensionCaretIfInactive()
                     // Repeated show notifications (including trait reloads)
                     // are not input-source changes. refresh compares identity.
                     self.refreshWritingAssistanceTraits()
@@ -50,7 +61,9 @@ extension Ghostty.TerminalView {
         #else
         #if !os(visionOS) && !targetEnvironment(macCatalyst)
         if keyboardAccessoryController?.usesTouchKeyboard == true {
-            guard SettingsStore.shared.value(Settings.Keyboard.touchSuggestions), touchKeyboardCanSend,
+            // The layout on the keys, which a locked or Latin-only keyboard shows in place of the saved one.
+            guard SettingsStore.shared.value(Settings.Keyboard.touchSuggestions),
+                  keyboardAccessoryController?.touchKeyboard?.layout.usesEnglishTextModels == true, touchKeyboardCanSend,
                   keyboardAccessoryController?.touchKeyboard?.window != nil,
                   (keyboardAccessoryController?.touchKeyboard?.isFloating == true || KeyboardTracker.shared.isSoftwareKeyboardVisible),
                   markedTextString == nil, !koreanCompositionModel.hasActiveComposition,
@@ -97,8 +110,13 @@ extension Ghostty.TerminalView {
         }
         let customSource = source == "rootshell-touch:en"
         let mode = source == nil ? TerminalWritingAssistanceMode.off : (customSource ? .suggestions : writingAssistanceMode)
-        let spelling: UITextSpellCheckingType = mode == .off || customSource ? .no : .yes
-        let correction: UITextAutocorrectionType = mode == .autocorrect ? .yes : .no
+        // Third-party keyboards get no rewrite authority but may see what the user chose.
+        // Not in full-screen apps: their correction rewrites everything typed since the
+        // last reset, which there includes keys the app took as commands (vim's i).
+        let fullScreen = surface.map { ghostty_surface_is_alternate_active($0) } ?? false
+        let traitMode = source == nil && acceptsKeyboardExtensionCaretMoves && !fullScreen ? writingAssistanceMode : mode
+        let spelling: UITextSpellCheckingType = traitMode == .off || customSource ? .no : .yes
+        let correction: UITextAutocorrectionType = traitMode == .autocorrect ? .yes : .no
         if spellCheckingType != spelling || autocorrectionType != correction {
             spellCheckingType = spelling
             autocorrectionType = correction
@@ -126,6 +144,11 @@ extension Ghostty.TerminalView {
     }
 
     func requestWritingAssistanceRequery() {
+        #if targetEnvironment(macCatalyst)
+        // Trimming a long append changes documentGeneration too. The
+        // pending did-change callbacks already cover the new document.
+        guard pendingHardwareTextChange == nil else { return }
+        #endif
         guard !writingAssistanceRequeryPending else { return }
         writingAssistanceRequeryPending = true
         DispatchQueue.main.async { [weak self] in
@@ -136,6 +159,12 @@ extension Ghostty.TerminalView {
             // input session; notifying the old delegate starts unnecessary
             // keyboard work and can query the wrong document during the switch.
             guard self.isFirstResponder, self.window != nil else { return }
+            #if targetEnvironment(macCatalyst)
+            // A requery queued by an earlier edit (for example Backspace)
+            // can run after the next burst starts. Its completion will
+            // already report the latest document.
+            guard self.pendingHardwareTextChange == nil else { return }
+            #endif
             // Suggestion rebuilds draw into the keyboard window (0x2BAD45EC).
             guard !Ghostty.isSecureDrawProhibitedAtomic else {
                 self.writingAssistanceRequeryDeferred = true
@@ -166,7 +195,19 @@ extension Ghostty.TerminalView {
     }
 
     @discardableResult
-    func mutateInputDocument(_ mutation: TerminalCorrectionContext.Mutation) -> Bool {
+    func mutateInputDocument(_ mutation: TerminalCorrectionContext.Mutation, requery: Bool = true) -> Bool {
+        #if targetEnvironment(macCatalyst)
+        if pendingHardwareTextChange != nil {
+            switch mutation {
+            case .text, .invalidate, .dictationEnded:
+                // A raw press revokes assistance and ends dictation before
+                // appending. Neither changes a hardware-only document.
+                break
+            default:
+                finishHardwareTextChange()
+            }
+        }
+        #endif
         let generation = correctionContext.generation
         let documentGeneration = correctionContext.documentGeneration
         let hadSelection = writingAssistanceSelection != nil
@@ -181,9 +222,13 @@ extension Ghostty.TerminalView {
         }
         if documentGeneration != correctionContext.documentGeneration {
             writingAssistanceSelection = nil
+            keyboardExtensionSelection = nil
         }
-        if generation != correctionContext.generation || documentGeneration != correctionContext.documentGeneration
-            || (hadSelection && writingAssistanceSelection == nil) {
+        guard requery else { return true }
+        let needsRequery = correctionContext.needsRequery(after: mutation, generation: generation,
+                                                          documentGeneration: documentGeneration,
+                                                          clearedSelection: hadSelection && writingAssistanceSelection == nil)
+        if needsRequery {
             // Resets before focus acquisition are read by UIKit when it
             // installs the new responder. Only an existing input session
             // needs a subsequent external-document-change notification.

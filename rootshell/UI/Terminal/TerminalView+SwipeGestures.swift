@@ -17,8 +17,8 @@ extension Ghostty.TerminalView {
     /// App-action presets post a notification (preserving the legacy tab-switch
     /// behavior); sequence presets and custom sequences write to the terminal
     /// via the shared `sendSequenceSteps` helper.
-    func performSwipeBinding(_ direction: SwipeDirection) {
-        let binding = SwipeGestureManager.shared.binding(for: direction)
+    func performSwipeBinding(_ direction: SwipeDirection, area: TerminalSwipeArea? = nil) {
+        let binding = SwipeGestureManager.shared.binding(for: direction, area: area)
         switch binding {
         case .preset(let preset):
             performPreset(preset)
@@ -29,12 +29,26 @@ extension Ghostty.TerminalView {
         case .customKeyRef(let id):
             guard let key = KeyboardToolbarManager.shared.customKey(for: id) else { return }
             triggerHapticFeedback()
-            sendSequenceSteps(key.sequence)
+            guard key.showsKeyboardOnce else { sendSequenceSteps(key.sequence); return }
+            sendSequenceSteps(key.sequence) { [weak self] in
+                self?.keyboardAccessoryController?.beginOneShotKeyboard()
+            }
         }
     }
 
     private func performPreset(_ preset: SwipeGesturePreset) {
         if preset == .none { return }
+        if preset == .toggleTrackpadCursor {
+            triggerHapticFeedback()
+            toggleTrackpadCursor()
+            return
+        }
+        // Pane presets move in the split host, or switch tabs from a lone pane or with Shift.
+        if preset.isPaneCycle, !swipesTabsWithShift, let host = enclosingSplitHost, host.swipeablePanes.count > 1 {
+            host.paneSwipe.step(forward: preset == .nextPane)
+            return
+        }
+        let preset = preset.tabFallback ?? preset
         // App-action presets post a notification; sequence presets write to the terminal.
         if let name = preset.notificationName {
             triggerHapticFeedback()

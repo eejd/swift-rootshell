@@ -126,7 +126,22 @@ extension MainView {
                     }
                 }
             }
+            .onChange(of: tabSidebarPinned) { _, pinned in
+                if !pinned { dockedTabSidebarVisible = nil }
+            }
+            .onChange(of: tabSidebarUsesDockedPresentation) { _, docked in
+                guard didInitializeTabSidebar, docked else { return }
+                if let dockedTabSidebarVisible {
+                    showingTabSwitcher = dockedTabSidebarVisible
+                } else {
+                    // Pinning a floating switcher keeps its current visibility.
+                    dockedTabSidebarVisible = showingTabSwitcher
+                }
+            }
             .onChange(of: showingTabSwitcher) { oldValue, newValue in
+                if tabSidebarUsesDockedPresentation {
+                    dockedTabSidebarVisible = newValue
+                }
                 if newValue {
                     if tabSidebarIsDocked {
                         // Docked sidebar sits beside the terminal and never owns
@@ -144,7 +159,7 @@ extension MainView {
                     restoreFirstResponderAfterSheetDismissal()
                 }
             }
-            .onChange(of: connectionInfoToShow != nil) { oldValue, newValue in
+            .onChange(of: connectionInfoToShow != nil || displayPickerPane != nil) { oldValue, newValue in
                 if newValue {
                     resignFirstResponderForSheetPresentation()
                 } else if oldValue {
@@ -193,23 +208,9 @@ extension MainView {
                     restoreFirstResponderAfterSheetDismissal()
                 }
             }
-            .onChange(of: alerts.showNewHostAlert) { oldValue, newValue in
-                if newValue {
-                    alerts.enqueue(.newHost)
-                } else if oldValue {
-                    if alerts.presentedKind == .newHost {
-                        alerts.completePresented(clearBackingState: false)
-                    }
-                    restoreFirstResponderAfterSheetDismissal()
-                }
-            }
-            .onChange(of: alerts.showKeyChangedAlert) { oldValue, newValue in
-                if newValue {
-                    alerts.enqueue(.keyChanged)
-                } else if oldValue {
-                    if alerts.presentedKind == .keyChanged {
-                        alerts.completePresented(clearBackingState: false)
-                    }
+            // The controller enqueues and completes host-key prompts itself.
+            .onChange(of: alerts.hostKeyQueue.isEmpty) { wasEmpty, isEmpty in
+                if isEmpty, !wasEmpty {
                     restoreFirstResponderAfterSheetDismissal()
                 }
             }
@@ -240,6 +241,8 @@ extension MainView {
     // Stored once so body evaluations don't tear down and resubscribe (see NotificationHandlersModifier).
     private static let herdrUpgradePromptPublisher = NotificationCenter.default.publisher(for: .herdrUpgradePromptRequested)
     private static let herdrTakeControlPublisher = NotificationCenter.default.publisher(for: .herdrTakeControlRequested)
+    private static let tmuxClientDidChangePublisher = NotificationCenter.default.publisher(for: .tmuxClientDidChange)
+    private static let sceneDidActivatePublisher = NotificationCenter.default.publisher(for: UIScene.didActivateNotification)
     #if !targetEnvironment(macCatalyst)
     private static let willResignActivePublisher = NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)
     private static let didEnterBackgroundPublisher = NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
@@ -260,6 +263,10 @@ extension MainView {
                 guard note.userInfo?["windowId"] as? String == windowId,
                       let request = note.userInfo?["request"] as? MainAlertController.HerdrTakeControlRequest else { return }
                 alerts.presentHerdrTakeControl(request)
+            }
+            .onReceive(Self.tmuxClientDidChangePublisher) { note in
+                guard let gateway = note.object as? UUID else { return }
+                dismissCloseConfirmations(forTmuxGateway: gateway)
             }
             .onChange(of: alerts.showHerdrUpgradeAlert) { oldValue, newValue in
                 if newValue {
@@ -290,7 +297,7 @@ extension MainView {
     // type-checker's budget when the VNC alert handler joined it.
     @ViewBuilder
     private func applyTailHandlers<V: View>(_ view: V) -> some View {
-        applyHerdrAlertHandlers(applyVNCFullScreenHandlers(view))
+        applyHerdrAlertHandlers(applyGitDiffHandlers(applyVNCFullScreenHandlers(view)))
             .onChange(of: alerts.showHelperMissingAlert) { oldValue, newValue in
                 if newValue {
                     alerts.enqueue(.helperMissing)
@@ -368,6 +375,12 @@ extension MainView {
             // heavy scrollback/window persistence should not run on every Cmd-Tab.
             // Catalyst activation-only work remains in CatalystAppDelegate.
             #endif
+            .onReceive(Self.sceneDidActivatePublisher) { note in
+                guard let scene = note.object as? UIWindowScene else { return }
+                if scene.session.persistentIdentifier == windowSceneSessionID || windowSceneSessionID == nil {
+                    consumePendingModalIntentRequests()
+                }
+            }
             .onChange(of: windowIsKeyWindow) { _, newValue in
                 updateWindowFocusState()
                 if newValue {
@@ -375,12 +388,11 @@ extension MainView {
                     refreshSelectionAfterExternalTabMutation(allowFocus: !hudFieldOwnsKeyboard)
                     consumePendingFileOpens()
                     consumePendingIntentRequests()
+                    consumePendingModalIntentRequests()
                 }
             }
             .onChange(of: isAnySheetPresented) { _, sheetPresented in
-                #if !targetEnvironment(macCatalyst)
                 setSelectionUIOccludedByPresentation(sheetPresented)
-                #endif
                 if !sheetPresented {
                     resyncSelectionHandlesAfterTransientOcclusion()
                 }
@@ -388,8 +400,6 @@ extension MainView {
             #if !CHINA_BUILD
             .modifier(NotificationHandlersModifier(
                 tabBarHidden: $tabBarHidden,
-                restorationVersion: $restorationVersion,
-                sessionDiscoveryVersion: $sessionDiscoveryVersion,
                 tabsModel: tabsModel,
                 handleFileOpen: { consumePendingFileOpens() },
                 handleAIAgentModeSwitch: handleAIAgentModeSwitch,
@@ -400,8 +410,6 @@ extension MainView {
             #else
             .modifier(NotificationHandlersModifier(
                 tabBarHidden: $tabBarHidden,
-                restorationVersion: $restorationVersion,
-                sessionDiscoveryVersion: $sessionDiscoveryVersion,
                 tabsModel: tabsModel,
                 handleFileOpen: { consumePendingFileOpens() },
                 handleIntentRequests: { consumePendingIntentRequests() },
@@ -413,6 +421,9 @@ extension MainView {
                 handleTabsInTitlebarEnabledChange()
             }
             .onChange(of: topTabStyle) { _, _ in
+                handleTabsInTitlebarEnabledChange()
+            }
+            .onChange(of: tabBarPosition) { _, _ in
                 handleTabsInTitlebarEnabledChange()
             }
             .onChange(of: hideWindowTitleBar) { _, _ in

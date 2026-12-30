@@ -132,6 +132,21 @@ final class KeybindManager: ObservableObject {
             Keybind(key: .p, modifiers: [.command, .option], action: .choose_pane_to_zoom),
             Keybind(key: .s, modifiers: [.command, .option], action: .choose_pane_to_swap),
 
+            // Floating panes (Rex, tmux 3.8)
+            Keybind(key: .n, modifiers: [.command, .option], action: .new_floating_pane),
+
+            // Browser. The page chords only act while a browser pane has focus.
+            Keybind(key: .b, modifiers: [.command, .option], action: .new_browser),
+            Keybind(key: .b, modifiers: [.command, .option, .shift], action: .new_private_browser),
+            Keybind(key: .b, modifiers: [.command, .option, .control], action: .new_floating_browser),
+            Keybind(key: .l, modifiers: .command, action: .browser_focus_address),
+            Keybind(key: .r, modifiers: .command, action: .browser_reload),
+            Keybind(key: .leftBracket, modifiers: .command, action: .browser_back),
+            Keybind(key: .rightBracket, modifiers: .command, action: .browser_forward),
+            Keybind(key: .enter, modifiers: [.command, .option], action: .toggle_floating_pane),
+            Keybind(key: .m, modifiers: [.command, .option], action: .toggle_floating_pane_minimized),
+            Keybind(key: .enter, modifiers: [.command, .option, .shift], action: .toggle_all_floating_panes_minimized),
+
             // View
             Keybind(key: .equal, modifiers: .command, action: .increase_font_size),
             Keybind(key: .plus, modifiers: .command, action: .increase_font_size),  // Shift+= on US keyboard
@@ -147,7 +162,7 @@ final class KeybindManager: ObservableObject {
             Keybind(key: .o, modifiers: [.command, .shift], action: .toggle_transparency),
             Keybind(key: .h, modifiers: [.command, .shift], action: .toggle_titlebar),
             Keybind(key: .r, modifiers: [.command, .control], action: .toggle_auto_redact),
-            Keybind(key: .t, modifiers: [.command, .shift], action: .toggle_theme_picker),
+            Keybind(key: .t, modifiers: [.command, .control], action: .toggle_theme_picker),
             Keybind(key: .l, modifiers: [.command, .shift], action: .toggle_background_effect),
             Keybind(key: .k, modifiers: [.command, .shift], action: .toggle_compose),
             Keybind(key: .f, modifiers: [.command, .shift], action: .toggle_full_screen),
@@ -172,6 +187,10 @@ final class KeybindManager: ObservableObject {
             Keybind(key: .u, modifiers: [.command, .shift], action: .toggle_file_manager),
             Keybind(key: .i, modifiers: [.command, .shift], action: .toggle_ip_lookup),
             Keybind(key: .h, modifiers: [.command, .control], action: .toggle_http_capture),
+            Keybind(key: .i, modifiers: [.command, .control], action: .toggle_agent_inbox),
+            Keybind(key: .g, modifiers: [.command, .control], action: .toggle_git_diff),
+            // Quick Look's chord in the Finder.
+            Keybind(key: .y, modifiers: .command, action: .toggle_image_gallery),
             Keybind(key: .b, modifiers: .command, action: .browse_hosts),
             Keybind(key: .p, modifiers: [.command, .shift], action: .browse_profiles),
             Keybind(key: .i, modifiers: .command, action: .toggle_ai_agent),
@@ -206,6 +225,9 @@ final class KeybindManager: ObservableObject {
             Keybind(key: .y, modifiers: .control, action: .ctrl_y),
             Keybind(key: .z, modifiers: .control, action: .ctrl_z),
         ]
+        #if targetEnvironment(macCatalyst)
+        defaultBindings.append(Keybind(key: .t, modifiers: [.command, .shift], action: .reopen_closed_tab))
+        #endif
         #if os(iOS) && !targetEnvironment(macCatalyst)
         if UIDevice.current.userInterfaceIdiom == .pad {
             defaultBindings.append(Keybind(key: .escape, modifiers: .shift, action: .toggle_visor))

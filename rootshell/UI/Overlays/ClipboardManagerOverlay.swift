@@ -22,6 +22,8 @@ struct ClipboardManagerOverlay: View {
     @Binding var keyboardMode: Bool
     var pasteHandler: (String) -> Void
 
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
+
     var manager = ClipboardHistoryManager.shared
 
     @State private var searchText = ""
@@ -49,7 +51,10 @@ struct ClipboardManagerOverlay: View {
         Group {
             switch style {
             case .hud: hudBody
-            case .sheet: sheetBody
+            case .sheet:
+                sheetBody
+                    // Keep the native list surfaces unless contrast correction is active.
+                    .environment(\.sheetThemeColors, sheetThemeColors?.labels == nil ? nil : sheetThemeColors)
             }
         }
         .task(id: SearchKey(text: searchText, revision: manager.entriesRevision)) {
@@ -126,6 +131,19 @@ struct ClipboardManagerOverlay: View {
 
     // MARK: - Keyboard mode (HUD)
 
+    /// A row moving between sections needs a fresh context menu. With just
+    /// the UUID, iPad can reuse the old Pin action after moving to Pinned.
+    /// The keyboard highlight still follows the entry across sections.
+    private struct HUDRowID: Hashable {
+        let id: UUID
+        let pinned: Bool
+
+        init(_ entry: ClipboardEntry) {
+            id = entry.id
+            pinned = entry.pinned
+        }
+    }
+
     /// The list in display order (pinned section, then recent). Computed live
     /// so key-handler closures always act on current data, not a stale capture.
     private var flattenedEntries: [ClipboardEntry] {
@@ -169,7 +187,7 @@ struct ClipboardManagerOverlay: View {
         } ?? (delta > 0 ? -1 : entries.count)
         let next = max(0, min(entries.count - 1, currentIndex + delta))
         highlightedEntryID = entries[next].id
-        proxy.scrollTo(entries[next].id, anchor: nil)
+        proxy.scrollTo(HUDRowID(entries[next]), anchor: nil)
     }
 
     /// Enter: paste the highlighted entry and close. State first, paste second:
@@ -188,7 +206,7 @@ struct ClipboardManagerOverlay: View {
     private func copyHighlighted(proxy: ScrollViewProxy) {
         guard let entry = highlightedEntry else { return }
         copyEntry(entry)
-        proxy.scrollTo(entry.id, anchor: nil)
+        proxy.scrollTo(HUDRowID(entry), anchor: nil)
     }
 
     /// Ctrl+digit: paste the Nth visible entry (1-based) and close.
@@ -207,7 +225,9 @@ struct ClipboardManagerOverlay: View {
     private func togglePinHighlighted(proxy: ScrollViewProxy) {
         guard let entry = highlightedEntry else { return }
         manager.togglePin(entry.id)
-        proxy.scrollTo(entry.id, anchor: nil)
+        if let updated = highlightedEntry {
+            proxy.scrollTo(HUDRowID(updated), anchor: nil)
+        }
     }
 
     /// Ctrl+Delete: delete the highlighted entry, keep the highlight at the
@@ -223,7 +243,7 @@ struct ClipboardManagerOverlay: View {
         }
         let next = entries[min(index, entries.count - 1)]
         highlightedEntryID = next.id
-        proxy.scrollTo(next.id, anchor: nil)
+        proxy.scrollTo(HUDRowID(next), anchor: nil)
     }
 
     // MARK: - Entry actions
@@ -340,6 +360,8 @@ struct ClipboardManagerOverlay: View {
                 .frame(width: 380, height: Self.hudContentHeight)
         }
         .frame(width: 380)
+        // Glass alone has no fixed background for the contrast calculation.
+        .background(sheetThemeColors?.labels?.background ?? .clear, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .floatingHUDPanelBackground()
         // Normally the HUD opens in passthrough and keyboard mode arrives via
         // onChange; onAppear covers a re-mount while the mode is already on.
@@ -440,6 +462,7 @@ struct ClipboardManagerOverlay: View {
                 } label: {
                     Image(systemName: "chevron.backward")
                         .font(.subheadline.weight(.semibold))
+                        .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 36)
                 }
                 .buttonStyle(.plain)
             }
@@ -451,7 +474,7 @@ struct ClipboardManagerOverlay: View {
             if manager.isEnabled, !isLocked, selectedEntryID == nil {
                 Text("\(manager.entries.count)")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .themedDetail()
             }
 
             Spacer()
@@ -462,7 +485,8 @@ struct ClipboardManagerOverlay: View {
                 } label: {
                     Image(systemName: "trash")
                         .font(.subheadline)
-                        .foregroundColor(.secondary)
+                        .themedDetail()
+                        .panelTouchTarget(PanelTouch.isTouchPlatform)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text("Clear All History"))
@@ -486,14 +510,18 @@ struct ClipboardManagerOverlay: View {
             Button(action: { isPresented = false }) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.title2)
-                    .foregroundColor(.secondary)
+                    .themedDetail()
+                    .panelTouchTarget(PanelTouch.isTouchPlatform)
             }
             .buttonStyle(.plain)
             .keyboardShortcut(.escape, modifiers: [])
+            .accessibilityLabel(Text("Close"))
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 12)
-        .padding(.bottom, 8)
+        // Touch buttons fill the row's height instead of adding to it.
+        .padding(.leading, PanelTouch.isTouchPlatform && selectedEntry != nil ? 6 : 16)
+        .padding(.trailing, PanelTouch.isTouchPlatform ? 6 : 16)
+        .padding(.top, PanelTouch.isTouchPlatform ? 4 : 12)
+        .padding(.bottom, PanelTouch.isTouchPlatform ? 0 : 8)
     }
 
     /// UIKit-backed field (SidebarSearchField) so keyboard mode gets
@@ -506,7 +534,7 @@ struct ClipboardManagerOverlay: View {
     private func searchField(proxy: ScrollViewProxy) -> some View {
         HStack {
             Image(systemName: "magnifyingglass")
-                .foregroundColor(.secondary)
+                .themedDetail()
             SidebarSearchField(
                 text: $searchText,
                 placeholder: String(localized: "Search clipboard history"),
@@ -557,12 +585,13 @@ struct ClipboardManagerOverlay: View {
             if !searchText.isEmpty {
                 Button(action: { searchText = "" }) {
                     Image(systemName: "xmark.circle.fill")
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(10)
+        .themedSurface(Color.primary.opacity(0.08))
         .background(Color.primary.opacity(0.08))
         .cornerRadius(8)
         // Keyboard-mode indicator: an overlay stroke, so zero size impact.
@@ -579,7 +608,7 @@ struct ClipboardManagerOverlay: View {
             Text(title)
                 .font(.caption)
                 .fontWeight(.semibold)
-                .foregroundColor(.secondary)
+                .themedDetail()
             Spacer()
         }
         .padding(.horizontal, 16)
@@ -588,24 +617,34 @@ struct ClipboardManagerOverlay: View {
     }
 
     private func hudRow(_ entry: ClipboardEntry, quickSelectIndex: Int? = nil) -> some View {
-        Button {
-            selectedEntryID = entry.id
-        } label: {
-            entryRowContent(entry, quickSelectIndex: quickSelectIndex)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-                .contentShape(Rectangle())
+        let isHighlighted = keyboardMode && entry.id == highlightedEntryID
+        let highlight = Color.accentColor.opacity(isHighlighted ? 0.18 : 0)
+        return ClipboardContextMenuRow(
+            entry: entry,
+            quickSelectIndex: quickSelectIndex,
+            isHighlighted: isHighlighted
+        ) {
+            Button {
+                selectedEntryID = entry.id
+            } label: {
+                entryRowContent(entry, quickSelectIndex: quickSelectIndex)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .themedSurface(highlight)
+            // Keyboard-mode highlight: a background fill, so zero size impact.
+            .background(
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(highlight)
+                    .padding(.horizontal, 8)
+            )
+        } menu: {
+            entryContextMenu(entry)
         }
-        .buttonStyle(.plain)
-        // Keyboard-mode highlight: a background fill, so zero size impact.
-        .background(
-            RoundedRectangle(cornerRadius: 6)
-                .fill(Color.accentColor.opacity(
-                    keyboardMode && entry.id == highlightedEntryID ? 0.18 : 0))
-                .padding(.horizontal, 8)
-        )
-        .id(entry.id)
-        .contextMenu { entryContextMenu(entry) }
+        .equatable()
+        .id(HUDRowID(entry))
     }
 
     // MARK: - Shared row context menu
@@ -681,6 +720,8 @@ struct ClipboardManagerOverlay: View {
                     sheetList
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .themedList()
             .navigationTitle("Clipboard")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -699,7 +740,7 @@ struct ClipboardManagerOverlay: View {
                         isPresented = false
                     } label: {
                         Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
+                            .themedDetail()
                     }
                 }
             }
@@ -722,17 +763,21 @@ struct ClipboardManagerOverlay: View {
         let (pinned, recent) = partitionedEntries
         return List {
             if !pinned.isEmpty {
-                Section(String(localized: "Pinned", comment: "Clipboard list section")) {
+                Section {
                     ForEach(pinned) { entry in
                         sheetRow(entry)
                     }
+                } header: {
+                    Text(String(localized: "Pinned", comment: "Clipboard list section")).themedDetail()
                 }
             }
             if !recent.isEmpty {
-                Section(String(localized: "Recent", comment: "Clipboard list section")) {
+                Section {
                     ForEach(recent) { entry in
                         sheetRow(entry)
                     }
+                } header: {
+                    Text(String(localized: "Recent", comment: "Clipboard list section")).themedDetail()
                 }
             }
         }
@@ -740,37 +785,42 @@ struct ClipboardManagerOverlay: View {
     }
 
     private func sheetRow(_ entry: ClipboardEntry) -> some View {
-        NavigationLink {
-            ClipboardEntryDetailView(
-                entry: entry,
-                style: .sheet,
-                onBack: nil,
-                onCopy: { copyEntry($0) },
-                onPaste: { pasteEntry($0) },
-                onTogglePin: { manager.togglePin($0.id) },
-                onDelete: { manager.delete($0.id) }
-            )
-        } label: {
-            entryRowContent(entry)
-        }
-        .swipeActions(edge: .leading, allowsFullSwipe: true) {
-            Button {
-                manager.togglePin(entry.id)
+        ClipboardContextMenuRow(entry: entry) {
+            NavigationLink {
+                ClipboardEntryDetailView(
+                    entry: entry,
+                    style: .sheet,
+                    onBack: nil,
+                    onCopy: { copyEntry($0) },
+                    onPaste: { pasteEntry($0) },
+                    onTogglePin: { manager.togglePin($0.id) },
+                    onDelete: { manager.delete($0.id) }
+                )
             } label: {
-                entry.pinned
-                    ? Label(String(localized: "Unpin"), systemImage: "pin.slash")
-                    : Label(String(localized: "Pin"), systemImage: "pin")
+                entryRowContent(entry)
             }
-            .tint(.orange)
-        }
-        .swipeActions(edge: .trailing, allowsFullSwipe: true) {
-            Button(role: .destructive) {
-                manager.delete(entry.id)
-            } label: {
-                Label(String(localized: "Delete"), systemImage: "trash")
+            .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                Button {
+                    manager.togglePin(entry.id)
+                } label: {
+                    entry.pinned
+                        ? Label(String(localized: "Unpin"), systemImage: "pin.slash")
+                        : Label(String(localized: "Pin"), systemImage: "pin")
+                }
+                .tint(.orange)
             }
+            .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                Button(role: .destructive) {
+                    manager.delete(entry.id)
+                } label: {
+                    Label(String(localized: "Delete"), systemImage: "trash")
+                }
+            }
+        } menu: {
+            entryContextMenu(entry)
         }
-        .contextMenu { entryContextMenu(entry) }
+        .equatable()
+        .themedRow()
     }
 
     // MARK: - Shared row content
@@ -783,8 +833,9 @@ struct ClipboardManagerOverlay: View {
                 if let quickSelectIndex {
                     Text("\(quickSelectIndex)")
                         .font(.caption.weight(.semibold).monospacedDigit())
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                         .frame(width: 16, height: 16)
+                        .themedSurface(Color.primary.opacity(0.1))
                         .background(
                             RoundedRectangle(cornerRadius: 4)
                                 .fill(Color.primary.opacity(0.1))
@@ -792,7 +843,7 @@ struct ClipboardManagerOverlay: View {
                 } else {
                     Image(systemName: entry.sourceIconName)
                         .font(.subheadline)
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                 }
             }
             .frame(width: 20)
@@ -810,7 +861,7 @@ struct ClipboardManagerOverlay: View {
                     Text(entry.lastUsedAt, style: .relative)
                 }
                 .font(.caption2)
-                .foregroundColor(.secondary)
+                .themedDetail()
                 .lineLimit(1)
             }
 
@@ -819,7 +870,7 @@ struct ClipboardManagerOverlay: View {
             if entry.pinned {
                 Image(systemName: "pin.fill")
                     .font(.caption2)
-                    .foregroundColor(.orange)
+                    .themedForeground(.orange)
                     .padding(.top, 3)
             }
         }
@@ -833,13 +884,13 @@ struct ClipboardManagerOverlay: View {
             Image(systemName: searchText.isEmpty ? "list.clipboard" : "magnifyingglass")
                 .font(.system(size: 40))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(.secondary)
+                .themedDetail()
             Text(searchText.isEmpty ? "No clipboard history yet" : "No matches")
                 .font(.headline)
             if searchText.isEmpty {
                 Text("Text you copy or paste in a terminal will appear here.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .themedDetail()
                     .multilineTextAlignment(.center)
             }
             Spacer()
@@ -860,7 +911,7 @@ struct ClipboardManagerOverlay: View {
                     .font(.headline)
                 Text("Keeps an encrypted, device-only history of copies and pastes made inside the app.")
                     .font(.subheadline)
-                    .foregroundColor(.secondary)
+                    .themedDetail()
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -883,7 +934,7 @@ struct ClipboardManagerOverlay: View {
 
             Label("Encrypted on this device, never synced", systemImage: "lock.fill")
                 .font(.caption2)
-                .foregroundColor(.secondary)
+                .themedDetail()
         }
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 28)
@@ -903,7 +954,7 @@ struct ClipboardManagerOverlay: View {
                 if unlockFailed {
                     Text("Authentication failed")
                         .font(.subheadline)
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                 }
             }
 
@@ -929,6 +980,72 @@ struct ClipboardManagerOverlay: View {
     }
 }
 
+// MARK: - Menu isolation
+
+/// Keyboard and terminal updates replace the HUD's root view. Rebuilding an
+/// open iPad submenu in response can trigger another keyboard update. Keep
+/// the context menu modifier itself behind the equality check on both layouts.
+private struct ClipboardContextMenuRow<Row: View, MenuContent: View>: View, Equatable {
+    let entry: ClipboardEntry
+    var quickSelectIndex: Int? = nil
+    var isHighlighted = false
+    @ViewBuilder let row: () -> Row
+    @ViewBuilder let menu: () -> MenuContent
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        // Coalescing a selection changes text and lastUsedAt under the same ID.
+        // Check the timestamp first to skip comparing large, changed strings.
+        lhs.entry.lastUsedAt == rhs.entry.lastUsedAt &&
+        lhs.entry == rhs.entry &&
+        lhs.quickSelectIndex == rhs.quickSelectIndex &&
+        lhs.isHighlighted == rhs.isHighlighted
+    }
+
+    var body: some View {
+        row().contextMenuWithIcons(menuItems: menu)
+    }
+}
+
+private struct ClipboardTransformMenu: View, Equatable {
+    let entry: ClipboardEntry
+    let selectedTransform: ClipboardTransform?
+    let onSelect: (ClipboardTransform) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        // The selection callback captures the entry's input, but pinning,
+        // usage timestamps and in-flight results don't affect the picker.
+        lhs.entry.id == rhs.entry.id &&
+        lhs.entry.text == rhs.entry.text &&
+        lhs.selectedTransform?.id == rhs.selectedTransform?.id
+    }
+
+    var body: some View {
+        MenuWithIcons {
+            ForEach(ClipboardTransform.Category.allCases) { category in
+                let transforms = ClipboardTransformCatalog.transforms(in: category)
+                if !transforms.isEmpty {
+                    Menu(category.displayName) {
+                        ForEach(transforms) { transform in
+                            Button {
+                                onSelect(transform)
+                            } label: {
+                                Label(transform.name, systemImage: transform.icon)
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(selectedTransform?.name ?? String(localized: "Choose…", comment: "Transform picker placeholder"))
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+            }
+            .font(.subheadline)
+        }
+    }
+}
+
 // MARK: - Entry detail + transforms
 
 struct ClipboardEntryDetailView: View {
@@ -949,6 +1066,7 @@ struct ClipboardEntryDetailView: View {
     /// Pops the pushed detail in the iPhone sheet (NavigationStack). No-op in the
     /// HUD, where the parent swaps back to the list via `onDelete`.
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
 
     private var selectedTransform: ClipboardTransform? {
         guard let id = selectedTransformID else { return nil }
@@ -956,6 +1074,7 @@ struct ClipboardEntryDetailView: View {
     }
 
     var body: some View {
+        let labels = sheetThemeColors?.labels
         ScrollView {
             VStack(alignment: .leading, spacing: 12) {
                 metadataRow
@@ -971,6 +1090,12 @@ struct ClipboardEntryDetailView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
         }
+        // The navigation link's row can have the opposite scheme from the page.
+        .environment(\.themeLabels, labels)
+        .transformEnvironment(\.colorScheme) { scheme in
+            if let labels { scheme = labels.scheme }
+        }
+        .background(style == .sheet ? sheetThemeColors?.background.ignoresSafeArea() : nil)
         .navigationTitle(style == .sheet ? Text("Entry") : Text(verbatim: ""))
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear {
@@ -981,18 +1106,18 @@ struct ClipboardEntryDetailView: View {
     private var metadataRow: some View {
         HStack(spacing: 6) {
             Image(systemName: entry.sourceIconName)
-                .foregroundColor(.secondary)
+                .themedDetail()
             Text(entry.sourceLabel)
             Text(verbatim: "·")
             Text(entry.createdAt.formatted(date: .abbreviated, time: .shortened))
             Spacer()
             if entry.pinned {
                 Image(systemName: "pin.fill")
-                    .foregroundColor(.orange)
+                    .themedForeground(.orange)
             }
         }
         .font(.caption)
-        .foregroundColor(.secondary)
+        .themedDetail()
     }
 
     private var fullTextBox: some View {
@@ -1045,7 +1170,8 @@ struct ClipboardEntryDetailView: View {
             .accessibilityLabel(Text("Delete"))
         }
         .font(.subheadline)
-        .controlSize(.small)
+        // Full-size buttons on touch; the Mac HUD keeps them compact.
+        .controlSize(PanelTouch.isTouchPlatform ? .regular : .small)
     }
 
     // MARK: Transforms
@@ -1059,29 +1185,8 @@ struct ClipboardEntryDetailView: View {
 
                 Spacer()
 
-                Menu {
-                    ForEach(ClipboardTransform.Category.allCases) { category in
-                        let transforms = ClipboardTransformCatalog.transforms(in: category)
-                        if !transforms.isEmpty {
-                            Menu(category.displayName) {
-                                ForEach(transforms) { transform in
-                                    Button {
-                                        select(transform)
-                                    } label: {
-                                        Label(transform.name, systemImage: transform.icon)
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(selectedTransform?.name ?? String(localized: "Choose…", comment: "Transform picker placeholder"))
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.caption2)
-                    }
-                    .font(.subheadline)
-                }
+                ClipboardTransformMenu(entry: entry, selectedTransform: selectedTransform, onSelect: select)
+                    .equatable()
             }
 
             if let transform = selectedTransform {
@@ -1138,7 +1243,7 @@ struct ClipboardEntryDetailView: View {
                             Image(systemName: "exclamationmark.triangle")
                         }
                         .font(.caption)
-                        .foregroundColor(.orange)
+                        .themedForeground(.orange)
 
                     case nil:
                         EmptyView()
@@ -1222,6 +1327,7 @@ private struct BoundedMonospacedTextBox: View {
                     .padding(8)
             }
             .frame(maxHeight: 140)
+            .themedSurface(background)
             .background(background)
             .cornerRadius(8)
 
@@ -1231,7 +1337,7 @@ private struct BoundedMonospacedTextBox: View {
                 Text(String(localized: "Showing first \(shown) of \(total)",
                             comment: "Footer under a truncated clipboard text preview; arguments are formatted byte sizes like '16 KB' and '1 MB'"))
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .themedDetail()
             }
         }
     }

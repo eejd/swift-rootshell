@@ -1,101 +1,50 @@
 import Foundation
 import Citadel
 
-// MARK: - Key Security Options
-
-/// Controls where and how the key is stored in the keychain
-nonisolated enum KeyStorageLevel: String, Codable, CaseIterable, Sendable {
-    /// Key stays on this device only - not included in backups or sync
-    case deviceOnly
-    /// Key is included in encrypted device backups but not synced to iCloud
-    case backupOnly
-    /// Key syncs across devices via iCloud Keychain
-    case iCloudSync
-
-    var displayName: String {
-        switch self {
-        case .deviceOnly: return String(localized: "This Device Only", comment: "Key storage: device only")
-        case .backupOnly: return String(localized: "Include in Backups", comment: "Key storage: include in backups")
-        case .iCloudSync: return String(localized: "Sync with iCloud", comment: "Key storage: iCloud sync")
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .deviceOnly:
-            return String(localized: "Key stays on this device only. Not included in backups or sync. Lost if device is reset.", comment: "Key storage description: device only")
-        case .backupOnly:
-            return String(localized: "Key is included in encrypted device backups but not synced to iCloud.", comment: "Key storage description: include in backups")
-        case .iCloudSync:
-            return String(localized: "Key syncs across your devices via iCloud Keychain.", comment: "Key storage description: iCloud sync")
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .deviceOnly: return "iphone"
-        case .backupOnly: return "externaldrive"
-        case .iCloudSync: return "icloud"
-        }
-    }
-}
-
-/// Controls when biometric/passcode authentication is required to use the key
-nonisolated enum KeyAuthRequirement: String, Codable, CaseIterable, Sendable {
-    static let iCloudAuthenticationAdvisory = String(
-        localized: "For iCloud-synced keys, rootshell enforces this prompt before use; the synchronized Keychain item itself cannot use a device-bound access control.",
-        comment: "Advisory explaining the app-level authentication gate for synchronized SSH and GPG keys"
-    )
-
-    /// No additional authentication required beyond device unlock
-    case none
-    /// Authenticate once per session (time-based expiry)
-    case perSession
-    /// Authenticate every time the key is used for signing
-    case perUse
-
-    var displayName: String {
-        switch self {
-        case .none: return String(localized: "None", comment: "Key auth requirement: none")
-        case .perSession: return String(localized: "Once Per Session", comment: "Key auth requirement: per session")
-        case .perUse: return String(localized: "Every Time", comment: "Key auth requirement: every use")
-        }
-    }
-
-    var description: String {
-        switch self {
-        case .none:
-            return String(localized: "No additional authentication required.", comment: "Key auth requirement description: none")
-        case .perSession:
-            return String(localized: "Authenticate once when you first use this key after opening the app.", comment: "Key auth requirement description: per session")
-        case .perUse:
-            return String(localized: "Authenticate every time this key is used for a connection.", comment: "Key auth requirement description: every use")
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .none: return "lock.open"
-        case .perSession: return "timer"
-        case .perUse: return "faceid"
-        }
-    }
-}
-
 // MARK: - SSH Key Model
 
 /// Represents an SSH private key stored in the keychain
-/// Metadata for an SSH key whose P-256 private key is generated inside the
+/// Metadata for an SSH key whose private key is generated inside the
 /// Secure Enclave and can never be read by software (not even this app).
 /// Only the public point is retained here so the SSH wire blob and
 /// fingerprint can be rebuilt without touching the Keychain. The opaque
 /// `dataRepresentation` reference (device-bound, useless elsewhere) lives in
 /// the Keychain under the private-key service, like any other key id.
 nonisolated struct SecureEnclaveKeyInfo: Codable, Hashable, Sendable {
-    /// Uncompressed EC public point (65 bytes: 0x04 || x || y).
+    /// Uncompressed EC public point (0x04 || x || y: 65 bytes for P-256, 97 for P-384).
+    /// For the ML-DSA-87 + P-384 composite this is its P-384 half.
     let publicKeyX963: Data
     /// When the enclave key was generated.
     let createdDate: Date
+}
+
+/// Kinds of key the Secure Enclave can generate.
+nonisolated enum SecureEnclaveKeyKind: Hashable, Sendable {
+    case p256
+    /// Generation throws on a device whose enclave rejects this curve.
+    case p384
+    /// Post-quantum composite: an ML-DSA-87 key and a P-384 key, both in the
+    /// enclave. Generation throws where the enclave lacks either.
+    case mldsa87P384
+
+    var keyType: SSHKey.KeyType {
+        switch self {
+        case .p256: return .secureEnclaveP256
+        case .p384: return .secureEnclaveP384
+        case .mldsa87P384: return .secureEnclaveMLDSA87P384
+        }
+    }
+
+    /// Whether this OS can generate the kind at all. Enclave ML-DSA needs iOS 26.
+    var isAvailable: Bool {
+        switch self {
+        case .p256, .p384:
+            return true
+        case .mldsa87P384:
+            if #available(iOS 26, macOS 26, macCatalyst 26, visionOS 26, *) { return true }
+            return false
+        }
+    }
 }
 
 /// An OpenSSH user certificate attached to a key (the contents of a `-cert.pub`
@@ -242,7 +191,7 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
     /// Apple FIDO2 credential info (for sk-ecdsa-sha2-nistp256 keys via AuthenticationServices)
     var appleFIDO2Info: AppleFIDO2CredentialInfo?
 
-    /// Secure Enclave metadata (for keys whose P-256 private key is
+    /// Secure Enclave metadata (for keys whose private key is
     /// generated in and never leaves the Secure Enclave). All-platform —
     /// the Secure Enclave exists on iOS, iPadOS, macOS (Apple silicon / T2),
     /// and visionOS. Presence marks the key as hardware-protected with no
@@ -258,14 +207,24 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
     /// renewed from the OIDC provider rather than a CA-issued one.
     var openPubkeyInfo: OpenPubkeyInfo?
 
+    /// Smallstep (step-ca) identity metadata. Present when this key was
+    /// created via "Sign In with Smallstep": an ordinary software key whose
+    /// certificate is short-lived and re-issued by the CA.
+    var stepCAInfo: StepCAInfo?
+
     /// External-agent metadata (nil unless this key is served by a local
     /// OpenSSH agent on macOS). Decodable on every platform so a stray
     /// record can't crash decode; only the Catalyst Standalone build can
     /// actually sign with it.
     var externalAgentInfo: ExternalAgentKeyInfo?
+    var nativeFIDO2Info: NativeFIDO2Info?
 
     /// True when this key is an OpenPubkey identity.
     var isOpenPubkey: Bool { openPubkeyInfo != nil }
+
+    /// True when this key's certificate is renewed by the app (OpenPubkey
+    /// or step-ca) rather than imported by hand.
+    var hasManagedCertificate: Bool { openPubkeyInfo != nil || stepCAInfo != nil }
 
     /// True when this key is served by an external OpenSSH agent.
     var isExternalAgentKey: Bool { externalAgentInfo != nil }
@@ -282,6 +241,7 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
 
     /// Returns the correct SSH key type string, considering YubiKey algorithm for PIV keys
     var effectiveSSHKeyTypeString: String {
+        if let nativeFIDO2Info { return nativeFIDO2Info.algorithm }
         // Agent keys carry their real algorithm in the info struct; the
         // KeyType value is just the "SSH Agent" umbrella.
         if let externalAgentInfo = externalAgentInfo {
@@ -329,6 +289,7 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         self.secureEnclaveInfo = nil
         self.userCertificate = nil
         self.openPubkeyInfo = nil
+        self.stepCAInfo = nil
         self.externalAgentInfo = nil
     }
 
@@ -341,7 +302,8 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         case yubiKeyInfo, appleFIDO2Info, secureEnclaveInfo
         case userCertificate
         case openPubkeyInfo
-        case externalAgentInfo
+        case stepCAInfo
+        case externalAgentInfo, nativeFIDO2Info
     }
 
     init(from decoder: Decoder) throws {
@@ -367,6 +329,8 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         secureEnclaveInfo = try container.decodeIfPresent(SecureEnclaveKeyInfo.self, forKey: .secureEnclaveInfo)
         userCertificate = try container.decodeIfPresent(SSHUserCertificateInfo.self, forKey: .userCertificate)
         openPubkeyInfo = try container.decodeIfPresent(OpenPubkeyInfo.self, forKey: .openPubkeyInfo)
+        stepCAInfo = try container.decodeIfPresent(StepCAInfo.self, forKey: .stepCAInfo)
+        nativeFIDO2Info = try container.decodeIfPresent(NativeFIDO2Info.self, forKey: .nativeFIDO2Info)
         externalAgentInfo = try container.decodeIfPresent(ExternalAgentKeyInfo.self, forKey: .externalAgentInfo)
     }
 
@@ -389,6 +353,8 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         try container.encodeIfPresent(secureEnclaveInfo, forKey: .secureEnclaveInfo)
         try container.encodeIfPresent(userCertificate, forKey: .userCertificate)
         try container.encodeIfPresent(openPubkeyInfo, forKey: .openPubkeyInfo)
+        try container.encodeIfPresent(stepCAInfo, forKey: .stepCAInfo)
+        try container.encodeIfPresent(nativeFIDO2Info, forKey: .nativeFIDO2Info)
         try container.encodeIfPresent(externalAgentInfo, forKey: .externalAgentInfo)
     }
 
@@ -404,14 +370,19 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         case yubiKeyPIV = "YubiKey PIV"
         case yubiKeyFIDO2 = "YubiKey FIDO2"
 
-        // Apple FIDO2 (via AuthenticationServices - cross-platform USB-C/NFC/Lightning)
+        // Resident SSH credential accessed directly through CTAP2.
+        case nativeFIDO2 = "Native OpenSSH Security Key"
+
+        // Apple FIDO2 via AuthenticationServices
         case appleFIDO2 = "FIDO2 Security Key"
 
         // Apple platform passkey (AuthenticationServices; any passkey provider)
         case applePasskey = "Passkey"
 
-        // Secure Enclave (P-256, hardware-protected; private key never leaves the device)
+        // Secure Enclave (hardware-protected; private key never leaves the device)
         case secureEnclaveP256 = "Secure Enclave P-256"
+        case secureEnclaveP384 = "Secure Enclave P-384"
+        case secureEnclaveMLDSA87P384 = "Secure Enclave ML-DSA-87 + P-384"
 
         // External OpenSSH agent (1Password, Secretive, ssh-agent) on macOS.
         // The umbrella type for any algorithm; the real algorithm string
@@ -419,9 +390,11 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         case externalAgent = "SSH Agent"
 
         // Post-quantum key types. Raw values are persisted in key
-        // metadata — never change them. mldsa44Ed25519 is the OpenSSH 10.4+
-        // composite; the pure ML-DSA types interop with OQS-style servers.
+        // metadata — never change them. mldsa44Ed25519 is the OpenSSH 10.6+
+        // composite and mldsa87P384 the one that followed it; the pure
+        // ML-DSA types interop with OQS-style servers.
         case mldsa44Ed25519 = "ML-DSA-44 + Ed25519"
+        case mldsa87P384 = "ML-DSA-87 + ECDSA P-384"
         case mldsa44 = "ML-DSA-44"
         case mldsa65 = "ML-DSA-65"
         case mldsa87 = "ML-DSA-87"
@@ -441,11 +414,15 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
             case .ecdsaP521: return "P521"
             case .yubiKeyPIV: return "PIV"
             case .yubiKeyFIDO2: return "FIDO2"
+            case .nativeFIDO2: return "SK"
             case .appleFIDO2: return "FIDO2"
             case .applePasskey: return "PASSKEY"
             case .secureEnclaveP256: return "SE P256"
+            case .secureEnclaveP384: return "SE P384"
+            case .secureEnclaveMLDSA87P384: return "SE MLDSA87"
             case .externalAgent: return "AGENT"
             case .mldsa44Ed25519: return "MLDSA44"
+            case .mldsa87P384: return "MLDSA87"
             case .mldsa44: return "MLDSA44"
             case .mldsa65: return "MLDSA65"
             case .mldsa87: return "MLDSA87"
@@ -462,11 +439,11 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
             case .ecdsaP521: return "purple"
             case .yubiKeyPIV: return "yellow"
             case .yubiKeyFIDO2: return "cyan"
-            case .appleFIDO2: return "teal"
+            case .nativeFIDO2, .appleFIDO2: return "teal"
             case .applePasskey: return "blue"
-            case .secureEnclaveP256: return "indigo"
+            case .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384: return "indigo"
             case .externalAgent: return "mint"
-            case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87: return "pink"
+            case .mldsa44Ed25519, .mldsa87P384, .mldsa44, .mldsa65, .mldsa87: return "pink"
             }
         }
 
@@ -483,8 +460,12 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
             case .appleFIDO2: return "sk-ecdsa-sha2-nistp256@openssh.com"  // Apple FIDO2 is ECDSA P-256 only
             case .applePasskey: return "sk-ecdsa-sha2-nistp256@openssh.com"
             case .secureEnclaveP256: return "ecdsa-sha2-nistp256"  // Standard ECDSA P-256; key lives in the Secure Enclave
+            case .secureEnclaveP384: return "ecdsa-sha2-nistp384"
+            case .secureEnclaveMLDSA87P384: return MLDSA87P384SSH.algorithmName
+            case .nativeFIDO2: return "sk" // Use effectiveSSHKeyTypeString for the actual algorithm.
             case .externalAgent: return "ssh-ed25519"  // Placeholder; agent keys resolve via effectiveSSHKeyTypeString
             case .mldsa44Ed25519: return MLDSA44Ed25519SSH.algorithmName
+            case .mldsa87P384: return MLDSA87P384SSH.algorithmName
             case .mldsa44: return "ssh-mldsa44"
             case .mldsa65: return "ssh-mldsa65"
             case .mldsa87: return "ssh-mldsa87"
@@ -494,7 +475,8 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         /// Whether this is a hardware security key type
         var isHardwareKey: Bool {
             switch self {
-            case .yubiKeyPIV, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256:
+            case .yubiKeyPIV, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey,
+                 .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384:
                 return true
             case .externalAgent:
                 // Not hardware, but shares the property that matters most
@@ -508,7 +490,7 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         /// Whether this key type requires physical presence to sign
         var requiresPhysicalPresence: Bool {
             switch self {
-            case .yubiKeyFIDO2, .appleFIDO2, .applePasskey:
+            case .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey:
                 return true  // FIDO2 always requires touch
             default:
                 return false  // Secure Enclave presence is governed by the per-key authRequirement, not the type
@@ -523,9 +505,10 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
         var hasSoftwareAccess: Bool {
             switch self {
             case .rsa, .ed25519, .ecdsaP256, .ecdsaP384, .ecdsaP521,
-                 .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+                 .mldsa44Ed25519, .mldsa87P384, .mldsa44, .mldsa65, .mldsa87:
                 return true
-            case .yubiKeyPIV, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .externalAgent:
+            case .yubiKeyPIV, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey,
+                 .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384, .externalAgent:
                 return false
             }
         }
@@ -547,5 +530,49 @@ nonisolated struct SSHKey: Codable, Identifiable, Hashable, Sendable {
             result.append(char)
         }
         return result.uppercased()
+    }
+
+    /// Key length in bits, as `ssh-keygen -l` reports it. Nil when unknown.
+    var keySizeBits: Int? {
+        if let publicKeyBlob, let bits = Self.keySizeBits(publicKeyBlob: publicKeyBlob) { return bits }
+        switch yubiKeyInfo?.algorithm {
+        case .rsa2048: return 2048
+        case .rsa4096: return 4096
+        default: return Self.keySizeBits(algorithm: effectiveSSHKeyTypeString)
+        }
+    }
+
+    /// Bit length of an SSH wire-format public key: the RSA modulus, or the curve size.
+    static func keySizeBits(publicKeyBlob: Data) -> Int? {
+        var bytes = publicKeyBlob[...]
+        guard let name = readSSHString(&bytes).flatMap({ String(data: $0, encoding: .utf8) }) else { return nil }
+        guard name == "ssh-rsa" else { return keySizeBits(algorithm: name) }
+        guard readSSHString(&bytes) != nil, let modulus = readSSHString(&bytes) else { return nil }
+        return modulusBits(modulus)
+    }
+
+    /// Bit length of a big-endian RSA modulus.
+    static func modulusBits(_ modulus: Data) -> Int? {
+        guard let first = modulus.firstIndex(where: { $0 != 0 }) else { return nil }
+        return (modulus.endIndex - first - 1) * 8 + (8 - modulus[first].leadingZeroBitCount)
+    }
+
+    /// Curve size implied by an algorithm name. RSA and ML-DSA have none.
+    static func keySizeBits(algorithm: String) -> Int? {
+        let name = algorithm.lowercased()
+        if name.contains("mldsa") { return nil }
+        if name.contains("nistp256") || name.contains("ed25519") { return 256 }
+        if name.contains("nistp384") { return 384 }
+        if name.contains("nistp521") { return 521 }
+        return nil
+    }
+
+    private static func readSSHString(_ bytes: inout Data.SubSequence) -> Data? {
+        guard bytes.count >= 4 else { return nil }
+        let length = bytes.prefix(4).reduce(0) { ($0 << 8) | Int($1) }
+        bytes = bytes.dropFirst(4)
+        guard length <= bytes.count else { return nil }
+        defer { bytes = bytes.dropFirst(length) }
+        return Data(bytes.prefix(length))
     }
 }

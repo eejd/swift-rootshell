@@ -6,10 +6,13 @@ struct SSHKeyManagementView: View {
     @State private var showingCertImportSheet = false
     @State private var showingGenerate = false
     @State private var showingOpenPubkeySignIn = false
+    @State private var showingStepCASignIn = false
     @State private var showingDeleteConfirmation = false
     @State private var showingPasskeySheet = false
+    @State private var showingYubiKey = false
     #if !os(visionOS)
     @State private var showingFIDO2KeySheet = false
+    @State private var showingNativeSecurityKey = false
     #endif
     #if targetEnvironment(macCatalyst) && STANDALONE
     @State private var showingExternalAgents = false
@@ -18,25 +21,46 @@ struct SSHKeyManagementView: View {
     @State private var showingError = false
     @State private var errorMessage = ""
 
+    @State private var headerPuff = 0
+
     var body: some View {
         List {
-            if sshKeyManager.savedKeys.isEmpty {
+            Section {
+                SSHKeysHeaderView(
+                    keyCount: sshKeyManager.savedKeys.count,
+                    puffTrigger: headerPuff
+                )
+                .listRowInsets(EdgeInsets())
+                .listRowBackground(Color.clear)
+            }
+            .onChange(of: sshKeyManager.savedKeys.count) { old, new in
+                if new > old { headerPuff += 1 }
+            }
+
+            // Above the keys, so a long list never buries it.
+            let yubiKeyCount = sshKeyManager.savedKeys.count { $0.yubiKeyInfo != nil }
+            if yubiKeyCount > 0 {
                 Section {
-                    VStack(spacing: 12) {
-                        Image(systemName: "key.fill").font(.system(size: 48)).foregroundColor(.secondary).padding(.top, 20)
-
-                        Text("No SSH Keys").font(.headline)
-
-                        Text("Generate or import an SSH key to use for authentication").font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(
-                            .center
-                        ).padding(.bottom, 20)
-                    }.frame(maxWidth: .infinity).listRowBackground(Color.clear)
+                    NavigationLink {
+                        YubiKeyManagementView()
+                            .settingsCloseItem()
+                    } label: {
+                        HStack {
+                            Image(systemName: "key.viewfinder").themedForeground(.orange)
+                            Text("YubiKey")
+                            Spacer()
+                            Text("^[\(yubiKeyCount) key](inflect: true)").themedForeground(.secondary).font(.subheadline)
+                        }
+                    }.themedRow()
                 }
-            } else {
+            }
+
+            if !sshKeyManager.savedKeys.isEmpty {
                 Section {
                     ForEach(sshKeyManager.savedKeys) { key in
                         NavigationLink {
                             SSHKeyDetailView(key: key)
+                                .settingsCloseItem()
                         } label: {
                             SSHKeyRow(
                                 key: key,
@@ -47,30 +71,12 @@ struct SSHKeyManagementView: View {
                     }.onDelete(perform: deleteKeys).themedRow()
                 }
             }
-
-            // YubiKey Section
-            Section {
-                NavigationLink {
-                    YubiKeyManagementView()
-                } label: {
-                    HStack {
-                        Image(systemName: "key.viewfinder").foregroundStyle(.orange)
-                        Text("YubiKey")
-                        Spacer()
-                        let yubiKeyCount = sshKeyManager.savedKeys.filter { $0.yubiKeyInfo != nil }.count
-                        if yubiKeyCount > 0 { Text("\(yubiKeyCount) keys").foregroundColor(.secondary).font(.subheadline) }
-                    }
-                }.themedRow()
-            } header: {
-                Text("Hardware Keys")
-            } footer: {
-                Text("Manage YubiKey hardware security keys for SSH authentication").font(.caption)
-            }
-
-            Section { Text("SSH keys are stored securely in the system Keychain").font(.caption).foregroundColor(.secondary).themedRow() }
-        }.themedList().refreshable { await sshKeyManager.refreshKeysAsync() }.navigationTitle("SSH Keys").navigationBarTitleDisplayMode(.inline).toolbar {
+        }.themedList().refreshable {
+            await sshKeyManager.refreshKeysAsync()
+            headerPuff += 1
+        }.navigationTitle("SSH Keys").navigationBarTitleDisplayMode(.inline).toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
-                Menu {
+                MenuWithIcons {
                     Button(action: { showingGenerate = true }) { Label("Generate New Key", systemImage: "wand.and.stars") }
 
                     Button(action: { showingImport = true }) { Label("Import Existing Key", systemImage: "square.and.arrow.down") }
@@ -78,6 +84,8 @@ struct SSHKeyManagementView: View {
                     Button(action: { showingCertImportSheet = true }) { Label("Import Certificate", systemImage: "checkmark.seal") }
 
                     Button(action: { showingOpenPubkeySignIn = true }) { Label("Sign In with OpenPubkey", systemImage: "person.badge.key") }
+
+                    Button(action: { showingStepCASignIn = true }) { Label("Sign In with Smallstep", systemImage: "checkmark.shield") }
 
                     #if targetEnvironment(macCatalyst) && STANDALONE
                     Button(action: { showingExternalAgents = true }) { Label("Import from SSH Agent", systemImage: "key.radiowaves.forward") }
@@ -87,8 +95,21 @@ struct SSHKeyManagementView: View {
 
                     Button(action: { showingPasskeySheet = true }) { Label("Passkey", systemImage: "person.badge.key.fill") }
 
+                    Button(action: { showingYubiKey = true }) { Label("YubiKey", systemImage: "key.viewfinder") }
+
                     #if !os(visionOS)
                     Button(action: { showingFIDO2KeySheet = true }) { Label("FIDO2 Security Key", systemImage: "key.viewfinder") }
+                    #endif
+                    #if os(iOS) && (!targetEnvironment(macCatalyst) || STANDALONE)
+                    if NativeSecurityKey.isAvailable {
+                        Button(action: { showingNativeSecurityKey = true }) {
+                            #if targetEnvironment(macCatalyst)
+                            Label("Native OpenSSH Security Key (Mac USB)", systemImage: "desktopcomputer")
+                            #else
+                            Label("Native OpenSSH Security Key (iPhone NFC)", systemImage: "wave.3.right")
+                            #endif
+                        }
+                    }
                     #endif
                 } label: {
                     Image(systemName: "plus")
@@ -107,9 +128,16 @@ struct SSHKeyManagementView: View {
         .navigationDestination(isPresented: $showingOpenPubkeySignIn) {
             OpenPubkeySignInView(embedInNavigationStack: false)
         }
+        .navigationDestination(isPresented: $showingStepCASignIn) {
+            StepCASignInView(embedInNavigationStack: false)
+        }
+        #if os(iOS) && (!targetEnvironment(macCatalyst) || STANDALONE)
+        .navigationDestination(isPresented: $showingNativeSecurityKey) { NativeSecurityKeyView() }
+        #endif
         #if targetEnvironment(macCatalyst) && STANDALONE
         .navigationDestination(isPresented: $showingExternalAgents) { ExternalSSHAgentsView() }
         #endif
+        .navigationDestination(isPresented: $showingYubiKey) { YubiKeyManagementView().settingsCloseItem() }
         .navigationDestination(isPresented: $showingPasskeySheet) {
             GenerateAppleFIDO2KeyView(backing: .platformPasskey)
         }
@@ -162,9 +190,6 @@ struct SSHKeyRow: View {
     /// Legacy-encrypted key that needs a one-time manual unlock on this device
     let needsUnlock: Bool
 
-    /// Fixed width for badge alignment (accommodates "ED25519")
-    private static let badgeWidth: CGFloat = 62
-
     /// Backward-compatible initializer
     init(key: SSHKey, isDefault: Bool) {
         self.key = key
@@ -180,69 +205,51 @@ struct SSHKeyRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            // Key type badge with fixed width for alignment
-            Text(key.keyType.shortName).font(.caption.bold()).foregroundStyle(keyTypeColor).frame(width: Self.badgeWidth).padding(.vertical, 4).background(
-                keyTypeColor.opacity(0.18)
-            ).cornerRadius(6)
+            KeyTypeBadge(key: key)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                    Text(key.name).font(.body).lineLimit(1)
+                    Text(key.badgedName).font(.body).lineLimit(1)
+                        .alignmentGuide(.listRowSeparatorLeading) { $0[.leading] }
+
+                    KeyLocationMark(key: key)
 
                     if let priority = defaultPriority {
                         // Show priority badge for default keys
                         HStack(spacing: 2) {
-                            Image(systemName: "star.fill").font(.caption2)
+                            Image(systemName: "star.fill")
                             if priority > 0 { Text("\(priority + 1)").font(.caption2.bold()) }
-                        }.foregroundColor(.yellow).padding(.horizontal, 4).padding(.vertical, 2).background(Color.yellow.opacity(0.2)).cornerRadius(4)
+                        }
+                        .keyStatusBadge(.yellow)
                     }
 
-                    if let opk = key.openPubkeyInfo {
-                        // OpenPubkey badge: colored by ID token expiry (the
-                        // cert itself never expires at the SSH level).
-                        Image(systemName: opk.isExpired ? "person.badge.key.fill" : "person.badge.key").font(.caption2).foregroundColor(
-                            openPubkeyBadgeColor(opk)
-                        ).padding(.horizontal, 4).padding(.vertical, 2).background(openPubkeyBadgeColor(opk).opacity(0.2)).cornerRadius(4)
+                    if key.hasManagedCertificate, let expiry = key.managedCertificateExpiry {
+                        // OpenPubkey / Smallstep badge: colored by how soon the app
+                        // must renew (OpenPubkey: ID token expiry; step-ca: cert expiry).
+                        let expired = expiry.timeIntervalSinceNow <= 0
+                        Image(systemName: expired ? "person.badge.key.fill" : "person.badge.key")
+                            .keyStatusBadge(managedCertificateBadgeColor(expiry))
                     } else if let cert = key.userCertificate {
                         // Certificate badge: green valid, orange expiring soon, red expired
-                        Image(systemName: cert.isExpired ? "xmark.seal.fill" : "checkmark.seal.fill").font(.caption2).foregroundColor(
-                            certificateBadgeColor(cert)
-                        ).padding(.horizontal, 4).padding(.vertical, 2).background(certificateBadgeColor(cert).opacity(0.2)).cornerRadius(4)
+                        Image(systemName: cert.isExpired ? "xmark.seal.fill" : "checkmark.seal.fill")
+                            .keyStatusBadge(certificateBadgeColor(cert))
                     }
 
                     if needsUnlock {
-                        Image(systemName: "exclamationmark.triangle.fill").font(.caption2).foregroundColor(.orange).padding(
-                            .horizontal, 4
-                        ).padding(.vertical, 2).background(Color.orange.opacity(0.2)).cornerRadius(4)
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .keyStatusBadge(.orange)
                     }
                 }
 
                 // Fingerprint with middle truncation to show both ends
-                Text("SHA256:\(key.fingerprint)").font(.caption.monospaced()).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle)
+                Text("SHA256:\(key.fingerprint)").font(.caption.monospaced()).themedDetail().lineLimit(1).truncationMode(.middle)
 
                 // Created date
-                Text(key.createdDate, format: .dateTime.month(.abbreviated).day().year()).font(.caption2).foregroundStyle(.tertiary)
+                Text(key.createdDate, format: .dateTime.month(.abbreviated).day().year()).font(.caption2).themedDetail(tertiary: true)
             }
 
             Spacer()
         }.padding(.vertical, 4).contentShape(Rectangle())
-    }
-
-    private var keyTypeColor: Color {
-        switch key.keyType {
-        case .rsa: return .red
-        case .ed25519: return .blue
-        case .ecdsaP256: return .green
-        case .ecdsaP384: return .orange
-        case .ecdsaP521: return .purple
-        case .yubiKeyPIV: return .yellow
-        case .yubiKeyFIDO2: return .cyan
-        case .appleFIDO2: return .teal
-        case .applePasskey: return .blue
-        case .secureEnclaveP256: return .indigo
-        case .externalAgent: return .mint
-        case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87: return .pink
-        }
     }
 
     private func certificateBadgeColor(_ cert: SSHUserCertificateInfo) -> Color {
@@ -251,9 +258,10 @@ struct SSHKeyRow: View {
         return .green
     }
 
-    private func openPubkeyBadgeColor(_ info: OpenPubkeyInfo) -> Color {
-        if info.isExpired { return .red }
-        if info.tokenExpiry.timeIntervalSinceNow < 3600 { return .orange }
+    private func managedCertificateBadgeColor(_ expiry: Date) -> Color {
+        let remaining = expiry.timeIntervalSinceNow
+        if remaining <= 0 { return .red }
+        if remaining < 3600 { return .orange }
         return .green
     }
 }

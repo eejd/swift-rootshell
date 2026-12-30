@@ -40,16 +40,25 @@ struct VNCFormState: Hashable {
     var password: String = ""
     var savePassword: Bool = true
     var security: VNCConnectionConfig.SecurityPreference = .automatic
+    var sessionPreference: VNCConnectionConfig.SessionPreference = .shareConsole
     var quality: VNCConnectionConfig.QualityMode = .adaptive
+    var highPerformanceBandwidth: VNCConnectionConfig.HighPerformanceBandwidth = .automatic
+    var streamResolution: VNCConnectionConfig.StreamResolution = .original
     var keyboardToolbar: VNCConnectionConfig.KeyboardToolbarPreference = .followAppSetting
+    var remoteSystem: VNCConnectionConfig.RemoteSystemPreference = .automatic
     var automaticallyEnterFullScreen: Bool = false
+    var automaticallyEnableCurtainMode: Bool = false
 
     /// Raw package enum values; nil = package default. Kept raw so the
     /// persisted config stays decoupled from package enum evolution.
     var displaySizingModeRaw: String?
     var displayModeRaw: String?
     var enableRemoteAudio: Bool = true
+    var syncVideoToAudio: Bool = false
     var promptForLoginPasswordAtLoginWindow: Bool = true
+
+    /// Action run before an intentional disconnect.
+    var preDisconnect = VNCPreDisconnectAction()
 
     var jumpSelection: VNCJumpSelection = .none
     var jumpSSHProfileID: UUID?
@@ -77,14 +86,21 @@ struct VNCFormState: Hashable {
         port = "\(config.port)"
         username = config.username ?? ""
         security = config.security
+        sessionPreference = config.sessionPreference
         quality = config.quality
+        highPerformanceBandwidth = config.highPerformanceBandwidth
+        streamResolution = config.streamResolution
         keyboardToolbar = config.keyboardToolbar
+        remoteSystem = config.remoteSystem
         automaticallyEnterFullScreen = config.automaticallyEnterFullScreen
+        automaticallyEnableCurtainMode = config.automaticallyEnableCurtainMode
         displaySizingModeRaw = config.displaySizingModeRaw
         displayModeRaw = config.displayModeRaw
         enableRemoteAudio = config.enableRemoteAudio
+        syncVideoToAudio = config.syncVideoToAudio
         promptForLoginPasswordAtLoginWindow =
             config.promptForLoginPasswordAtLoginWindow
+        preDisconnect = config.preDisconnectAction
 
         switch config.jump {
         case .none:
@@ -120,10 +136,26 @@ struct VNCFormState: Hashable {
 
     // MARK: Validation
 
+    var sessionPreferenceError: String? {
+        sessionPreference.validationError(username: username, security: security)
+    }
+
     var isValid: Bool {
-        guard !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        guard sessionPreferenceError == nil,
+              !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               let portNum = Int(port), portNum > 0 && portNum <= 65535 else {
             return false
+        }
+
+        switch preDisconnect.kind {
+        case .shortcut:
+            guard preDisconnect.shortcut.isValid else { return false }
+        case .command:
+            guard preDisconnect.sshProfileID != nil,
+                  !preDisconnect.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            else { return false }
+        case .none, .lockScreen, .logOut, .controlAltDelete:
+            break
         }
 
         // Jump requirements only apply to the TCP quality modes.
@@ -177,6 +209,25 @@ struct VNCFormState: Hashable {
             throw BuildError(message: String(localized: "Please enter a hostname."))
         }
         let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let sessionPreferenceError {
+            throw BuildError(message: sessionPreferenceError)
+        }
+
+        switch preDisconnect.kind {
+        case .shortcut:
+            guard preDisconnect.shortcut.isValid else {
+                throw BuildError(message: String(localized: "Please choose a key for the keyboard shortcut sent before disconnecting."))
+            }
+        case .command:
+            guard preDisconnect.sshProfileID != nil else {
+                throw BuildError(message: String(localized: "Please select an SSH profile for the command run before disconnecting."))
+            }
+            guard !preDisconnect.command.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw BuildError(message: String(localized: "Please enter the command to run before disconnecting."))
+            }
+        case .none, .lockScreen, .logOut, .controlAltDelete:
+            break
+        }
 
         let jump: VNCConnectionConfig.Jump
         if quality == .adaptive {
@@ -210,15 +261,22 @@ struct VNCFormState: Hashable {
             port: portNum,
             username: trimmedUsername.isEmpty ? nil : trimmedUsername,
             quality: quality,
+            highPerformanceBandwidth: highPerformanceBandwidth,
+            streamResolution: streamResolution,
             security: security,
+            sessionPreference: sessionPreference,
             displaySizingModeRaw: displaySizingModeRaw,
             displayModeRaw: displayModeRaw,
             enableRemoteAudio: enableRemoteAudio,
+            syncVideoToAudio: syncVideoToAudio,
             promptForLoginPasswordAtLoginWindow:
                 promptForLoginPasswordAtLoginWindow,
             jump: jump,
             keyboardToolbar: keyboardToolbar,
-            automaticallyEnterFullScreen: automaticallyEnterFullScreen
+            remoteSystem: remoteSystem,
+            automaticallyEnterFullScreen: automaticallyEnterFullScreen,
+            automaticallyEnableCurtainMode: automaticallyEnableCurtainMode,
+            preDisconnectAction: preDisconnect.normalized
         )
     }
 
@@ -303,6 +361,7 @@ struct VNCConnectionFormSections: View {
     var body: some View {
         serverSection
         authenticationSection
+        desktopSessionSection
         qualitySection
         displaySizingSection
 
@@ -313,6 +372,7 @@ struct VNCConnectionFormSections: View {
         }
 
         sessionPreferencesSection
+        preDisconnectSection
     }
 
     // MARK: Server
@@ -333,6 +393,15 @@ struct VNCConnectionFormSections: View {
                         .multilineTextAlignment(.trailing)
                         .frame(maxWidth: 100)
                 }
+
+                Picker("Remote System", selection: $form.remoteSystem) {
+                    ForEach(VNCConnectionConfig.RemoteSystemPreference.allCases, id: \.self) { system in
+                        Text(system.displayName).tag(system)
+                    }
+                }
+                Text("Choose Linux for Linux desktops shared with Apple's protocol, such as wayshare on Hyprland, so Option sends Alt.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             .themedRow()
         }
@@ -343,7 +412,10 @@ struct VNCConnectionFormSections: View {
     private var authenticationSection: some View {
         Section {
             Group {
-                TextField("Username (optional)", text: $form.username)
+                TextField(
+                    form.sessionPreference == .separateSession
+                        ? String(localized: "Username") : String(localized: "Username (optional)"),
+                    text: $form.username)
                     .autocapitalization(.none)
                     .autocorrectionDisabled()
 
@@ -376,8 +448,30 @@ struct VNCConnectionFormSections: View {
         } footer: {
             if hasSavedPassword && !form.savePassword {
                 Text("Turning off Save Password removes the saved password when you save.")
+            } else if form.sessionPreference == .shareConsole {
+                Text("Enter the remote account's username for Apple authentication. Leave it empty to sign in with a plain VNC password.")
+            }
+        }
+    }
+
+    private var desktopSessionSection: some View {
+        Section {
+            Picker("Session Preference", selection: $form.sessionPreference) {
+                Text("Share Current Desktop").tag(VNCConnectionConfig.SessionPreference.shareConsole)
+                Text("Log In as Configured User").tag(VNCConnectionConfig.SessionPreference.separateSession)
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+            .themedRow()
+        } header: {
+            Text("Session Preference")
+        } footer: {
+            if let error = form.sessionPreferenceError {
+                Text(error).foregroundStyle(.red)
+            } else if form.sessionPreference == .separateSession {
+                Text("If someone else is using the Mac, open a separate desktop for this account. If the Mac declines, the connection stops.")
             } else {
-                Text("Enter a macOS username for Apple Remote Desktop authentication. Leave it empty to sign in with a plain VNC password.")
+                Text("Share the desktop currently in use, even if it belongs to another user.")
             }
         }
     }
@@ -454,11 +548,23 @@ struct VNCConnectionFormSections: View {
                             Text(choice.displayName).tag(choice)
                         }
                     }
+                } else {
+                    Picker("Bandwidth", selection: $form.highPerformanceBandwidth) {
+                        ForEach(VNCConnectionConfig.HighPerformanceBandwidth.allCases, id: \.self) { choice in
+                            Text(choice.displayName).tag(choice)
+                        }
+                    }
                 }
 
                 Text(packageQualityMode.explanation)
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                if form.quality == .adaptive {
+                    Text(bandwidthExplanation)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
             }
             .themedRow()
         } header: {
@@ -470,6 +576,17 @@ struct VNCConnectionFormSections: View {
         }
     }
 
+    private var bandwidthExplanation: String {
+        switch form.highPerformanceBandwidth {
+        case .automatic:
+            String(localized: "Uses Low Bandwidth on cellular and mesh VPN connections such as Tailscale, and Full otherwise.")
+        case .full:
+            String(localized: "Asks the Mac for 20 to 60 Mbps. Sharpest motion, but needs a fast, direct network.")
+        case .low:
+            String(localized: "Asks the Mac for 0.3 to 6 Mbps. Keeps working on slow networks; fast motion looks softer.")
+        }
+    }
+
     private var packageQualityMode: VNCConfiguration.VideoQualityMode {
         VNCConfiguration.VideoQualityMode(rawValue: form.quality.rawValue) ?? .standard
     }
@@ -477,15 +594,22 @@ struct VNCConnectionFormSections: View {
     // MARK: Display sizing
 
     /// Typed views over the raw stored values, defaulted like the package
-    /// configuration (matchClient / oneDisplay).
+    /// configuration (Match Client only for High Performance / oneDisplay).
     private var displaySizing: Binding<VNCConfiguration.DisplaySizingMode> {
         Binding(
             get: {
                 form.displaySizingModeRaw.flatMap {
                     VNCConfiguration.DisplaySizingMode(rawValue: $0)
-                } ?? .matchClient
+                } ?? (form.quality == .adaptive ? .matchClient : .remoteDisplay)
             },
-            set: { form.displaySizingModeRaw = $0.rawValue }
+            set: { sizing in
+                form.displaySizingModeRaw = sizing.rawValue
+                // A stored combined topology would reset sizing to Remote Display.
+                if sizing == .matchClient,
+                   form.displayModeRaw == VNCConfiguration.DisplayMode.allDisplaysCombined.rawValue {
+                    form.displayModeRaw = VNCConfiguration.DisplayMode.oneDisplay.rawValue
+                }
+            }
         )
     }
 
@@ -503,7 +627,7 @@ struct VNCConnectionFormSections: View {
     private var displaySizingSection: some View {
         Section("Remote Display Size") {
             Group {
-                if form.quality == .adaptive, displaySizing.wrappedValue == .matchClient {
+                if displaySizing.wrappedValue == .matchClient {
                     LabeledContent("Display Mode", value: String(localized: "One Virtual Display"))
                     Text("Match Client creates one client-sized virtual display.")
                         .font(.caption)
@@ -517,15 +641,26 @@ struct VNCConnectionFormSections: View {
                     }
                 }
 
-                if form.quality == .adaptive {
-                    Picker("Sizing", selection: displaySizing) {
-                        ForEach(VNCConfiguration.DisplaySizingMode.allCases) { mode in
-                            Text(mode.title).tag(mode)
-                        }
+                Picker("Sizing", selection: displaySizing) {
+                    ForEach(VNCConfiguration.DisplaySizingMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
                     }
-                    .pickerStyle(.segmented)
+                }
+                .pickerStyle(.segmented)
 
-                    Text(displaySizing.wrappedValue.explanation)
+                Text(displaySizing.wrappedValue.explanation)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+
+                if displaySizing.wrappedValue == .remoteDisplay,
+                   connectionMode.wrappedValue == .standard,
+                   form.remoteSystem != .linux {
+                    Picker("Stream Resolution", selection: $form.streamResolution) {
+                        Text("100%").tag(VNCConnectionConfig.StreamResolution.original)
+                        Text("50%").tag(VNCConnectionConfig.StreamResolution.half)
+                        Text("Auto").tag(VNCConnectionConfig.StreamResolution.automatic)
+                    }
+                    Text("At 50%, supported Macs send half the width and height without changing the desktop layout. Auto adjusts the resolution as network speed changes.")
                         .font(.caption)
                         .foregroundColor(.secondary)
                 }
@@ -537,13 +672,197 @@ struct VNCConnectionFormSections: View {
     // MARK: Audio
 
     private var audioSection: some View {
-        Section("Audio") {
-            Toggle("Play Remote Audio", isOn: $form.enableRemoteAudio)
-                .themedRow()
+        Section {
+            Group {
+                Toggle("Play Remote Audio", isOn: $form.enableRemoteAudio)
+                if form.enableRemoteAudio {
+                    Toggle("Sync Video to Audio", isOn: $form.syncVideoToAudio)
+                }
+            }
+            .themedRow()
+        } header: {
+            Text("Audio")
+        } footer: {
+            if form.enableRemoteAudio {
+                Text("Sync Video to Audio holds the screen back to match the sound. Better for watching video, slower for everything else.")
+            }
         }
     }
 
     // MARK: Jump host
+
+    private var jumpSection: some View {
+        RemoteScreenJumpSection(
+            form: $form,
+            footer: String(localized: "Tunnel the Screen Sharing connection through an SSH host."))
+    }
+
+    // MARK: Session preferences
+
+    private var sessionPreferencesSection: some View {
+        Section {
+            Group {
+                Toggle("Enter Full Screen on Connect", isOn: $form.automaticallyEnterFullScreen)
+                Toggle("Enable Curtain Mode on Connect", isOn: $form.automaticallyEnableCurtainMode)
+
+                Picker("Keyboard Toolbar", selection: $form.keyboardToolbar) {
+                    ForEach(VNCConnectionConfig.KeyboardToolbarPreference.allCases, id: \.self) { preference in
+                        Text(toolbarLabel(preference)).tag(preference)
+                    }
+                }
+            }
+            .themedRow()
+        } header: {
+            Text("Session")
+        } footer: {
+            VStack(alignment: .leading, spacing: 4) {
+                #if targetEnvironment(macCatalyst)
+                Text("Full Screen expands this Screen Sharing pane after the connection succeeds. Keyboard Toolbar controls the bar of keys shown over the remote screen.")
+                #else
+                Text("Full Screen expands this Screen Sharing pane after the connection succeeds. Keyboard Toolbar controls the toolbar above the software keyboard.")
+                #endif
+                Text("Curtain Mode asks the Mac to hide your session on its display each time you connect or reconnect. It requires Remote Management on the Mac.")
+            }
+        }
+    }
+
+    // MARK: Before disconnecting
+
+    private var sshCommandProfiles: [ConnectionProfile] {
+        ConnectionProfileManager.shared.profiles.filter(VNCPreDisconnectRunner.canRunCommand(through:))
+    }
+
+    private var preDisconnectSection: some View {
+        Section {
+            Group {
+                Picker("Action", selection: $form.preDisconnect.kind) {
+                    ForEach(VNCPreDisconnectAction.Kind.allCases, id: \.self) { kind in
+                        Text(kind.displayName).tag(kind)
+                    }
+                }
+
+                switch form.preDisconnect.kind {
+                case .none, .lockScreen:
+                    EmptyView()
+
+                case .logOut:
+                    Text("Logs out of the Mac without asking. Apps with unsaved changes can still stop the logout.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                case .controlAltDelete:
+                    Text("For Windows and Linux computers. A Mac ignores it.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                case .shortcut:
+                    PreDisconnectShortcutRows(shortcut: $form.preDisconnect.shortcut)
+
+                case .command:
+                    if sshCommandProfiles.isEmpty {
+                        Text("No usable SSH profiles. Create one that signs in with a key or saved password from the Profiles tab first.")
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                    } else {
+                        Picker("SSH Profile", selection: $form.preDisconnect.sshProfileID) {
+                            Text("Select a Profile").tag(UUID?.none)
+                            ForEach(sshCommandProfiles) { profile in
+                                Text(profile.name).tag(Optional(profile.id))
+                            }
+                        }
+                    }
+
+                    TextField("Command", text: $form.preDisconnect.command, axis: .vertical)
+                        .autocapitalization(.none)
+                        .autocorrectionDisabled()
+                        .font(.body.monospaced())
+                        .lineLimit(1...4)
+
+                    Text("Runs in the login shell of the SSH profile's user. A command that fails or takes longer than 20 seconds asks before disconnecting.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .themedRow()
+        } header: {
+            Text("Before Disconnecting")
+        } footer: {
+            Text("Runs when you close this connection or its tab. It does not run when the connection drops, reconnects, or the app moves to the background.")
+        }
+    }
+
+    private func toolbarLabel(_ preference: VNCConnectionConfig.KeyboardToolbarPreference) -> String {
+        switch preference {
+        case .followAppSetting: return String(localized: "Follow App Setting", comment: "VNC keyboard toolbar preference")
+        case .on: return String(localized: "On", comment: "VNC keyboard toolbar preference")
+        case .off: return String(localized: "Off", comment: "VNC keyboard toolbar preference")
+        }
+    }
+}
+
+// MARK: - Pre-disconnect shortcut
+
+/// Modifier toggles and key for a pre-disconnect chord, shared by the Screen
+/// Sharing and KVM forms.
+struct PreDisconnectShortcutRows: View {
+    @Binding var shortcut: VNCPreDisconnectShortcut
+
+    /// "Character" row of the key picker; special keys use their raw value.
+    private static let characterKeyTag = ""
+
+    private var keyChoice: Binding<String> {
+        Binding(
+            get: { shortcut.specialKey?.rawValue ?? Self.characterKeyTag },
+            set: { shortcut.key = $0 }
+        )
+    }
+
+    /// Keeps the typed key to its last character.
+    private var character: Binding<String> {
+        Binding(
+            get: { shortcut.character.map(String.init) ?? "" },
+            set: { shortcut.key = String($0.suffix(1)) }
+        )
+    }
+
+    var body: some View {
+        Toggle("Control", isOn: $shortcut.control)
+        Toggle("Option", isOn: $shortcut.option)
+        Toggle("Shift", isOn: $shortcut.shift)
+        Toggle("Command", isOn: $shortcut.command)
+
+        Picker("Key", selection: keyChoice) {
+            Text("Character").tag(Self.characterKeyTag)
+            ForEach(VNCPreDisconnectShortcut.SpecialKey.allCases, id: \.self) { key in
+                Text(key.displayName).tag(key.rawValue)
+            }
+        }
+
+        if shortcut.specialKey == nil {
+            HStack {
+                Text("Character")
+                Spacer()
+                TextField("Q", text: character)
+                    .autocapitalization(.none)
+                    .autocorrectionDisabled()
+                    .multilineTextAlignment(.trailing)
+                    .frame(maxWidth: 100)
+            }
+        }
+
+        if shortcut.isValid {
+            LabeledContent("Sends", value: shortcut.displayName)
+        }
+    }
+}
+
+// MARK: - Jump Host Section
+
+/// "Connect via" jump picker and fields, shared by the Screen Sharing and KVM
+/// forms. Only the `jump*` fields of `form` are read or written.
+struct RemoteScreenJumpSection: View {
+    @Binding var form: VNCFormState
+    let footer: String
 
     /// Adapter for JumpHostFormSection's enable toggle: "on" means manual
     /// jump is selected; switching it off falls back to a direct connection.
@@ -562,7 +881,7 @@ struct VNCConnectionFormSections: View {
         ConnectionProfileManager.shared.profiles.filter { !$0.isDeleted && $0.connectionProtocol == .trzsz }
     }
 
-    private var jumpSection: some View {
+    var body: some View {
         Section {
             Group {
                 Picker("Connect via", selection: $form.jumpSelection) {
@@ -628,36 +947,7 @@ struct VNCConnectionFormSections: View {
         } header: {
             Text("Jump Host")
         } footer: {
-            Text("Tunnel the Screen Sharing connection through an SSH host.")
-        }
-    }
-
-    // MARK: Session preferences
-
-    private var sessionPreferencesSection: some View {
-        Section {
-            Group {
-                Toggle("Enter Full Screen on Connect", isOn: $form.automaticallyEnterFullScreen)
-
-                Picker("Keyboard Toolbar", selection: $form.keyboardToolbar) {
-                    ForEach(VNCConnectionConfig.KeyboardToolbarPreference.allCases, id: \.self) { preference in
-                        Text(toolbarLabel(preference)).tag(preference)
-                    }
-                }
-            }
-            .themedRow()
-        } header: {
-            Text("Session")
-        } footer: {
-            Text("Full Screen expands this Screen Sharing pane after the connection succeeds. Keyboard Toolbar controls the toolbar above the software keyboard.")
-        }
-    }
-
-    private func toolbarLabel(_ preference: VNCConnectionConfig.KeyboardToolbarPreference) -> String {
-        switch preference {
-        case .followAppSetting: return String(localized: "Follow App Setting", comment: "VNC keyboard toolbar preference")
-        case .on: return String(localized: "On", comment: "VNC keyboard toolbar preference")
-        case .off: return String(localized: "Off", comment: "VNC keyboard toolbar preference")
+            Text(footer)
         }
     }
 }

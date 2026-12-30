@@ -139,13 +139,16 @@ final class AIAgentSession {
     #else
     @ObservationIgnored private var iosLocalExecutor: IOSLocalExecutor?
     @ObservationIgnored private var iosLocalFingerprintCollector: IOSLocalFingerprintCollector?
+    /// Bumped by disconnect() so a connect still awaiting its executor can tell
+    /// it was abandoned.
+    @ObservationIgnored private var connectAttempt = 0
     #endif
 
     /// Unique identifier for this session
     let id: UUID
 
-    /// Built on the first request and reused until the conversation resets. Fable 5.1 and
-    /// Opus 5.5 reject replayed thinking blocks once the system prompt changes.
+    /// Built on the first request and reused until the conversation resets. Fable 5.2 and
+    /// Opus 5.6 reject replayed thinking blocks once the system prompt changes.
     private var conversationSystemPrompt: String?
 
     /// Frozen alongside the system prompt; a changed tool list also invalidates replayed thinking.
@@ -246,7 +249,14 @@ final class AIAgentSession {
             #else
             // Create iOS local executor and connect (via ios_system)
             let iosLocal = IOSLocalExecutor()
+            let attempt = connectAttempt
             try await iosLocal.connect(workingDirectory: initialWorkingDirectory)
+            // disconnect() ran during the connect and couldn't reach this
+            // executor; tear down only it, leaving any newer attempt alone.
+            guard attempt == connectAttempt else {
+                await iosLocal.disconnect()
+                throw CancellationError()
+            }
             self.iosLocalExecutor = iosLocal
 
             // Create iOS fingerprint collector
@@ -291,6 +301,7 @@ final class AIAgentSession {
         localExecutor = nil
         localFingerprintCollector = nil
         #else
+        connectAttempt += 1
         if let iosLocalExecutor = iosLocalExecutor {
             await iosLocalExecutor.disconnect()
         }
@@ -1795,7 +1806,7 @@ final class AIAgentSession {
     /// other models need would suppress them.
     private var modelWritesProgressUpdates: Bool {
         let modelID = currentModelID.hasPrefix("bedrock-") ? String(currentModelID.dropFirst(8)) : currentModelID
-        return ["claude-fable-5", "claude-opus-5-5", "claude-sonnet-5-5"].contains { modelID.hasPrefix($0) }
+        return ["claude-fable-5", "claude-opus-5-6", "claude-sonnet-5-6"].contains { modelID.hasPrefix($0) }
     }
 
     /// Anthropic's suggested wording for keeping the user informed during long tool runs.

@@ -27,6 +27,9 @@ struct ConnectionInfoSheet: View {
                 if case .herdr(let request, _) = info {
                     HerdrConnectionInfoSections(request: request)
                 }
+                if case .rex(let request, _) = info {
+                    RexConnectionInfoSections(request: request)
+                }
                 if let transport = info.transportInfo {
                     switch transport {
                     case .ssh(let sshInfo):
@@ -43,7 +46,15 @@ struct ConnectionInfoSheet: View {
                         consoleContent(provider: provider, instance: instance)
                     case .vnc(let vncInfo):
                         vncContent(vncInfo)
-                    case .tmux, .herdr:
+                    case .kvm(let kvmInfo):
+                        KVMConnectionInfoSections(info: kvmInfo)
+                    case .browser(let browserInfo):
+                        Section("Browser") {
+                            LabeledContent("Page", value: browserInfo.url?.absoluteString ?? "-")
+                            LabeledContent("Route", value: browserInfo.routeDescription)
+                            LabeledContent("Session", value: browserInfo.sessionDescription)
+                        }
+                    case .tmux, .herdr, .rex:
                         EmptyView() // transportInfo unwraps all multiplexer layers.
                     }
                 }
@@ -53,7 +64,7 @@ struct ConnectionInfoSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.confirm("Done") { dismiss() }
                 }
             }
             .task {
@@ -161,11 +172,11 @@ struct ConnectionInfoSheet: View {
                         .font(.headline)
                     Text("UDP-based roaming session")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .themedForeground(.secondary)
                 }
             } icon: {
                 Image(systemName: "antenna.radiowaves.left.and.right")
-                    .foregroundStyle(.blue)
+                    .themedForeground(.blue)
             }
             .themedRow()
         }
@@ -189,11 +200,11 @@ struct ConnectionInfoSheet: View {
                         .font(.headline)
                     Text("\(transportMode ?? "QUIC/KCP") roaming session")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .themedForeground(.secondary)
                 }
             } icon: {
                 Image(systemName: "bolt.horizontal")
-                    .foregroundStyle(.blue)
+                    .themedForeground(.blue)
             }
             .themedRow()
             if let mode = transportMode {
@@ -224,15 +235,15 @@ struct ConnectionInfoSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Post-Quantum Secure")
                             .font(.headline)
-                            .foregroundStyle(.green)
+                            .themedForeground(.green)
                         Text("This connection uses hybrid post-quantum key exchange, protecting against future quantum computer attacks.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .themedForeground(.secondary)
                     }
                 } icon: {
                     Image(systemName: "shield.checkered")
                         .font(.title2)
-                        .foregroundStyle(.green)
+                        .themedForeground(.green)
                 }
                 .themedRow()
             } else {
@@ -240,15 +251,15 @@ struct ConnectionInfoSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Classically Secure")
                             .font(.headline)
-                            .foregroundStyle(.blue)
+                            .themedForeground(.blue)
                         Text("This connection uses classical cryptography. Secure against current threats.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .themedForeground(.secondary)
                     }
                 } icon: {
                     Image(systemName: "lock.shield")
                         .font(.title2)
-                        .foregroundStyle(.blue)
+                        .themedForeground(.blue)
                 }
                 .themedRow()
             }
@@ -301,7 +312,7 @@ struct ConnectionInfoSheet: View {
                 if let osName = OSDisplay.name(for: device.image) {
                     HStack {
                         Text("Operating System")
-                            .foregroundStyle(.secondary)
+                            .themedForeground(.secondary)
                         Spacer()
                         Label(osName, systemImage: OSDisplay.icon(for: device.image))
                             .labelStyle(.titleAndIcon)
@@ -397,7 +408,10 @@ struct ConnectionInfoSheet: View {
             liveDurationRow(since: info.connectedAt)
             if let jumpHost = info.jumpHost {
                 let jumpPort = info.jumpPort.map { ":\($0)" } ?? ""
-                infoRow("Jump Host", value: "\(jumpHost)\(jumpPort)")
+                infoRow(info.extraJumpHops.isEmpty ? "Jump Host" : "Jump Host 1", value: "\(jumpHost)\(jumpPort)")
+                ForEach(Array(info.extraJumpHops.enumerated()), id: \.offset) { offset, hop in
+                    infoRow("Jump Host \(offset + 2)", value: hop)
+                }
             }
             #if !CHINA_BUILD
             if info.jumpHost == nil, let route = Self.tailnetRoute(info) {
@@ -461,7 +475,7 @@ struct ConnectionInfoSheet: View {
                     .font(.headline)
             } icon: {
                 Image(systemName: "terminal")
-                    .foregroundStyle(.green)
+                    .themedForeground(.green)
             }
             .themedRow()
         }
@@ -482,7 +496,7 @@ struct ConnectionInfoSheet: View {
                     .font(.headline)
             } icon: {
                 Image(systemName: "server.rack")
-                    .foregroundStyle(.blue)
+                    .themedForeground(.blue)
             }
             .themedRow()
         }
@@ -501,7 +515,7 @@ struct ConnectionInfoSheet: View {
                     .font(.headline)
             } icon: {
                 Image(systemName: "cloud")
-                    .foregroundStyle(.blue)
+                    .themedForeground(.blue)
             }
             .themedRow()
         }
@@ -579,15 +593,15 @@ struct ConnectionInfoSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Encrypted")
                             .font(.headline)
-                            .foregroundStyle(.green)
+                            .themedForeground(.green)
                         Text("Screen contents are encrypted by the VNC protocol layer.")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .themedForeground(.secondary)
                     }
                 } icon: {
                     Image(systemName: "lock.shield")
                         .font(.title2)
-                        .foregroundStyle(.green)
+                        .themedForeground(.green)
                 }
                 .themedRow()
             case VNCContentEncryption.none?, nil:
@@ -596,15 +610,15 @@ struct ConnectionInfoSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Encrypted via SSH Tunnel")
                                 .font(.headline)
-                                .foregroundStyle(.blue)
+                                .themedForeground(.blue)
                             Text("The VNC stream itself is unencrypted, but every byte travels inside the SSH tunnel.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .themedForeground(.secondary)
                         }
                     } icon: {
                         Image(systemName: "lock.shield")
                             .font(.title2)
-                            .foregroundStyle(.blue)
+                            .themedForeground(.blue)
                     }
                     .themedRow()
                 } else {
@@ -612,15 +626,15 @@ struct ConnectionInfoSheet: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Not Encrypted")
                                 .font(.headline)
-                                .foregroundStyle(.orange)
+                                .themedForeground(.orange)
                             Text("Screen contents travel unencrypted. Use an SSH tunnel or an encrypting server on untrusted networks.")
                                 .font(.caption)
-                                .foregroundStyle(.secondary)
+                                .themedForeground(.secondary)
                         }
                     } icon: {
                         Image(systemName: "lock.open")
                             .font(.title2)
-                            .foregroundStyle(.orange)
+                            .themedForeground(.orange)
                     }
                     .themedRow()
                 }
@@ -636,7 +650,14 @@ struct ConnectionInfoSheet: View {
                 infoRow("Remote Clipboard", value: "Yes")
             }
             if session.isHighPerformanceMode {
+                infoRow(
+                    "Bandwidth",
+                    value: session.configuration.highPerformanceBandwidth == .constrained
+                        ? "Low (0.3-6 Mbps)" : "Full (20-60 Mbps)")
                 infoRow("Remote Audio", value: session.configuration.enableRemoteAudio ? "On" : "Off")
+                if session.configuration.enableRemoteAudio {
+                    infoRow("Sync Video to Audio", value: session.configuration.syncVideoToRemoteAudio ? "On" : "Off")
+                }
             }
             if session.supportsCurtainMode {
                 infoRow("Curtain Mode", value: session.isCurtained ? "On" : "Off")
@@ -680,7 +701,7 @@ struct ConnectionInfoSheet: View {
         case .apple30: return "Apple (Diffie-Hellman)"
         case .macAuthentication: return "Apple (Diffie-Hellman)"
         case .srp: return "SRP"
-        case .kerberos: return "Kerberos"
+        case .appleSRP: return "Apple (SRP)"
         case .unknown(let value): return "Type \(value)"
         }
     }
@@ -706,7 +727,7 @@ struct ConnectionInfoSheet: View {
     private func infoRow(_ label: String, value: String) -> some View {
         HStack {
             Text(label)
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
             Spacer()
             Text(value)
                 .font(.system(.body, design: .monospaced))
@@ -718,7 +739,7 @@ struct ConnectionInfoSheet: View {
     private func faviconInfoRow(_ label: String, domain: String) -> some View {
         HStack {
             Text(label)
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
             Spacer()
             FaviconImage(domain: domain, size: 16)
             Text(domain)
@@ -732,7 +753,7 @@ struct ConnectionInfoSheet: View {
     private func liveDurationRow(since date: Date) -> some View {
         HStack {
             Text("Duration")
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
             Spacer()
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 Text(Self.formatDuration(from: date, to: context.date))
@@ -762,7 +783,7 @@ struct ConnectionInfoSheet: View {
     private func algorithmRow(_ label: String, value: String?, isPostQuantum: Bool = false) -> some View {
         HStack {
             Text(label)
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
             Spacer()
             if let value {
                 HStack(spacing: 4) {
@@ -772,7 +793,7 @@ struct ConnectionInfoSheet: View {
                     if isPostQuantum {
                         Image(systemName: "shield.checkered")
                             .font(.caption2)
-                            .foregroundStyle(.green)
+                            .themedForeground(.green)
                     }
                 }
             } else {
@@ -852,7 +873,7 @@ private struct VNCPerformanceSection: View {
     private func row(_ label: String, value: String?) -> some View {
         HStack {
             Text(label)
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
             Spacer()
             if let value {
                 Text(value)
@@ -1016,7 +1037,7 @@ private struct TrzszPerformanceSection: View {
     private func row(_ label: String, value: String?) -> some View {
         HStack {
             Text(label)
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
             Spacer()
             if let value {
                 Text(value)

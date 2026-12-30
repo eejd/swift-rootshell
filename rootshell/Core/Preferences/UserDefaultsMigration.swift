@@ -22,12 +22,29 @@ enum UserDefaultsMigration {
     }
 
     static func migrateIfNeeded() {
+        undoTextContrastPin()
         migrateTouchScrollMode()
         migrateTouchKeyboardCompactHeight()
+        migrateSidebarLargeControls()
         // The migration may have written an explicit value to `scrollModeEnabled`.
         // Notify any TerminalView constructed during the deferred-launch window so it
         // re-runs `applyTouchMode()` against the new value.
         NotificationCenter.default.post(name: .touchModeChanged, object: nil)
+    }
+
+    /// 1.0.20-193 pinned upgraders to off, writing past the store. Toggles get a sync
+    /// stamp, so an unstamped `false` behind that build's marker is the pin: clear it.
+    private static func undoTextContrastPin() {
+        let defaults = UserDefaults.standard
+        let marker = "textContrastPinUndone"
+        guard !defaults.bool(forKey: marker), !SettingsStore.looksCorrupted() else { return }
+        let key = Settings.Palette.improveTextContrast.name
+        if defaults.bool(forKey: "textContrastDefaultMigrated"),
+           persistentDomainContains(key), !defaults.bool(forKey: key),
+           SettingsSyncCoordinator.shared.meta(for: key)?.modifiedAt == nil {
+            defaults.removeObject(forKey: key)
+        }
+        defaults.set(true, forKey: marker)
     }
 
     /// Migrate "touchScrollMode" (default false) → "scrollModeEnabled" (default true).
@@ -60,6 +77,19 @@ enum UserDefaultsMigration {
         guard defaults.object(forKey: legacyKey) != nil else { return }
         if !persistentDomainContains("terminalTouchKeyboardHeight"), !defaults.bool(forKey: legacyKey) {
             defaults.set(TerminalTouchKeyboardModel.Height.extraLarge.rawValue, forKey: "terminalTouchKeyboardHeight")
+        }
+        defaults.removeObject(forKey: legacyKey)
+    }
+
+    /// Fold the "tabSidebarLargeControls" toggle into "tabSidebarTextSize", so an
+    /// explicit choice survives where it differs from the platform default.
+    private static func migrateSidebarLargeControls() {
+        let defaults = UserDefaults.standard
+        let legacyKey = "tabSidebarLargeControls"
+        guard defaults.object(forKey: legacyKey) != nil else { return }
+        let key = Settings.Sidebar.textSize.name
+        if !persistentDomainContains(key) {
+            defaults.set(defaults.bool(forKey: legacyKey) ? SidebarTextSize.large : SidebarTextSize.standard, forKey: key)
         }
         defaults.removeObject(forKey: legacyKey)
     }

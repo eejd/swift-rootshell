@@ -52,7 +52,9 @@ The object a sender posts:
 - `v`: protocol version, `1`.
 - `enc`: HPKE encapsulated key, base64url without padding.
 - `ct`: AEAD ciphertext of the header JSON, base64url without padding.
-- `eid`: event id, `^[A-Za-z0-9._:-]{1,64}$`. Used for dedupe and as AAD.
+- `eid` is the event ID used for deduplication and as AAD. The entire value
+  must consist of 1–64 ASCII characters from `[A-Za-z0-9._:-]`. The exact
+  values `.` and `..` are reserved because the device uses IDs as filenames.
 
 Structural limits the relay checks without keys: `enc` decodes to exactly
 1120 bytes; `ct` decodes to between 16 and 1616 bytes. The whole envelope
@@ -91,7 +93,7 @@ showing twice.
   "kind": "agent",
   "agent": "claude-code",
   "status": "done",
-  "title": "Claude Code · rootshell",
+  "title": "[build-mac] Claude Code · rootshell",
   "body": "Finished the refactor and ran the tests.",
   "thread": "3f1a9c0b2d4e5f60",
   "route": {
@@ -99,6 +101,7 @@ showing twice.
     "tmux_pane": "%3",
     "tmux_server": "dev:/tmp/tmux-1000/default,42410,1788022920",
     "tmux_session": "main",
+    "rex_block": "block:01a25ce1-cb72-7e6f-bfa4-20dad6abe631",
     "host": "user@dev.example",
     "cwd": "/home/user/example-project"
   }
@@ -109,7 +112,7 @@ showing twice.
 |----------|----------|----------------------------------------------------------|
 | `v`      | yes      | `1`                                                      |
 | `kind`   | yes      | `agent` or `generic`                                     |
-| `agent`  | no       | `claude-code`, `codex`, ...                              |
+| `agent`  | no       | `claude-code`, `codex`, `pi`, `omp`, `hermes`, `agy`, ... |
 | `status` | no       | `done`, `blocked`, `failed`, `info`                      |
 | `title`  | yes      | at most 120 characters                                   |
 | `body`   | no       | at most 600 characters (senders use 200 for summaries)   |
@@ -150,6 +153,15 @@ Control gateways and projected panes are excluded from this UUID path.
 Ambiguous matches remain unresolved; descriptive host/cwd hints never select
 a destination. The fields are optional additions to protocol version 1;
 older receivers ignore them and retain ordinary-tab routing.
+
+A Rex route adds one optional field, `rex_block`: the pane's full `$REX_BLOCK`
+value, such as `block:01a25ce1-cb72-7e6f-bfa4-20dad6abe631`. Rex sets it in
+every terminal it starts; the ID is unique across servers and survives tab
+moves, so it is the whole routing key. Receivers match it against a live Rex
+pane they show, after a canonical tmux match and before any `pane` UUID. A
+`pane` UUID inside a Rex terminal was inherited from the server's environment
+and never selects a destination when `rex_block` is present. Ambiguous matches
+remain unresolved.
 
 The serialized header must be at most 1600 bytes. Unknown fields are
 ignored by receivers. There are no attachments.

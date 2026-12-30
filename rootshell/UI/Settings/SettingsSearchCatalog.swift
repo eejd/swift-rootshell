@@ -18,9 +18,18 @@ enum SettingsSearchDestination: String, Hashable, CaseIterable {
     case appearanceMode
     case palette
     case backgroundEffect
+    case tabCloseEffects
+    case backgroundEffectSidebar
+    case backgroundEffectKeyboard
+    case backgroundEffectWindow
     case customShaders
     case transparency
     case window
+    case windowTabBar
+    case windowTabSwitcher
+    case windowPanes
+    case windowDisplay
+    case windowSelection
     case battery
     case visor
     case toolbarKeys
@@ -31,6 +40,7 @@ enum SettingsSearchDestination: String, Hashable, CaseIterable {
     case newTabAction
     case multiplexerTabCloseAction
     case keyboardShortcuts
+    case keyRepeat
     case modTap
     case gestureHelp
     case swipeGestures
@@ -38,9 +48,13 @@ enum SettingsSearchDestination: String, Hashable, CaseIterable {
     case bookmarkedLocations
     case locale
     case terminalType
+    #if ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+    case developerTools
+    #endif
     case localShell
     case ipGeolocation
     case sshKeys
+    case yubiKey
     case gpgKeys
     case savedPasswords
     case knownHosts
@@ -55,9 +69,19 @@ enum SettingsSearchDestination: String, Hashable, CaseIterable {
     case backgroundTunnels
     case roam
     case screenSharing
+    case screenSharingPointer
+    case screenSharingGestures
+    case screenSharingKeyboard
+    case screenSharingDownloads
+    case browser
     case uploads
     case sshTransport
     case multiplexers
+    case multiplexerTmux
+    case multiplexerZellij
+    case multiplexerHerdr
+    case multiplexerZmx
+    case multiplexerRex
     case codingAgents
     case taskDetection
     case pushNotifications
@@ -65,6 +89,7 @@ enum SettingsSearchDestination: String, Hashable, CaseIterable {
     case aiTextSize
     case mcpServer
     case voiceAgent
+    case softwareUpdates
     case iCloudSync
     case backupRestore
     case syncedGroups
@@ -77,6 +102,7 @@ enum SettingsSearchDestination: String, Hashable, CaseIterable {
     case acknowledgements
     case openSSHImport
     case ghosttyConfigImport
+    case legacyDocumentsImport
 }
 
 /// Compile-time facts, exposed as constants so availability reads as plain
@@ -103,6 +129,11 @@ private enum SearchBuild {
     static let hasActivityKit = true
     #else
     static let hasActivityKit = false
+    #endif
+    #if canImport(Merry) && !CHINA_BUILD && !targetEnvironment(macCatalyst)
+    static let hasMerry = true
+    #else
+    static let hasMerry = false
     #endif
     static var hasBrightnessBoost: Bool {
         if #available(iOS 26.0, macOS 26.0, *) { return true }
@@ -131,10 +162,10 @@ extension SettingsSearchDestination {
                  keywords: ["icon", "alternate icon", "home screen", "colorway", "radical of the unknown"])
         case .theme:
             Meta(section: .appearance, title: String(localized: "Theme"), systemImage: "paintpalette",
-                 keywords: ["colors", "terminal theme", "day", "night", "light", "dark", "match system"])
+                 keywords: ["colors", "terminal theme", "static", "day", "night", "light", "dark", "match system"])
         case .font:
             Meta(section: .appearance, title: String(localized: "Font"), systemImage: "textformat",
-                 keywords: ["typeface", "size", "ligatures"])
+                 keywords: ["typeface", "size", "ligatures", "smoothing", "blending"])
         case .cursor:
             Meta(section: .appearance, title: String(localized: "Cursor"), systemImage: "character.cursor.ibeam",
                  keywords: ["beam", "block", "underline"])
@@ -143,11 +174,26 @@ extension SettingsSearchDestination {
                  keywords: ["light", "dark", "system"])
         case .palette:
             Meta(section: .appearance, title: String(localized: "Colors"), systemImage: "swatchpalette",
-                 keywords: ["palette", "harmonious", "256", "generate", "colors"])
+                 keywords: ["palette", "harmonious", "256", "generate", "colors", "contrast", "readability"])
+        case .tabCloseEffects:
+            Meta(section: .appearance, title: String(localized: "Tab Close Effects"), systemImage: "sparkles.rectangle.stack",
+                 keywords: ["close", "animation", "black hole", "shatter", "glass", "slime", "goo", "drip", "melt",
+                            "crt", "tv", "television", "power off", "scanline", "retro"])
         case .backgroundEffect:
             Meta(section: .appearance, title: String(localized: "Background Effect"), systemImage: "sparkles",
                  keywords: ["effects", "wallpaper", "visuals", "aurora", "gradient", "theme gradient", "backdrop", "solar graph", "fireflies", "butterflies",
-                            "jellyfish", "photo", "video", "ken burns", "theme tint", "intensity", "speed"])
+                            "jellyfish", "photo", "video", "ken burns", "theme tint", "intensity", "speed"]
+                    + (SearchBuild.isChinaBuild ? [String]() : ["weather", "live weather", "rain", "snow", "clouds", "storm", "sky", "stars",
+                                                                 "weather provider", "accuweather", "open-meteo"]))
+        case .backgroundEffectSidebar:
+            Meta(section: .appearance, title: String(localized: "Sidebar Effect"), systemImage: "sidebar.left",
+                 keywords: ["layout", "sidebar", "effect", "sidebar only", "include pinned sidebar", "same as terminal"])
+        case .backgroundEffectKeyboard:
+            Meta(section: .appearance, title: String(localized: "Keyboard Effect"), systemImage: "keyboard",
+                 keywords: ["custom keyboard", "toolbar", "effect", "background", "aquarium", "keyboard only", "show behind"])
+        case .backgroundEffectWindow:
+            Meta(section: .appearance, title: String(localized: "Theme Gradient Backdrop"), systemImage: "macwindow",
+                 keywords: ["backdrop", "window", "theme gradient", "glow", "behind tabs", "rounded panes"])
         case .customShaders:
             Meta(section: .appearance, title: String(localized: "Custom Shaders"), systemImage: "cpu",
                  keywords: ["shader", "graphics", "metal"])
@@ -158,6 +204,21 @@ extension SettingsSearchDestination {
             Meta(section: .appearance, title: String(localized: "Window"), systemImage: "macwindow",
                  keywords: ["tab bar", "group menu", "project switcher", "layout", "display", "brightness", "hdr", "edr",
                             "boost", "dynamic range", "selection", "loupe", "magnifier", "native"])
+        case .windowTabBar:
+            Meta(section: .appearance, title: String(localized: "Tab Bar"), systemImage: "menubar.rectangle",
+                 keywords: ["tabs", "tab style", "pills", "integrated", "ledger", "trough", "top", "bottom", "hide tabs"])
+        case .windowTabSwitcher:
+            Meta(section: .appearance, title: SearchBuild.isPhone ? String(localized: "Tab Switcher") : String(localized: "Tab Sidebar"),
+                 systemImage: "sidebar.left", keywords: ["switcher", "sidebar", "translucent", "title lines"])
+        case .windowPanes:
+            Meta(section: .appearance, title: String(localized: "Panes & Padding"), systemImage: "rectangle.split.2x1",
+                 keywords: ["split", "panes", "padding", "margins", "rounded", "border"])
+        case .windowDisplay:
+            Meta(section: .appearance, title: String(localized: "Display"), systemImage: "sun.max",
+                 keywords: ["full screen", "always on", "brightness", "hdr", "edr", "home indicator"])
+        case .windowSelection:
+            Meta(section: .appearance, title: String(localized: "Text Selection"), systemImage: "character.cursor.ibeam",
+                 keywords: ["selection", "copy on select", "loupe", "magnifier"])
         case .battery:
             Meta(section: .appearance, title: String(localized: "Battery"), systemImage: "battery.25percent",
                  keywords: ["power", "refresh", "fps", "hz", "thermal", "saver", "low power", "promotion",
@@ -171,9 +232,10 @@ extension SettingsSearchDestination {
                             "letter prediction", "typing accuracy", "touch accuracy", "detached", "floating",
                             "glass", "tint", "transparency", "system detached keyboard", "app window",
                             "keyboard style", "flat", "sculpted", "3d", "skeuomorphic", "steampunk",
-                            "phosphor", "crt", "retro", "beige box", "neon grid", "synthwave", "circuit board",
+                            "phosphor", "crt", "retro", "beige box", "neon grid", "neon brightness", "synthwave", "circuit board",
                             "key click", "click sound", "typing sound",
-                            "separate state per tab", "shared keyboard", "sticky modifiers"])
+                            "separate state per tab", "shared keyboard", "sticky modifiers",
+                            "layout", "keyboard layout", "language", "ukrainian", "cyrillic", "globe"])
         case .toolbarKeys:
             Meta(section: .terminal, title: String(localized: "Toolbar Keys"), systemImage: "keyboard",
                  keywords: ["toolbar", "custom keys"])
@@ -199,6 +261,9 @@ extension SettingsSearchDestination {
         case .keyboardShortcuts:
             Meta(section: .terminal, title: String(localized: "Keyboard Shortcuts"), systemImage: "command",
                  keywords: ["keybinds", "hotkeys", "category", "keybind editor", "reset"])
+        case .keyRepeat:
+            Meta(section: .terminal, title: String(localized: "Key Repeat"), systemImage: "repeat",
+                 keywords: ["repeat", "delay", "rate", "hold", "held key", "hardware keyboard", "autorepeat", "typematic", "speed"])
         case .modTap:
             Meta(section: .terminal, title: String(localized: "Mod-Tap Keys"), systemImage: "hand.tap",
                  keywords: ["caps lock", "modifier", "tap hold", "escape", "rules", "threshold", "input source", "hold"])
@@ -214,7 +279,8 @@ extension SettingsSearchDestination {
         case .swipeGestures:
             Meta(section: .terminal, title: String(localized: "Swipe Gestures"), systemImage: "hand.draw",
                  keywords: ["swipe", "gesture", "left swipe", "right swipe", "app tabs", "tmux windows",
-                            "tmux sessions", "zellij tabs", "navigation"])
+                            "tmux sessions", "zellij tabs", "navigation", "next pane", "previous pane",
+                            "pane", "zoom", "split"])
         case .promptAndUsername:
             Meta(section: .terminal, title: String(localized: "Prompt & Username"), systemImage: "person.text.rectangle",
                  keywords: ["starship", "username", "shell prompt"])
@@ -224,6 +290,11 @@ extension SettingsSearchDestination {
         case .locale:
             Meta(section: .terminal, title: String(localized: "Locale"), systemImage: "globe",
                  keywords: ["lang", "language", "environment", "automatic", "custom", "don't send"])
+        #if ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+        case .developerTools:
+            Meta(section: .terminal, title: String(localized: "Developer Tools"), systemImage: "hammer",
+                 keywords: ["esbuild", "tsc", "typescript", "wasm", "toolchain", "compiler"])
+        #endif
         case .terminalType:
             Meta(section: .terminal, title: String(localized: "Terminal Type"), systemImage: "character.cursor.ibeam",
                  keywords: ["term", "terminfo", "xterm", "xterm-ghostty", "xterm-256color", "environment",
@@ -237,6 +308,9 @@ extension SettingsSearchDestination {
         case .sshKeys:
             Meta(section: .connections, title: String(localized: "SSH Keys"), systemImage: "key",
                  keywords: ["public key", "private key", "agent"])
+        case .yubiKey:
+            Meta(section: .connections, title: String(localized: "YubiKey"), systemImage: "key.viewfinder",
+                 keywords: ["hardware key", "piv", "nfc", "smart card", "usb-c", "pin", "slot"])
         case .gpgKeys:
             Meta(section: .connections, title: String(localized: "GPG Keys"), systemImage: "lock.shield",
                  keywords: ["gpg", "pgp", "openpgp", "import", "signing", "git commit signing", "export"])
@@ -280,6 +354,25 @@ extension SettingsSearchDestination {
         case .screenSharing:
             Meta(section: .connections, title: String(localized: "Screen Sharing"), systemImage: "display.2",
                  keywords: ["vnc", "remote desktop", "clipboard", "panning", "pointer", "encryption", "tunnel"])
+        case .screenSharingPointer:
+            Meta(section: .connections, title: String(localized: "Screen Sharing Pointer"), systemImage: "cursorarrow.rays",
+                 keywords: ["pointer", "cursor", "mouse", "trackpad", "touch", "panning", "vnc", "kvm"])
+        case .screenSharingGestures:
+            Meta(section: .connections, title: String(localized: "Screen Sharing Gestures"), systemImage: "hand.draw",
+                 keywords: ["swipe", "hold", "mouse button", "right click", "middle click", "vnc", "kvm"])
+        case .screenSharingKeyboard:
+            Meta(section: .connections, title: String(localized: "Screen Sharing Keyboard"), systemImage: "keyboard",
+                 keywords: ["hardware keyboard", "shortcuts", "toolbar", "vnc", "kvm"])
+        case .screenSharingDownloads:
+            Meta(section: .connections, title: String(localized: "Screen Sharing Downloads"), systemImage: "arrow.down.circle",
+                 keywords: ["downloads", "drag to download", "temporary files", "file transfer", "storage", "disk space",
+                            "clear all", "delete", "export", "share", "vnc"])
+        case .browser:
+            Meta(section: .connections, title: String(localized: "Browser", comment: "Settings page title"), systemImage: "safari",
+                 keywords: ["web", "browser", "route", "proxy", "cellular", "wifi", "ad block", "content blocking", "user agent", "tailscale",
+                            "client certificates", "mtls", "pkcs12", "p12", "pfx", "keychain",
+                            "search engine", "suggestions", "autocomplete", "google", "duckduckgo", "duck duck go", "chatgpt", "claude",
+                            "appearance", "light", "dark", "system", "theme"])
         case .uploads:
             Meta(section: .connections, title: String(localized: "Uploads"), systemImage: "arrow.up.doc",
                  keywords: ["upload", "image", "paste", "drop", "attachment", "markdown", "sftp", "pdf", "screenshot"])
@@ -288,7 +381,22 @@ extension SettingsSearchDestination {
                  keywords: ["ssh", "transport", "health", "probe", "post-quantum", "kex"])
         case .multiplexers:
             Meta(section: .connections, title: String(localized: "Multiplexers"), systemImage: "rectangle.split.2x1",
-                 keywords: ["session manager", "multiplexer", "tmux", "zellij"])
+                 keywords: ["session manager", "multiplexer", "tmux", "zellij", "herdr", "zmx", "rex", "rootplex"])
+        case .multiplexerTmux:
+            Meta(section: .connections, title: "tmux", systemImage: MultiplexerType.tmux.iconName,
+                 keywords: ["multiplexer", "discover sessions", "discovery", "session name", "attach"])
+        case .multiplexerZellij:
+            Meta(section: .connections, title: "zellij", systemImage: MultiplexerType.zellij.iconName,
+                 keywords: ["multiplexer", "discover sessions", "discovery"])
+        case .multiplexerHerdr:
+            Meta(section: .connections, title: "herdr", systemImage: MultiplexerType.herdr.iconName,
+                 keywords: ["multiplexer", "discover sessions", "discovery", "session name", "attach"])
+        case .multiplexerZmx:
+            Meta(section: .connections, title: "zmx", systemImage: MultiplexerType.zmx.iconName,
+                 keywords: ["multiplexer", "discover sessions", "discovery", "session name", "attach"])
+        case .multiplexerRex:
+            Meta(section: .connections, title: "rootplex & Rex", systemImage: "macwindow.on.rectangle",
+                 keywords: ["multiplexer", "discover sessions", "discovery"])
         case .codingAgents:
             Meta(section: .terminal, title: String(localized: "Coding Agents"), systemImage: "sparkles.rectangle.stack",
                  keywords: ["agent", "claude code", "codex", "copilot", "cursor", "opencode", "detect", "inbox", "attention", "badge"])
@@ -311,6 +419,9 @@ extension SettingsSearchDestination {
         case .voiceAgent:
             Meta(section: .aiAssistant, title: String(localized: "Voice Agent"), systemImage: "waveform",
                  keywords: ["voice", "gemini", "audio", "speech"])
+        case .softwareUpdates:
+            Meta(section: .general, title: String(localized: "Software Updates"), systemImage: "arrow.triangle.2.circlepath",
+                 keywords: ["sparkle", "check for updates", "review update", "version", "release notes", "last checked"])
         case .iCloudSync:
             Meta(section: .general, title: String(localized: "iCloud Sync"), systemImage: "arrow.triangle.2.circlepath.icloud",
                  keywords: ["sync", "cloudkit", "backup"])
@@ -341,13 +452,16 @@ extension SettingsSearchDestination {
                  keywords: ["redact", "privacy", "pii", "mask", "hide", "email", "name", "screenshot", "recording", "sensitive"])
         case .acknowledgements:
             Meta(section: .about, title: String(localized: "Acknowledgements"), systemImage: "doc.text",
-                 keywords: ["licenses", "credits"])
+                 keywords: ["licenses", "credits"] + (SearchBuild.hasMerry ? ["merry", "locez"] : []))
         case .openSSHImport:
             Meta(section: .general, title: String(localized: "Import from OpenSSH"), systemImage: "key.horizontal",
                  keywords: ["ssh config", "ssh_config", "import", "migrate", ".ssh", "identityfile", "openssh", "hosts"])
         case .ghosttyConfigImport:
             Meta(section: .general, title: String(localized: "Import from Ghostty Config"), systemImage: "square.and.arrow.down.on.square",
                  keywords: ["ghostty", "config", "import", "migrate", "theme", "font", "keybinds", "palette"])
+        case .legacyDocumentsImport:
+            Meta(section: .general, title: String(localized: "Import from Documents"), systemImage: "tray.and.arrow.down",
+                 keywords: ["documents", "legacy", "migrate", "old data", "detection rules", "incoming"])
         }
     }
 
@@ -375,7 +489,7 @@ extension SettingsSearchDestination {
             return !SearchBuild.isCatalyst && !SearchBuild.isVisionOS
         case .dictation, .dictationModels, .dictationVocabulary:
             return DictationSupport.isCompiled
-        case .toolbarKeys, .promptAndUsername, .bookmarkedLocations, .locationDiary:
+        case .promptAndUsername, .bookmarkedLocations, .locationDiary:
             return !SearchBuild.isCatalyst
         case .liveActivity:
             return SearchBuild.hasActivityKit && !SearchBuild.isCatalyst
@@ -385,8 +499,15 @@ extension SettingsSearchDestination {
             #else
             return SearchBuild.isStandalone && SearchBuild.isCatalyst
             #endif
-        case .localShell, .localSSHAgent, .externalSSHAgents:
+        case .localShell, .localSSHAgent, .externalSSHAgents, .softwareUpdates, .legacyDocumentsImport:
             return SearchBuild.isStandalone && SearchBuild.isCatalyst
+        case .backgroundEffectSidebar:
+            // Phones are filtered per search; see `isShownOnCurrentDisplay`.
+            return !SearchBuild.isVisionOS
+        case .backgroundEffectKeyboard:
+            return !SearchBuild.isCatalyst && !SearchBuild.isVisionOS
+        case .windowDisplay:
+            return !SearchBuild.isVisionOS && (!SearchBuild.isCatalyst || SearchBuild.hasBrightnessBoost)
         default:
             return true
         }
@@ -421,8 +542,8 @@ extension SettingsSection {
         case .connections: ["ssh", "cloud", "hosts", "tmux", "vnc", "screen sharing", "remote desktop", "storage", "s3"]
         case .aiAssistant: ["providers", "mcp", "agent", "text size"]
         case .general: ["privacy", "data", "icloud", "location", "sync", "live activity",
-                        "notifications", "sound", "bell", "reminders", "updates"]
-        case .vpn: ["networking", "tunnel", "tailscale", "tailnet", "wireguard", "disconnect", "dns servers",
+                        "notifications", "sound", "bell", "reminders"]
+        case .vpn: ["networking", "tunnel", "tailscale", "tailnet", "headscale", "coordination server", "auth key", "pre-auth key", "wireguard", "disconnect", "dns servers",
                     "route exclusions", "split tunnel", "cidr", "auto recovery", "reconnect", "debug"]
         case .about: ["version", "acknowledgements", "licenses"]
         }
@@ -504,7 +625,14 @@ struct SettingsSearchEntry: Identifiable, Hashable {
     }()
 
     static var suggested: [SettingsSearchEntry] {
-        all.filter(\.isSuggested).prefix(8).map { $0 }
+        all.filter { $0.isSuggested && $0.isShownOnCurrentDisplay }.prefix(8).map { $0 }
+    }
+
+    /// The Duo docks a tab sidebar only while unfolded, and its hinge is detected
+    /// after launch, so this is checked per search rather than when `all` is built.
+    var isShownOnCurrentDisplay: Bool {
+        guard action == .destination(.backgroundEffectSidebar), SearchBuild.isPhone else { return true }
+        return DuoHingeEvents.hasHinge && !DuoHingeEvents.isFrontDisplay
     }
 
     static func filtered(for query: String) -> [SettingsSearchEntry] {
@@ -512,6 +640,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         guard !trimmedQuery.isEmpty else { return suggested }
 
         let matches: [(entry: SettingsSearchEntry, score: Int)] = all.compactMap { entry in
+                guard entry.isShownOnCurrentDisplay else { return nil }
                 guard let score = entry.matchScore(for: trimmedQuery) else { return nil }
                 return (entry: entry, score: score)
             }
@@ -584,7 +713,7 @@ struct SettingsSearchEntry: Identifiable, Hashable {
         return [
             // MARK: Theme
             row("theme-match-system", String(localized: "Match System Theme"), in: .theme, icon: "circle.lefthalf.filled",
-                keywords: ["day night", "automatic", "system appearance", "light dark"]),
+                keywords: ["static", "day & night", "day night", "automatic", "system appearance", "light dark"]),
             row("theme-create", String(localized: "Create Theme"), in: .theme, icon: "paintbrush",
                 keywords: ["custom theme", "theme editor", "new theme"]),
             row("theme-import", String(localized: "Import Theme File"), in: .theme, icon: "square.and.arrow.down",
@@ -595,6 +724,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             // MARK: Appearance Mode
             row("theme-aware-ui", String(localized: "Theme-Aware UI"), in: .appearanceMode,
                 keywords: ["ui colors", "tinted", "chrome", "theme aware"]),
+            row("soft-scroll-edges", String(localized: "Soft Scroll Edges"), in: .appearanceMode,
+                keywords: ["scroll edge", "blur", "fade", "liquid glass", "toolbar"]),
             row("im-no-fun", String(localized: "I'm no fun"), in: .appearanceMode, icon: "face.smiling",
                 keywords: ["jokes", "quips", "ascii", "animations", "failure", "humor"]),
 
@@ -607,76 +738,120 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["sidebar", "transparent"]),
 
             // MARK: Window
-            row("window-tab-bar", String(localized: "Show Top Tab Bar"), in: .window,
+            row("window-tab-bar", String(localized: "Show Top Tab Bar"), in: .windowTabBar,
                 keywords: ["tab bar", "hide tabs", "tabs"]),
-            row("window-tab-style", String(localized: "Tab Style"), in: .window,
+            row("window-tab-bar-position", String(localized: "Tab Bar Position"), in: .windowTabBar,
+                keywords: ["bottom tabs", "top tabs", "tab bar", "keyboard"]),
+            row("window-tab-style", String(localized: "Tab Style"), in: .windowTabBar,
                 keywords: ["tab appearance", "compact"]),
-            row("window-duo-front-display", String(localized: "Duo Front Display"), in: .window,
+            row("window-duo-front-display", String(localized: "Duo Front Display"), in: .windowTabBar,
                 keywords: ["duo", "front display", "camera", "side rail", "below camera", "behind camera", "full width"],
                 available: SearchBuild.supportsDuoLayout),
-            row("window-duo-top-tabs", String(localized: "Show Top Tabs Behind Camera"), in: .window,
+            row("window-duo-top-tabs", String(localized: "Show Top Tabs Behind Camera"), in: .windowTabBar,
                 keywords: ["duo", "front display", "camera", "top tabs", "hide tabs"],
                 available: SearchBuild.supportsDuoLayout),
-            row("window-tab-shortcuts", String(localized: "Show Tab Shortcuts"), in: .window,
+            row("window-duo-rail-overflow", String(localized: "Full Screen on Duo Side Rail Overflow"), in: .windowTabBar,
+                keywords: ["duo", "side rail", "full screen", "overflow", "live activities", "clock"],
+                available: SearchBuild.supportsDuoLayout),
+            row("window-duo-tabs-in-rail", String(localized: "Duo Tabs in Side Rail"), in: .windowTabBar,
+                keywords: ["duo", "inner display", "side rail", "vertical tabs", "tab list"],
+                available: SearchBuild.supportsDuoLayout),
+            row("window-duo-hide-rail", String(localized: "Hide Duo Side Rail in Full Screen"), in: .windowTabBar,
+                keywords: ["duo", "inner display", "side rail", "full screen", "full width"],
+                available: SearchBuild.supportsDuoLayout),
+            row("window-tab-shortcuts", String(localized: "Show Tab Shortcuts"), in: .windowTabBar,
                 keywords: ["tab numbers", "cmd number"]),
-            row("window-group-menu", String(localized: "Show Group Menu"), in: .window,
+            row("window-group-menu", String(localized: "Show Group Menu"), in: .windowTabBar,
                 keywords: ["group", "project switcher"]),
-            row("window-tab-animations", String(localized: "Disable Tab Animations"), in: .window,
+            row("window-tab-animations", String(localized: "Disable Tab Animations"), in: .windowTabBar,
                 keywords: ["animation", "motion"]),
-            row("window-expose-captions", String(localized: "Tab Exposé Captions"), in: .window,
+            row("window-expose-captions", String(localized: "Tab Exposé Captions"), in: .windowTabBar,
                 keywords: ["expose", "captions", "previews"]),
-            row("window-hover-previews", String(localized: "Tab Hover Previews"), in: .window,
+            row("window-hover-previews", String(localized: "Tab Hover Previews"), in: .windowTabBar,
                 keywords: ["hover", "activation", "preview size"], available: !isVisionOS && !onPhone),
-            row("window-translucent-switcher", String(localized: "Translucent Tab Switcher"), in: .window,
+            row("window-translucent-switcher", String(localized: "Translucent Tab Switcher"), in: .windowTabSwitcher,
                 keywords: ["translucent", "blur", "switcher"], available: !isVisionOS && onPhone),
-            row("window-translucent-sidebar", String(localized: "Translucent Tab Sidebar"), in: .window,
+            row("window-translucent-sidebar", String(localized: "Translucent Tab Sidebar"), in: .windowTabSwitcher,
                 keywords: ["translucent", "blur", "sidebar"], available: !isVisionOS && !onPhone),
-            row("window-auto-hide-sidebar", String(localized: "Auto-Hide Sidebar After Selection"), in: .window,
+            row("window-auto-hide-sidebar", String(localized: "Auto-Hide Sidebar After Selection"), in: .windowTabSwitcher,
                 keywords: ["sidebar", "auto hide"], available: !isVisionOS && !onPhone),
-            row("window-switcher-title-lines", String(localized: "Tab Switcher Title Lines"), in: .window,
+            row("window-switcher-title-lines", String(localized: "Tab Switcher Title Lines"), in: .windowTabSwitcher,
                 keywords: ["title lines", "wrap"], available: onPhone),
-            row("window-sidebar-title-lines", String(localized: "Sidebar Title Lines"), in: .window,
+            row("window-sidebar-title-lines", String(localized: "Sidebar Title Lines"), in: .windowTabSwitcher,
                 keywords: ["title lines", "wrap"], available: !onPhone),
-            row("window-tabs-in-titlebar", String(localized: "Tabs in Title Bar"), in: .window,
+            row("window-sidebar-text-size", String(localized: "Sidebar Text Size"), in: .windowTabSwitcher,
+                keywords: ["sidebar", "switcher", "font size", "text size", "large controls"]),
+            row("window-sidebar-button-size", String(localized: "Sidebar Button Size"), in: .windowTabSwitcher,
+                keywords: ["sidebar", "switcher", "toolbar", "buttons", "tap targets"]),
+            row("window-sidebar-density", String(localized: "Sidebar Row Density"), in: .windowTabSwitcher,
+                keywords: ["sidebar", "switcher", "density", "compact", "dense", "row height"]),
+            row("window-sidebar-agent-rows", String(localized: "Sidebar Agent Rows"), in: .windowTabSwitcher,
+                keywords: ["sidebar", "switcher", "agent", "card", "one line", "two lines"]),
+            row("window-tabs-in-titlebar", String(localized: "Tabs in Title Bar"), in: .windowTabBar,
                 keywords: ["titlebar", "tabs"], available: isCatalyst),
-            row("window-hide-titlebar", String(localized: "Hide Title Bar"), in: .window,
+            row("window-hide-titlebar", String(localized: "Hide Title Bar"), in: .windowTabBar,
                 keywords: ["titlebar", "hide"], available: isCatalyst),
-            row("window-padding", String(localized: "Window Padding"), in: .window,
+            row("window-padding", String(localized: "Window Padding"), in: .windowPanes,
                 keywords: ["horizontal", "vertical", "padding", "margins", "inset"]),
-            row("window-split-border", String(localized: "Split Focus Border"), in: .window,
+            row("window-split-border", String(localized: "Split Focus Border"), in: .windowPanes,
                 keywords: ["split panes", "border", "border color", "focus"]),
-            row("window-rounded-panes", String(localized: "Rounded Panes"), in: .window,
+            row("window-rounded-panes", String(localized: "Rounded Panes"), in: .windowPanes,
                 keywords: ["rounded", "corners", "cards", "gap", "split panes", "sidebar"]),
-            row("window-full-screen", String(localized: "Full Screen"), in: .window,
+            row("window-remote-ports", String(localized: "Show Remote Ports"), in: .windowPanes, icon: "globe",
+                keywords: ["remote ports", "port forwarding", "port fowarding", "listening ports", "tcp",
+                           "terminal", "globe", "overlay", "button", "icon", "bottom right"]),
+            row("window-full-screen", String(localized: "Full Screen"), in: .windowDisplay,
                 keywords: ["status bar", "immersive"], available: isTouch),
-            row("window-always-on", String(localized: "Always On Display"), in: .window,
+            row("window-always-on", String(localized: "Always On Display"), in: .windowDisplay,
                 keywords: ["idle timer", "sleep", "screen lock", "stay awake"], available: isTouch),
-            row("window-home-indicator", String(localized: "Extend Under Home Indicator"), in: .window,
+            row("window-home-indicator", String(localized: "Extend Under Home Indicator"), in: .windowDisplay,
                 keywords: ["home indicator", "safe area"], available: isTouch),
-            row("window-brightness-boost", String(localized: "Brightness Boost"), in: .window,
+            row("window-brightness-boost", String(localized: "Brightness Boost"), in: .windowDisplay,
                 keywords: ["hdr", "edr", "brightness"], available: !isVisionOS && SearchBuild.hasBrightnessBoost),
-            row("window-selection-style", String(localized: "Selection Style"), in: .window,
+            row("window-selection-style", String(localized: "Selection Style"), in: .windowSelection,
                 keywords: ["text selection", "selection colors", "foreground", "background"]),
-            row("window-copy-on-select", String(localized: "Copy on Select"), in: .window,
+            row("window-copy-on-select", String(localized: "Copy on Select"), in: .windowSelection,
                 keywords: ["copy", "select", "clipboard"]),
-            row("window-selection-loupe", String(localized: "Use Native Selection Loupe"), in: .window,
+            row("window-selection-loupe", String(localized: "Use Native Selection Loupe"), in: .windowSelection,
                 keywords: ["loupe", "magnifier", "selection"], available: isTouch),
 
             // MARK: Cursor
+            row("cursor-shape", String(localized: "Cursor Shape"), in: .cursor,
+                keywords: ["style", "block", "bar", "underline", "hollow", "corners", "brackets", "i-beam"]),
+            row("cursor-roundness", String(localized: "Cursor Roundness"), in: .cursor,
+                keywords: ["rounded", "corner radius", "pill"]),
+            row("cursor-allow-shape-change", String(localized: "Let Apps Change Cursor Shape"), in: .cursor,
+                keywords: ["lock", "vim", "decscusr"]),
+            row("cursor-inactive", String(localized: "Inactive Cursor"), in: .cursor,
+                keywords: ["unfocused", "split", "hollow", "faded", "hidden"]),
+            row("cursor-line", String(localized: "Cursor Line"), in: .cursor,
+                keywords: ["highlight", "current line", "guide", "row"]),
+            row("cursor-shadow", String(localized: "Cursor Shadow"), in: .cursor,
+                keywords: ["outline", "glow"]),
+            row("cursor-auto-contrast", String(localized: "Keep Cursor Visible"), in: .cursor,
+                keywords: ["smart cursor color", "contrast"]),
             row("cursor-effect", String(localized: "Cursor Effect"), in: .cursor,
                 keywords: ["effect", "trail", "glow"]),
             row("cursor-blinking", String(localized: "Blinking"), in: .cursor,
                 keywords: ["blink", "blink style"]),
-            row("cursor-color", String(localized: "Custom Cursor Color"), in: .cursor,
-                keywords: ["cursor color", "text under cursor"]),
+            row("cursor-color", String(localized: "Cursor Color"), in: .cursor,
+                keywords: ["custom cursor color", "match text", "text under cursor"]),
             row("cursor-opacity", String(localized: "Cursor Opacity"), in: .cursor,
                 keywords: ["opacity"]),
             row("cursor-size", String(localized: "Cursor Size"), in: .cursor,
                 keywords: ["thickness", "height", "size adjustments"]),
 
             // MARK: Font
+            row("font-thicken", String(localized: "Font Smoothing"), in: .font,
+                keywords: ["thicken", "smoothing", "weight", "antialiasing"]),
+            row("alpha-blending", String(localized: "Text Blending"), in: .font,
+                keywords: ["gamma", "native", "linear", "corrected", "alpha", "blending"]),
             row("font-size", String(localized: "Font Size"), in: .font,
                 keywords: ["size", "pt", "points"]),
+            row("font-weight", String(localized: "Font Weight"), in: .font,
+                keywords: ["weight", "variable font", "wght", "light", "bold", "thin", "heavier"]),
+            row("font-face", String(localized: "Font Face"), in: .font,
+                keywords: ["face", "style", "medium", "book", "light", "semibold", "heavier"]),
             row("font-cell-spacing", String(localized: "Cell Spacing"), in: .font,
                 keywords: ["width", "height", "line height", "letter spacing", "cell"]),
             row("font-ligatures", String(localized: "Enable Ligatures"), in: .font,
@@ -687,6 +862,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["custom font", "ttf", "otf", "install font"]),
 
             // MARK: Colors
+            row("improve-text-contrast", String(localized: "Improve Text Contrast"), in: .palette, icon: "textformat",
+                keywords: ["contrast", "readability", "legibility", "faint", "dim", "minimum contrast", "accessibility"]),
             row("palette-generate", String(localized: "Generate Palette"), in: .palette,
                 keywords: ["generate", "256", "ansi"]),
             row("palette-harmonious", String(localized: "Harmonious Mode"), in: .palette, icon: "circle.lefthalf.filled",
@@ -701,12 +878,10 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["saver", "low power"]),
 
             // MARK: Background Effect
-            row("effect-pinned-sidebar", String(localized: "Sidebar Effect"), in: .backgroundEffect,
-                keywords: ["layout", "sidebar", "effect", "sidebar only", "include pinned sidebar"], available: isTouch && !onPhone || isCatalyst),
-            row("effect-keyboard", String(localized: "Custom Keyboard Background"), in: .backgroundEffect, icon: "keyboard",
-                keywords: ["custom keyboard", "toolbar", "effect", "background", "aquarium", "keyboard only"], available: isTouch),
-            row("effect-backdrop-transparency", String(localized: "Transparent Backdrop"), in: .backgroundEffect,
+            row("effect-backdrop-transparency", String(localized: "Transparent Backdrop"), in: .backgroundEffectWindow,
                 keywords: ["backdrop", "theme gradient", "transparent", "desktop", "see-through"], available: isCatalyst),
+            row("effect-text-above", String(localized: "Text Above Effect"), in: .backgroundEffect,
+                keywords: ["text", "glyphs", "readability", "blend", "behind text", "true colors", "weather"]),
             row("effect-photo", String(localized: "Photo Background"), in: .backgroundEffect, icon: "photo",
                 keywords: ["photo", "image", "wallpaper", "ken burns", "filter", "tint"]),
             row("effect-video", String(localized: "Video Background"), in: .backgroundEffect, icon: "film",
@@ -740,10 +915,26 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 available: !isCatalyst),
             row("double-space-period", String(localized: "\"\u{200B}.\u{200B}\" Shortcut"), in: .terminal, icon: "character.cursor.ibeam",
                 keywords: ["double", "space", "period", "shortcut", "keyboard"], available: !isCatalyst),
+            row("space-cursor-speed", String(localized: "Cursor Speed"), in: .terminal, icon: "arrow.left.and.right",
+                keywords: ["spacebar", "space bar", "trackpad", "cursor", "sensitivity", "arrow keys", "keyboard"], available: isTouch),
             row("persistent-toolbar", String(localized: "Persistent Toolbar"), in: .terminal, icon: "arrow.up.and.down.text.horizontal",
                 keywords: ["toolbar", "keyboard dismissed", "keep visible"], available: isTouch),
             row("toolbar-hardware-keyboard", String(localized: "Show Toolbar with Hardware Keyboard"), in: .terminal, icon: "keyboard.badge.ellipsis",
                 keywords: ["toolbar", "hardware keyboard", "docked"], available: isTouch),
+            row("keyboard-hide-in-scrollback", String(localized: "Hide Keyboard in Scrollback"), in: .terminal, icon: "keyboard.chevron.compact.down",
+                keywords: ["scrollback", "scroll", "slide", "dismiss", "keyboard", "toolbar"], available: isTouch),
+            row("keyboard-hide-in-full-screen-apps", String(localized: "Hide Keyboard in Full-Screen Apps"), in: .terminal, icon: "rectangle.expand.vertical",
+                keywords: ["swipe", "scroll", "resize", "grid", "keyboard", "vim", "tmux"], available: isTouch),
+            row("keyboard-resize-grid-in-scrollback", String(localized: "Resize Grid with Keyboard"), in: .terminal, icon: "arrow.up.and.down.square",
+                keywords: ["scrollback", "rows", "resize", "grid", "keyboard"], available: isTouch),
+            row("key-repeat-delay", String(localized: "Delay Until Repeat"), in: .keyRepeat, icon: "timer",
+                keywords: ["key repeat", "hold", "delay", "hardware keyboard", "milliseconds"]),
+            row("key-repeat-rate", String(localized: "Repeat Rate"), in: .keyRepeat,
+                keywords: ["key repeat", "speed", "rate", "per second", "hardware keyboard", "fast", "slow"]),
+            row("key-repeat-on-screen", String(localized: "Terminal Keyboard and Toolbar Key Repeat"), in: .keyRepeat, icon: "hand.tap",
+                keywords: ["on-screen", "toolbar keys", "arrow pad", "terminal keyboard", "delete", "hold", "repeat"], available: isTouch),
+            row("swap-command-option", String(localized: "Swap Command and Option"), in: .terminal,
+                icon: "arrow.left.arrow.right", keywords: ["cmd", "alt", "meta", "modifier", "keyboard", "key-remap"]),
             row("option-key-as-alt", String(localized: "Option Key as Alt"), in: .terminal, icon: "option",
                 keywords: ["meta", "modifier", "keyboard"]),
 
@@ -752,11 +943,23 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["right click", "right-click", "secondary click", "loupe", "magnifier", "hold", "touch", "no mouse"], available: isTouch),
             row("tab-expose-gesture", String(localized: "Pull Down for Tab Exposé"), in: .terminal, icon: "rectangle.stack",
                 keywords: ["expose", "tab previews", "pull down", "swipe down", "gesture"], available: !isVisionOS),
+            row("equalize-from-divider", String(localized: "Equalize Panes from Divider"), in: .terminal, icon: "rectangle.split.2x2",
+                keywords: ["equalize", "balance", "split", "pane", "divider", "double tap", "double click", "gesture"]),
+            row("mouse-capture-default", String(localized: "Let Apps Capture the Mouse"), in: .terminal, icon: "computermouse",
+                keywords: ["mouse", "capture", "mouse reporting", "select text", "tmux", "vim", "touch"], available: !isCatalyst),
             row("two-finger-long-press", String(localized: "Two-Finger Long Press"), in: .terminal, icon: "hand.point.up.left",
                 keywords: ["gesture", "new connection", "duration", "long press"], available: !isCatalyst),
+            row("trackpad-cursor-scroll-strip", String(localized: "Trackpad Scroll Strip"), in: .terminal, icon: "arrow.up.and.down",
+                keywords: ["trackpad", "cursor", "mouse", "scroll", "edge", "one finger", "one handed", "wheel"], available: !isCatalyst),
+            row("trackpad-cursor-scroll-strip-natural", String(localized: "Natural Strip Scrolling"), in: .terminal, icon: "arrow.up.arrow.down",
+                keywords: ["trackpad", "scroll strip", "reverse", "invert", "traditional", "natural", "direction"], available: !isCatalyst),
+            row("touch-scroll-speed", String(localized: "Scroll Speed"), in: .terminal, icon: "gauge.with.dots.needle.67percent",
+                keywords: ["scroll", "speed", "sensitivity", "mouse wheel", "tmux", "vim", "touch"], available: !isCatalyst),
+            row("touch-scroll-acceleration", String(localized: "Scroll Acceleration"), in: .terminal, icon: "hare",
+                keywords: ["scroll", "acceleration", "fast", "fling", "mouse wheel", "touch"], available: !isCatalyst),
 
             // MARK: Terminal › Tabs (inline)
-            row("confirm-close-tab", String(localized: "Confirm Before Closing Tab"), in: .terminal, icon: "xmark.square",
+            row("confirm-close-tab", String(localized: "Confirm Before Closing Tab"), in: .terminal, icon: "questionmark.square",
                 keywords: ["close tab", "confirm", "warn", "cmd w", "accidental close"]),
             row("confirm-close-pane", String(localized: "Confirm Before Closing Pane"), in: .terminal, icon: "rectangle.split.2x1",
                 keywords: ["close pane", "close split", "confirm", "warn", "cmd w"]),
@@ -782,6 +985,29 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["drawer", "more button", "rows"]),
             row("toolbar-open-drawer", String(localized: "Open Drawer by Default"), in: .toolbarKeys,
                 keywords: ["drawer", "default"]),
+            row("toolbar-screen-sharing", String(localized: "Screen Sharing Toolbar"), in: .toolbarKeys,
+                keywords: ["screen sharing", "vnc", "remote desktop", "separate toolbar", "toolbar layout"]),
+            row("toolbar-kvm", String(localized: "KVM Toolbar"), in: .toolbarKeys,
+                keywords: ["kvm", "separate toolbar", "toolbar layout"]),
+            row("toolbar-pinned-keys", String(localized: "Pinned Keys"), in: .toolbarKeys,
+                keywords: ["pinned", "pin", "left", "right", "sections", "overflow"]),
+            row("toolbar-style", String(localized: "Toolbar Style"), in: .toolbarKeys,
+                keywords: ["glass", "flat", "appearance", "system keyboard", "toolbar look"], available: !isCatalyst),
+            row("toolbar-drawer-key-size", String(localized: "Same Key Width as Main Row"), in: .toolbarKeys,
+                keywords: ["drawer", "spacing", "columns", "align", "key width", "key size"]),
+            row("toolbar-keycaps", String(localized: "Toolbar Keycaps"), in: .toolbarKeys,
+                keywords: ["keycaps", "keys", "appearance", "system keyboard"], available: !isCatalyst),
+            row("toolbar-key-colors", String(localized: "Toolbar Key Colors"), in: .toolbarKeys,
+                keywords: ["color", "colour", "tint", "glyph", "icon color", "symbol color", "key color",
+                           "individual key", "appearance"]),
+            row("toolbar-size", String(localized: "Toolbar Key Size"), in: .toolbarKeys,
+                keywords: ["size", "large", "small", "height", "width", "inner display", "front display"]),
+            row("toolbar-scroll-main-row", String(localized: "Scroll Main Row"), in: .toolbarKeys,
+                keywords: ["scroll", "scrolling", "overflow", "main row"]),
+            row("toolbar-minimum-key-width", String(localized: "Minimum Toolbar Key Width"), in: .toolbarKeys,
+                keywords: ["key width", "key size", "wide", "button size", "minimum"]),
+            row("toolbar-saved-layouts", String(localized: "Saved Toolbar Layouts"), in: .toolbarKeys,
+                keywords: ["save", "backup", "restore", "copy", "duplicate", "layout"]),
 
             // MARK: Keyboard Shortcuts
             row("keybinds-ghostty-import", String(localized: "Import Keybinds from Ghostty Config"), in: .keyboardShortcuts, icon: "doc.badge.plus",
@@ -812,26 +1038,30 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["wifi", "ssid", "location permission"], available: !isCatalyst),
 
             // MARK: Multiplexers
-            row("mux-discover-tmux", String(localized: "Discover tmux Sessions"), in: .multiplexers,
-                keywords: ["tmux", "discovery"]),
-            row("mux-discover-zellij", String(localized: "Discover zellij Sessions"), in: .multiplexers,
-                keywords: ["zellij", "discovery"]),
-            row("mux-discover-herdr", String(localized: "Discover herdr Sessions"), in: .multiplexers,
-                keywords: ["herdr", "discovery"]),
-            row("mux-discover-zmx", String(localized: "Discover zmx Sessions"), in: .multiplexers,
-                keywords: ["zmx", "discovery"]),
-            row("mux-discover-local", String(localized: "Discover Local Sessions"), in: .multiplexers, icon: "desktopcomputer",
-                keywords: ["local", "discovery"], available: isCatalyst),
+            row("mux-auto-discovery", String(localized: "Automatic Discovery"), in: .multiplexers, icon: "network",
+                keywords: ["discover sessions", "ssh", "remote", "local"]),
             row("mux-sort-order", String(localized: "Sort Order"), in: .multiplexers, icon: "arrow.up.arrow.down",
                 keywords: ["sort", "sessions"]),
-            row("mux-show-tabs", String(localized: "Show Multiplexer Tabs"), in: .multiplexers, icon: "rectangle.grid.2x2",
+            row("mux-show-tabs", String(localized: "Show in Tab Exposé"), in: .multiplexers, icon: "rectangle.grid.2x2",
                 keywords: ["tab exposé", "multiplexer tabs"]),
-            row("mux-detach-banner", String(localized: "Show Detach Banner"), in: .multiplexers, icon: "eject.circle",
+            row("mux-detach-banner", String(localized: "Detach Banner"), in: .multiplexers, icon: "eject.circle",
                 keywords: ["detach", "banner", "reconnect", "notification"]),
-            row("mux-auto-hide-gateway", String(localized: "Auto-hide Gateway on Attach"), in: .multiplexers, icon: "eye.slash",
+            row("mux-auto-start-tmux", String(localized: "Auto-Start"), in: .multiplexerTmux, icon: "play.rectangle",
+                keywords: ["custom command", "session name", "attach"]),
+            row("mux-auto-start-herdr", String(localized: "Auto-Start"), in: .multiplexerHerdr, icon: "play.rectangle",
+                keywords: ["custom command", "session name", "attach"]),
+            row("mux-auto-start-zmx", String(localized: "Auto-Start"), in: .multiplexerZmx, icon: "play.rectangle",
+                keywords: ["custom command", "session name", "attach"]),
+            row("mux-auto-hide-gateway", String(localized: "Auto-hide Gateway"), in: .multiplexerTmux, icon: "eye.slash",
                 keywords: ["control mode", "gateway", "attach"]),
-            row("mux-auto-start", String(localized: "Auto-Start Command"), in: .multiplexers, icon: "play.rectangle",
-                keywords: ["tmux", "herdr", "zmx", "auto start", "attach"]),
+            row("mux-auto-hide-gateway-herdr", String(localized: "Auto-hide Gateway"), in: .multiplexerHerdr, icon: "eye.slash",
+                keywords: ["control mode", "gateway", "attach"]),
+            row("mux-auto-hide-rex-server", String(localized: "Auto-hide Server Tab"), in: .multiplexerRex, icon: "eye.slash",
+                keywords: ["server", "status", "gateway"]),
+            row("mux-rex-remote-control", String(localized: "Remote Control"), in: .multiplexerRex, icon: "dot.radiowaves.left.and.right",
+                keywords: ["server", "programs", "trust"]),
+            row("mux-rex-minimized", String(localized: "Minimized Panes"), in: .multiplexerRex, icon: "rectangle.bottomhalf.inset.filled",
+                keywords: ["corner", "minimize", "floating"]),
             row("mux-tips", String(localized: "Multiplexer Tips"), in: .multiplexers, icon: "questionmark.circle",
                 keywords: ["guide", "tips", "help"]),
 
@@ -844,6 +1074,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["project", "folder", "git", "details"]),
             row("agent-subscription-usage", String(localized: "Show Subscription Usage"), in: .codingAgents, icon: "gauge.with.needle",
                 keywords: ["subscription", "usage", "quota", "claude", "gauge"]),
+            row("agent-image-previews", String(localized: "Show Image Previews"), in: .codingAgents, icon: "photo.on.rectangle",
+                keywords: ["image", "picture", "screenshot", "thumbnail", "gallery", "quick look"]),
             row("agent-include-question", String(localized: "Include the Question"), in: .codingAgents, icon: "text.bubble",
                 keywords: ["notification detail", "question", "agent notifications"]),
 
@@ -866,8 +1098,6 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["notification detail", "prompt", "command notifications"]),
 
             // MARK: SSH Keys
-            row("ssh-yubikey", String(localized: "YubiKey"), in: .sshKeys, icon: "key.viewfinder",
-                keywords: ["hardware key", "piv", "nfc", "smart card", "usb-c"]),
             row("ssh-generate-key", String(localized: "Generate New Key"), in: .sshKeys, icon: "wand.and.stars",
                 keywords: ["ed25519", "rsa", "ecdsa", "generate", "secure enclave"]),
             row("ssh-import-key", String(localized: "Import Existing Key"), in: .sshKeys, icon: "square.and.arrow.down",
@@ -876,6 +1106,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["user certificate", "cert", "signed key"]),
             row("ssh-openpubkey", String(localized: "Sign In with OpenPubkey"), in: .sshKeys, icon: "person.badge.key",
                 keywords: ["openpubkey", "oidc", "sso", "google", "github"]),
+            row("ssh-smallstep", String(localized: "Sign In with Smallstep"), in: .sshKeys, icon: "checkmark.shield",
+                keywords: ["smallstep", "step-ca", "step", "certificate authority", "oidc", "sso", "short-lived"]),
             row("ssh-import-from-agent", String(localized: "Import from SSH Agent"), in: .sshKeys, icon: "key.radiowaves.forward",
                 keywords: ["agent", "socket", "1password", "secretive"], available: isStandaloneMac),
             row("ssh-passkey", String(localized: "Passkey"), in: .sshKeys, icon: "person.badge.key.fill",
@@ -887,12 +1119,22 @@ struct SettingsSearchEntry: Identifiable, Hashable {
             row("passwords-default-security", String(localized: "Default Security Settings"), in: .savedPasswords,
                 keywords: ["storage level", "authentication", "biometric", "keychain", "face id"]),
 
+            // MARK: Known Hosts
+            row("verify-host-keys-dns", String(localized: "Verify Host Keys via DNS"), in: .knownHosts,
+                keywords: ["sshfp", "dnssec", "dns", "doh", "host key", "fingerprint", "verifyhostkeydns",
+                           "resolver", "cloudflare", "quad9", "google", "mullvad", "360"]),
+
             // MARK: SSH Transport
             row("force-ipv4", String(localized: "Force IPv4"), in: .sshTransport, icon: "network",
                 keywords: ["ipv4", "ipv6", "network", "dns"]),
             row("background-session-keepalive", String(localized: "Keep TCP SSH Alive in Background"), in: .sshTransport, icon: "bolt.horizontal",
                 keywords: ["background", "battery", "keepalive", "tcp", "ssh", "tssh", "mosh", "connections"],
                 available: isTouch),
+            row("typing-prediction", String(localized: "Typing Prediction"), in: .sshTransport, icon: "text.cursor",
+                keywords: ["latency", "lag", "echo", "local echo", "predict", "slow", "typing", "ssh", "tssh",
+                           "herdr", "herdr-core", "tmux", "control mode"]),
+            row("typing-prediction-cutoff", String(localized: "Typing Prediction Latency Cutoff"), in: .sshTransport, icon: "stopwatch",
+                keywords: ["latency", "lag", "echo", "predict", "threshold", "cutoff", "milliseconds", "round trip"]),
             row("connection-health", String(localized: "Connection Health Monitoring"), in: .sshTransport, icon: "heart.text.square",
                 keywords: ["probe", "interval", "health", "keepalive", "ssh"]),
             row("probe-interval", String(localized: "Probe Interval"), in: .sshTransport, icon: "timer",
@@ -921,6 +1163,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["mosh", "prediction"]),
             row("roam-alternate-screen", String(localized: "Use Alternate Screen"), in: .roam,
                 keywords: ["mosh", "alt screen", "alternate"]),
+            row("roam-mosh-ports", String(localized: "Mosh UDP Port Range"), in: .roam,
+                keywords: ["mosh", "udp", "port range", "60000"]),
             row("roam-transport", String(localized: "Default Transport"), in: .roam,
                 keywords: ["tssh", "transport", "udp", "tcp"]),
             row("roam-discard-offline", String(localized: "Discard Input While Offline"), in: .roam,
@@ -933,26 +1177,45 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["guide", "tsshd", "mptcp", "hole punch", "server setup"]),
 
             // MARK: Screen Sharing
-            row("screen-sharing-ctrl-opt", String(localized: "Control+Option as Command"), in: .screenSharing, icon: "keyboard",
+            row("screen-sharing-pip", String(localized: "Automatic Picture in Picture"), in: .screenSharing, icon: "pip.enter",
+                keywords: ["pip", "vnc", "floating window", "background", "remote screen"],
+                available: VNCPictureInPicture.isSupported),
+            row("screen-sharing-ctrl-opt", String(localized: "Control+Option as Command"), in: .screenSharingKeyboard, icon: "keyboard",
                 keywords: ["hardware keyboard", "command key", "vnc", "mac"]),
-            row("screen-sharing-reserved", String(localized: "Route Reserved Shortcuts to VNC"), in: .screenSharing, icon: "keyboard.badge.ellipsis",
+            row("screen-sharing-reserved", String(localized: "Route Reserved Shortcuts to Remote Computer"), in: .screenSharingKeyboard, icon: "keyboard.badge.ellipsis",
                 keywords: ["reserved shortcuts", "keyboard", "vnc"]),
-            row("screen-sharing-clipboard", String(localized: "Default Clipboard Sync"), in: .screenSharing, icon: "arrow.triangle.2.circlepath",
-                keywords: ["shared clipboard", "copy", "paste", "auto", "secure", "always on", "off"]),
-            row("screen-sharing-panning", String(localized: "Screen Panning"), in: .screenSharing, icon: "cursorarrow.motionlines",
+            row("screen-sharing-floating-toolbar", String(localized: "Floating Keyboard Toolbar"), in: .screenSharingKeyboard, icon: "rectangle.bottomthird.inset.filled",
+                keywords: ["toolbar", "floating", "docked", "glass", "keys", "drag", "keyboard", "remote screen"],
+                available: !isCatalyst && !isVisionOS),
+            row("screen-sharing-clipboard", String(localized: "Shared Clipboard"), in: .screenSharing, icon: "doc.on.clipboard",
+                keywords: ["default clipboard sync", "copy", "paste", "auto", "secure", "always on", "off"]),
+            row("screen-sharing-panning", String(localized: "Screen Panning"), in: .screenSharingPointer, icon: "cursorarrow.motionlines",
                 keywords: ["pointer", "edge", "continuous", "pan", "viewport",
                            "default mode", "when pointer reaches edge", "continuously with pointer"]),
-            row("screen-sharing-pointer-mode", String(localized: "Default Pointer Mode"), in: .screenSharing, icon: "cursorarrow.rays",
+            row("screen-sharing-pointer-mode", String(localized: "Default Pointer Mode"), in: .screenSharingPointer, icon: "cursorarrow.rays",
                 keywords: ["pointer", "trackpad", "touch", "cursor", "relative", "absolute",
                            "default mode", "mouse"]),
-            row("screen-sharing-pointer-speed", String(localized: "Pointer Speed"), in: .screenSharing, icon: "speedometer",
+            row("screen-sharing-pointer-speed", String(localized: "Pointer Speed"), in: .screenSharingPointer, icon: "speedometer",
                 keywords: ["pointer", "trackpad", "speed", "sensitivity", "acceleration", "cursor"]),
-            row("screen-sharing-cursor-rendering", String(localized: "Cursor Rendering"), in: .screenSharing, icon: "cursorarrow",
+            row("screen-sharing-hold-delay", String(localized: "Hold Delay"), in: .screenSharingGestures, icon: "hand.tap",
+                keywords: ["touch", "hold", "drag", "delay", "long press", "mouse button", "timing"]),
+            row("screen-sharing-held-button", String(localized: "Show Held Button"), in: .screenSharingGestures, icon: "computermouse",
+                keywords: ["right drag", "middle drag", "middle click", "mouse button", "indicator", "two-finger", "three-finger"]),
+            row("screen-sharing-swipes", String(localized: "Three-Finger Swipes"), in: .screenSharingGestures, icon: "hand.draw",
+                keywords: ["swipe", "mission control", "application windows", "spaces", "gesture", "three-finger"]),
+            row("screen-sharing-four-finger-navigation", String(localized: "Four-Finger Tab and Pane Swipes"), in: .screenSharingGestures, icon: "hand.raised.fingers.spread",
+                keywords: ["swipe", "tab", "pane", "next pane", "previous pane", "gesture", "four-finger", "three-finger"],
+                available: !isCatalyst && !isVisionOS),
+            row("screen-sharing-cursor-rendering", String(localized: "Cursor Rendering"), in: .screenSharingPointer, icon: "cursorarrow",
                 keywords: ["cursor", "pointer", "remote", "local",
                            "server rendered", "draw", "mouse"]),
-            row("screen-sharing-cursor-size", String(localized: "Cursor Size"), in: .screenSharing, icon: "arrow.up.left.and.arrow.down.right",
+            row("screen-sharing-cursor-size", String(localized: "Cursor Size"), in: .screenSharingPointer, icon: "arrow.up.left.and.arrow.down.right",
                 keywords: ["cursor", "pointer", "size", "small", "medium", "large",
                            "bigger", "trackpad"]),
+            row("screen-sharing-kvm-cursor", String(localized: "KVM Local Cursor"), in: .screenSharingPointer, icon: "smallcircle.filled.circle",
+                keywords: ["kvm", "cursor", "pointer", "dot"]),
+            row("screen-sharing-last-screen", String(localized: "Remember Last Screen"), in: .screenSharing, icon: "photo.on.rectangle",
+                keywords: ["snapshot", "thumbnail", "picture", "reconnect", "privacy", "vnc", "kvm"]),
 
             // MARK: Uploads
             row("uploads-confirm", String(localized: "Ask Before Uploading"), in: .uploads, icon: "questionmark.bubble",
@@ -968,17 +1231,17 @@ struct SettingsSearchEntry: Identifiable, Hashable {
 
             // MARK: AI Configuration
             row("ai-openai", String(localized: "OpenAI"), in: .aiConfiguration,
-                keywords: ["api key", "chatgpt", "sign in", "codex", "gpt", "temperature", "models", "reasoning"]),
+                keywords: ["api key", "chatgpt", "sign in", "codex", "gpt", "models", "reasoning"]),
             row("ai-anthropic", String(localized: "Anthropic"), in: .aiConfiguration,
-                keywords: ["api key", "claude", "temperature", "models"]),
+                keywords: ["api key", "claude", "models"]),
             row("ai-bedrock", String(localized: "AWS Bedrock"), in: .aiConfiguration,
-                keywords: ["aws", "account", "region", "temperature", "models"]),
+                keywords: ["aws", "account", "region", "models"]),
             row("ai-gemini", String(localized: "Google Gemini"), in: .aiConfiguration,
                 keywords: ["google", "gemini", "api key", "temperature", "models"]),
             row("ai-openrouter", String(localized: "OpenRouter"), in: .aiConfiguration,
-                keywords: ["api key", "models", "free models", "provider", "tier"]),
+                keywords: ["api key", "temperature", "models", "free models", "provider", "tier"]),
             row("ai-custom-providers", String(localized: "Custom AI Providers"), in: .aiConfiguration, icon: "plus",
-                keywords: ["custom provider", "ollama", "openai-compatible", "endpoint", "local model", "add model"]),
+                keywords: ["custom provider", "ollama", "openai-compatible", "endpoint", "local model", "add model", "temperature"]),
             row("ai-web-search", String(localized: "Enable Web Search"), in: .aiConfiguration, icon: "magnifyingglass",
                 keywords: ["web search", "default engine", "search engine"]),
             row("ai-commit-messages", String(localized: "AI Commit Messages"), in: .aiConfiguration,
@@ -1056,6 +1319,8 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["network", "ip", "live activity"]),
             row("live-activity-agents", String(localized: "Coding Agents"), in: .liveActivity, icon: "sparkles",
                 keywords: ["agents", "claude", "codex", "coding", "attention", "live activity"]),
+            row("live-activity-agent-messages", String(localized: "Agent Messages"), in: .liveActivity, icon: "tray",
+                keywords: ["inbox", "hook", "push", "unread", "badge", "agents", "live activity"]),
 
             // MARK: Clipboard Manager
             row("clipboard-biometrics", String(localized: "Require Face ID / Touch ID to Open"), in: .clipboardManager, icon: "faceid",
@@ -1090,10 +1355,14 @@ struct SettingsSearchEntry: Identifiable, Hashable {
                 keywords: ["audio", "reminders"]),
             row("volume", String(localized: "Volume"), in: .general, icon: "speaker.wave.3",
                 keywords: ["sound level", "bell volume"]),
-            row("updates-automatic", String(localized: "Automatically Check for Updates"), in: .general, icon: "arrow.down.circle",
-                keywords: ["sparkle", "update", "check interval", "daily", "weekly"], available: isStandaloneMac),
-            row("updates-check-now", String(localized: "Check for Updates Now"), in: .general, icon: "arrow.clockwise.circle",
-                keywords: ["update", "check now", "version"], available: isStandaloneMac),
+
+            // MARK: Software Updates
+            row("updates-automatic", String(localized: "Automatic Updates"), in: .softwareUpdates, icon: "arrow.down.app",
+                keywords: ["automatically check for updates", "download and install", "notify me", "install on quit"]),
+            row("updates-interval", String(localized: "Check Interval"), in: .softwareUpdates, icon: "calendar.badge.clock",
+                keywords: ["schedule", "frequency", "hourly", "daily", "weekly", "next check"]),
+            row("updates-check-now", String(localized: "Check for Updates…"), in: .softwareUpdates, icon: "arrow.clockwise.circle",
+                keywords: ["check now", "review update", "download update", "install and relaunch", "approval", "try again"]),
         ]
     }
 }
@@ -1115,14 +1384,32 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         PaletteSettingsView()
     case .appearanceMode:
         AppearanceModeSettingsView()
+    case .tabCloseEffects:
+        TabCloseEffectSettingsView()
     case .backgroundEffect:
         EffectSettingsView()
+    case .backgroundEffectSidebar:
+        EffectSettingsView(initialArea: .sidebar)
+    case .backgroundEffectKeyboard:
+        EffectSettingsView(initialArea: .keyboard)
+    case .backgroundEffectWindow:
+        EffectSettingsView(initialArea: .window)
     case .customShaders:
         ShaderSettingsView()
     case .transparency:
         TransparencySettingsView()
     case .window:
         WindowSettingsView()
+    case .windowTabBar:
+        WindowTabBarSettingsView()
+    case .windowTabSwitcher:
+        WindowTabSwitcherSettingsView()
+    case .windowPanes:
+        WindowPanesSettingsView()
+    case .windowDisplay:
+        WindowDisplaySettingsView()
+    case .windowSelection:
+        WindowSelectionSettingsView()
     case .battery:
         BatterySettingsView()
     case .visor:
@@ -1140,11 +1427,7 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         EmptyView()
         #endif
     case .toolbarKeys:
-        #if !targetEnvironment(macCatalyst)
         KeyboardToolbarSettingsView()
-        #else
-        EmptyView()
-        #endif
     case .dictation:
         #if canImport(FluidAudio) && !CHINA_BUILD
         DictationSettingsView()
@@ -1169,6 +1452,8 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         MultiplexerTabCloseActionPickerView()
     case .keyboardShortcuts:
         KeyboardShortcutsSettingsView()
+    case .keyRepeat:
+        KeyRepeatSettingsView()
     case .modTap:
         ModTapSettingsView()
     case .gestureHelp:
@@ -1189,6 +1474,10 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         #endif
     case .locale:
         LocaleSettingsView()
+    #if ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+    case .developerTools:
+        DeveloperToolsSettingsView()
+    #endif
     case .terminalType:
         TerminalTypeSettingsView()
     case .localShell:
@@ -1201,6 +1490,8 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         GeoProviderSettingsView()
     case .sshKeys:
         SSHKeyManagementView()
+    case .yubiKey:
+        YubiKeyManagementView()
     case .gpgKeys:
         GPGKeyManagementView()
     case .savedPasswords:
@@ -1237,12 +1528,32 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         RoamSettingsView()
     case .screenSharing:
         ScreenSharingSettingsView()
+    case .screenSharingPointer:
+        ScreenSharingPointerSettingsView()
+    case .screenSharingGestures:
+        ScreenSharingGestureSettingsView()
+    case .screenSharingKeyboard:
+        ScreenSharingKeyboardSettingsView()
+    case .screenSharingDownloads:
+        ScreenSharingDownloadsView()
+    case .browser:
+        BrowserSettingsView()
     case .uploads:
         AttachmentUploadSettingsView()
     case .sshTransport:
         SSHTransportSettingsView()
     case .multiplexers:
         MultiplexerSettingsView()
+    case .multiplexerTmux:
+        MultiplexerDetailSettingsView(page: .tmux)
+    case .multiplexerZellij:
+        MultiplexerDetailSettingsView(page: .zellij)
+    case .multiplexerHerdr:
+        MultiplexerDetailSettingsView(page: .herdr)
+    case .multiplexerZmx:
+        MultiplexerDetailSettingsView(page: .zmx)
+    case .multiplexerRex:
+        MultiplexerDetailSettingsView(page: .rex)
     case .codingAgents:
         CodingAgentSettingsView()
     case .taskDetection:
@@ -1270,6 +1581,12 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
     case .voiceAgent:
         #if !CHINA_BUILD
         VoiceAgentSettingsView()
+        #else
+        EmptyView()
+        #endif
+    case .softwareUpdates:
+        #if STANDALONE && targetEnvironment(macCatalyst)
+        SoftwareUpdatesView()
         #else
         EmptyView()
         #endif
@@ -1305,5 +1622,11 @@ func settingsSearchDestinationView(for destination: SettingsSearchDestination) -
         OpenSSHImportView()
     case .ghosttyConfigImport:
         GhosttyConfigImportView()
+    case .legacyDocumentsImport:
+        #if STANDALONE && targetEnvironment(macCatalyst)
+        LegacyDocumentsImportView()
+        #else
+        EmptyView()
+        #endif
     }
 }

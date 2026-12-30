@@ -47,6 +47,13 @@ struct SwipeGesturesSettingsView: View {
             right: .preset(.previousTab)
         ),
         .init(
+            id: "panes",
+            title: String(localized: "Panes", comment: "Quick setup pair: move the focus between split panes"),
+            icon: "rectangle.split.2x1",
+            left: .preset(.nextPane),
+            right: .preset(.previousPane)
+        ),
+        .init(
             id: "tmuxWindows",
             title: String(localized: "Tmux Windows", comment: "Quick setup pair: switch tmux windows"),
             icon: "rectangle.stack",
@@ -71,8 +78,38 @@ struct SwipeGesturesSettingsView: View {
 
     var body: some View {
         List {
-            quickSetupSection
-            directionsSection
+            #if !targetEnvironment(macCatalyst)
+            if shouldShowScrollModeWarning {
+                Section {
+                    scrollModeWarningRow
+                }
+            }
+            #endif
+            if !manager.separateAreasEnabled {
+                quickSetupSection
+                directionsSection
+            }
+            #if targetEnvironment(macCatalyst)
+            if manager.separateAreasEnabled {
+                directionsSection
+            }
+            #endif
+            Section {
+                Toggle("Separate Top and Bottom Swipes", isOn: $manager.separateAreasEnabled)
+                    .themedRow()
+            } footer: {
+                Text("Assign different actions to swipes starting in the top and bottom halves of the terminal. Turning this off restores the shared swipe actions. Trackpad swipes always use the shared actions.")
+            }
+            if manager.separateAreasEnabled {
+                Section("Top Half") {
+                    directionRow(.left, area: .top)
+                    directionRow(.right, area: .top)
+                }
+                Section("Bottom Half") {
+                    directionRow(.left, area: .bottom)
+                    directionRow(.right, area: .bottom)
+                }
+            }
             captureModeNoteSection
             if manager.isCustomized {
                 resetSection
@@ -84,7 +121,7 @@ struct SwipeGesturesSettingsView: View {
         .toolbar {
             #if os(visionOS)
             ToolbarItem(placement: .cancellationAction) {
-                Button("Done") { dismiss() }
+                PanelBarButton.close("Done") { dismiss() }
             }
             #endif
             SettingsScreenPinMenu(groups: [.gestures])
@@ -94,7 +131,7 @@ struct SwipeGesturesSettingsView: View {
                 manager.resetToDefaults()
             }
         } message: {
-            Text("Restore left swipe to Next Tab and right swipe to Previous Tab.")
+            Text("Restore left swipe to Next Tab and right swipe to Previous Tab for all areas, and turn off separate top and bottom swipes.")
         }
     }
 
@@ -102,11 +139,6 @@ struct SwipeGesturesSettingsView: View {
 
     private var quickSetupSection: some View {
         Section {
-            #if !targetEnvironment(macCatalyst)
-            if shouldShowScrollModeWarning {
-                scrollModeWarningRow
-            }
-            #endif
             ForEach(Self.quickSetupPairs) { pair in
                 quickSetupRow(pair)
             }
@@ -148,7 +180,7 @@ struct SwipeGesturesSettingsView: View {
     #if !targetEnvironment(macCatalyst)
     private var shouldShowScrollModeWarning: Bool {
         !scrollModeEnabled
-            && (!manager.leftBinding.isDisabled || !manager.rightBinding.isDisabled)
+            && manager.activeTouchBindings.contains { !$0.isDisabled }
     }
 
     private var scrollModeWarningRow: some View {
@@ -203,15 +235,16 @@ struct SwipeGesturesSettingsView: View {
         }
     }
 
-    private func directionRow(_ direction: SwipeDirection) -> some View {
+    private func directionRow(_ direction: SwipeDirection, area: TerminalSwipeArea? = nil) -> some View {
         NavigationLink {
             SwipeBindingPickerView(
                 direction: direction,
-                current: manager.binding(for: direction),
+                current: manager.binding(for: direction, area: area),
                 onSelect: { binding in
-                    manager.setBinding(binding, for: direction)
+                    manager.setBinding(binding, for: direction, area: area)
                 }
             )
+            .settingsCloseItem()
         } label: {
             HStack(spacing: 12) {
                 SettingsIcon(systemName: direction == .left ? "arrow.left" : "arrow.right")
@@ -221,7 +254,7 @@ struct SwipeGesturesSettingsView: View {
                             .foregroundStyle(.primary)
                         SettingPinTag(Settings.Gestures.swipeBindings.erased)
                     }
-                    Text(manager.binding(for: direction).displaySummary)
+                    Text(manager.binding(for: direction, area: area).displaySummary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
@@ -280,8 +313,12 @@ private struct SwipeBindingPickerView: View {
     var body: some View {
         List {
             appPresetsSection
+            panePresetsSection
             tmuxPresetsSection
             zellijPresetsSection
+            #if !targetEnvironment(macCatalyst)
+            mousePresetsSection
+            #endif
             if !toolbarManager.customKeys.isEmpty {
                 customKeysSection
             }
@@ -299,6 +336,23 @@ private struct SwipeBindingPickerView: View {
             }
         } header: {
             Text("App")
+        }
+    }
+
+    private var panePresetsSection: some View {
+        Section {
+            ForEach([SwipeGesturePreset.nextPane, .previousPane]) { preset in
+                presetRow(preset)
+            }
+        } header: {
+            Text("Panes")
+        } footer: {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Moves the focus from the current split pane to the next one as you swipe, with a small map of the tab’s panes. If a pane is zoomed, the next pane is zoomed instead. On a tab with one pane, switches tabs.")
+                #if !os(visionOS)
+                Text("Hold Shift on a hardware keyboard while swiping to switch tabs instead.")
+                #endif
+            }
         }
     }
 
@@ -324,6 +378,16 @@ private struct SwipeBindingPickerView: View {
             }
         } header: {
             Text("Zellij")
+        }
+    }
+
+    private var mousePresetsSection: some View {
+        Section {
+            presetRow(.toggleTrackpadCursor)
+        } header: {
+            Text("Mouse")
+        } footer: {
+            Text("While the trackpad cursor is on, swipe with two fingers instead of one.")
         }
     }
 
@@ -356,7 +420,7 @@ private struct SwipeBindingPickerView: View {
                     dismiss()
                 } label: {
                     HStack {
-                        if let iconName = key.iconName {
+                        if let iconName = key.availableIconName {
                             Image(systemName: iconName)
                                 .foregroundStyle(.tint)
                                 .frame(width: 24)
@@ -441,10 +505,13 @@ private struct SwipeBindingPickerView: View {
         case .none: return "nosign"
         case .nextTab: return "arrow.right.square"
         case .previousTab: return "arrow.left.square"
+        case .nextPane: return "rectangle.righthalf.inset.filled"
+        case .previousPane: return "rectangle.lefthalf.inset.filled"
         case .tmuxNextWindow, .zellijNextTab: return "rectangle.stack.badge.plus"
         case .tmuxPreviousWindow, .zellijPreviousTab: return "rectangle.stack.badge.minus"
         case .tmuxNextSession: return "macwindow.badge.plus"
         case .tmuxPreviousSession: return "macwindow"
+        case .toggleTrackpadCursor: return "cursorarrow.motionlines"
         }
     }
 }
@@ -492,7 +559,7 @@ private struct SwipeCustomSequenceEditor: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") {
+                PanelBarButton.confirm("Save") {
                     onSave(sequence)
                     dismiss()
                 }
@@ -562,6 +629,7 @@ private struct SwipeCustomSequenceEditor: View {
                         Spacer()
 
                         Button {
+                            guard sequence.indices.contains(index) else { return }
                             sequence.remove(at: index)
                         } label: {
                             Image(systemName: "xmark.circle.fill")

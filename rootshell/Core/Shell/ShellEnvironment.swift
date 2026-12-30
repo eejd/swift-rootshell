@@ -2,16 +2,6 @@
 
 import Foundation
 
-/// Variable storage, scope stack, and parameter expansion for the shell interpreter.
-///
-/// Thread safety: All mutable state is protected by `lock`. The environment is
-/// accessed from `commandQueue` (where the interpreter runs), and read from
-/// MainActor when displaying prompt-related information. The lock ensures safety.
-///
-/// Variable lookup order:
-/// 1. Top of scope stack (function-local `local` variables)
-/// 2. Shell-local `variables` dictionary
-/// 3. `ios_getenv()` (process environment)
 /// Shell options controlled by the `set` builtin.
 nonisolated struct ShellOptions: Sendable {
     var errexit = false    // -e: exit on command failure
@@ -29,15 +19,26 @@ nonisolated struct ShellOptions: Sendable {
     }
 }
 
+/// Shared by the interpreter on commandQueue and prompt readers on MainActor.
+/// Look up command assignments first, then function locals, shell variables,
+/// and finally the selected session's environment.
 nonisolated final class ShellEnvironment: @unchecked Sendable {
     private let lock = UnfairLock()
-    private nonisolated static let processEnvLock = UnfairLock()
+    // Prefix assignments belong to the interpreter running the command.
+    private var commandAssignments: [String: String] = [:]
 
-    /// Shell-local variables (not exported to process environment).
+    /// Shell-local variables, including values tracked in exportedNames.
     private var variables: [String: String] = [:]
 
     /// Names that have been exported (exist in both shell dict and ios env).
     private var exportedNames: Set<String> = []
+    // A child starts with the host's defaults. Preserve explicit removals
+    // so creating a fresh session cannot silently reintroduce them.
+    private var removedExports: Set<String> = []
+
+    /// One undo log per nested subshell. A stored nil means the name was
+    /// absent, which is different from an inherited empty string.
+    private var subshellWrites: [[String: String?]] = []
 
     /// Scope stack for function-local variables (`local`).
     /// Each entry maps variable names to values for that scope level.
@@ -51,6 +52,14 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
 
     /// Exit code of the last executed command.
     private(set) var lastExitCode: Int32 = 0
+
+    /// Function, eval and source frames on the current stack. Isolated copies
+    /// inherit it, so recursion through pipelines and jobs stays bounded too.
+    private var nestingDepth = 0
+
+    /// Hard cap, as in zsh. Pipeline stages start on fresh stacks, so the
+    /// stack check alone cannot bound recursion through them.
+    static let maxNestingDepth = 1000
 
     /// Shell options (`set -e/-u/-x/-o pipefail`).
     private var shellOptions = ShellOptions()
@@ -105,9 +114,9 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
 
     // MARK: - Variable Access
 
-    /// Get a variable's value. Checks scope stack, then shell variables, then ios_getenv.
     func getVariable(_ name: String) -> String? {
         lock.withLock {
+            if let value = commandAssignments[name] { return value }
             // Check scope stack (top first)
             for scope in scopeStack.reversed() {
                 if let val = scope[name] { return val }
@@ -116,14 +125,18 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
             // Check shell-local variables
             if let val = variables[name] { return val }
 
-            // Check process environment
-            return getEnvVar(name)
+            // Check the selected session environment
+            return removedExports.contains(name) ? nil : getEnvVar(name)
         }
     }
 
     /// Set a variable. If exported, also sets in ios env.
     func setVariable(_ name: String, value: String) {
         lock.withLock {
+            if commandAssignments[name] != nil {
+                commandAssignments[name] = value
+                return
+            }
             // If in a function scope and this is a local variable, set in top scope
             if !scopeStack.isEmpty, scopeStack[scopeStack.count - 1].keys.contains(name) {
                 scopeStack[scopeStack.count - 1][name] = value
@@ -149,7 +162,8 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
             // Use provided value, or shell variable, or EXISTING ios_system env value.
             // The ios_system env fallback prevents clobbering inherited vars like PATH
             // when `export PATH` is called without a value.
-            let finalValue = value ?? variables[name] ?? getEnvVar(name) ?? ""
+            let inherited = removedExports.remove(name) == nil ? getEnvVar(name) : nil
+            let finalValue = value ?? variables[name] ?? inherited ?? ""
             if allowProcessEnvWrites {
                 setEnvVar(name, value: finalValue)
             }
@@ -169,6 +183,7 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
 
             // Remove from exported set and ios env
             exportedNames.remove(name)
+            removedExports.insert(name)
             if allowProcessEnvWrites {
                 unsetEnvVar(name)
             }
@@ -232,6 +247,20 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
         }
     }
 
+    // MARK: - Nesting
+
+    /// Runs `body` one nesting level deeper, or throws once the limit is hit
+    /// instead of letting runaway recursion overflow the stack.
+    func withNesting<T>(_ name: String, kind: String, _ body: () throws -> T) throws -> T {
+        let depth = lock.withLock { nestingDepth }
+        guard depth < Self.maxNestingDepth, ShellStack.hasHeadroom(ShellStack.nestingReserve) else {
+            throw ShellError.nestingTooDeep(name: name, kind: kind, depth: depth)
+        }
+        lock.withLock { nestingDepth += 1 }
+        defer { lock.withLock { nestingDepth -= 1 } }
+        return try body()
+    }
+
     // MARK: - Positional Parameters
 
     /// Set positional parameters and script name.
@@ -245,7 +274,7 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
     /// Shift positional parameters left by `n`.
     func shiftParams(_ n: Int = 1) {
         lock.withLock {
-            let count = min(n, positionalParams.count)
+            let count = min(max(n, 0), positionalParams.count)
             positionalParams.removeFirst(count)
         }
     }
@@ -288,8 +317,19 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
             return (home as NSString).appendingPathComponent(String(path.dropFirst(2)))
         }
 
-        let pwd = getVariable("PWD") ?? FileManager.default.currentDirectoryPath
-        return (pwd as NSString).appendingPathComponent(path)
+        return resolveFileOperand(path)
+    }
+
+    /// Filename expansion has already happened. Preserve quoted tildes and
+    /// empty arguments, and never resolve a relative path in another tab.
+    func resolveFileOperand(_ path: String) -> String {
+        guard !path.isEmpty, !path.hasPrefix("/") else { return path }
+        return (workingDirectory as NSString).appendingPathComponent(path)
+    }
+
+    var workingDirectory: String {
+        if let pwd = getVariable("PWD"), pwd.hasPrefix("/") { return pwd }
+        return (ios_getLogicalPWD(IOSSystemSessionKey.key(for: sessionID)) as String?) ?? NSHomeDirectory()
     }
 
     // MARK: - Special Variable Resolution
@@ -381,9 +421,20 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
             let result = try interp.evaluateArithmetic(expr)
             return String(result)
 
+        case .tilde(let name, let quoted, let literal):
+            if let path = expandTilde(name: name, quoted: quoted) { return path }
+            return try expandWord(literal, interpreter: interpreter)
+
         case .concat(let parts):
             return try parts.map { try expandWord($0, interpreter: interpreter) }.joined()
         }
+    }
+
+    /// `~` is HOME and `~name` a bookmarked location; nil leaves the prefix
+    /// literal. A quoted name only matches a bookmark.
+    func expandTilde(name: String, quoted: Bool) -> String? {
+        if name.isEmpty { return quoted ? nil : getVariable("HOME") }
+        return ShellTilde.bookmarkPath(name)
     }
 
     /// Expand a strip/replace pattern (`${v#$p}`, `${v/"l"/L}`) with bash
@@ -459,6 +510,9 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
     /// Expand a parameter expansion form.
     private func expandParam(_ expansion: ParamExpansion,
                               interpreter: ShellInterpreter?) throws -> String {
+        // Nested defaults recurse through expandWord, maybe on a smaller
+        // stack than the one that parsed them.
+        try ShellStack.check("expansion")
         switch expansion {
         case .simple(let name):
             if let special = resolveSpecialVariable(name) { return special }
@@ -503,7 +557,7 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
             if let lengthExpr {
                 let length = Int(try interp.evaluateArithmetic(lengthExpr))
                 // Negative length stops that many chars short of the end (bash)
-                end = length < 0 ? max(start, count + length) : min(count, start + length)
+                end = length < 0 ? max(start, count + length) : start + min(count - start, length)
             }
             guard start < end else { return "" }
             return String(chars[start..<end])
@@ -638,50 +692,39 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
         lock.withLock { exportedNames = snapshot }
     }
 
-    /// Snapshot exported variable names AND their values for full ios_system env restoration.
-    ///
-    /// In addition to capturing values for all currently exported names, this also
-    /// captures the ios_system env values for any shell variables that aren't yet
-    /// exported. A subshell may `export` these variables and change them; capturing
-    /// their pre-subshell ios_system values ensures we can restore them correctly.
+    /// The shell's explicit exports for export -p and pipeline copies.
+    /// Inherited session values stay private to the subshell undo log.
     func snapshotExportedState() -> (names: Set<String>, values: [String: String]) {
         lock.withLock {
             var values: [String: String] = [:]
-            // Capture values for all exported names
             for name in exportedNames {
                 values[name] = variables[name] ?? getEnvVar(name) ?? ""
-            }
-            // Also capture ios_system env values for shell variables that might
-            // get exported during the subshell (e.g. PATH that only lives in env)
-            for name in variables.keys {
-                if values[name] == nil, let envVal = getEnvVar(name) {
-                    values[name] = envVal
-                }
             }
             return (exportedNames, values)
         }
     }
 
-    /// Restore exported variable state, syncing both the tracking set and ios_system env.
-    func restoreExportedState(_ snapshot: (names: Set<String>, values: [String: String])) {
+    /// Caller holds lock. Capture the session value before the first
+    /// Swift write, even for variables initialized directly by ios_system.
+    private func recordSubshellWrite(_ name: String) {
+        guard let index = subshellWrites.indices.last,
+              subshellWrites[index][name] == nil else { return }
+        let value = getEnvVar(name)
+        subshellWrites[index].updateValue(value, forKey: name)
+    }
+
+    private func restoreSubshellExports(_ names: Set<String>, removed: Set<String>) {
         lock.withLock {
-            guard allowProcessEnvWrites else {
-                exportedNames = snapshot.names
-                return
+            exportedNames = names
+            removedExports = removed
+            guard allowProcessEnvWrites else { return }
+            ios_switchSession(IOSSystemSessionKey.key(for: sessionID))
+            // Restore directly so rolling back a child is never recorded as
+            // the first change in an enclosing subshell.
+            for (name, value) in subshellWrites.removeLast() {
+                if let value { ios_setenv(name, value, 1) }
+                else { ios_unsetenv(name) }
             }
-
-            // Remove vars that were added during subshell
-            let added = exportedNames.subtracting(snapshot.names)
-            for name in added {
-                unsetEnvVar(name)
-            }
-
-            // Restore original values for vars that were in the snapshot
-            for (name, value) in snapshot.values {
-                setEnvVar(name, value: value)
-            }
-
-            exportedNames = snapshot.names
         }
     }
 
@@ -694,6 +737,7 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
     func unexportVariable(_ name: String) {
         lock.withLock {
             exportedNames.remove(name)
+            removedExports.insert(name)
             if allowProcessEnvWrites {
                 unsetEnvVar(name)
             }
@@ -712,54 +756,63 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
             for name in exportedNames {
                 values[name] = variables[name] ?? getEnvVar(name) ?? ""
             }
-            return values
+            return values.merging(commandAssignments) { _, temporary in temporary }
         }
     }
 
-    /// Temporarily apply exported variables to ios_system env while running `body`.
-    func withTemporaryChildProcessEnvironment<T>(
-        _ values: [String: String],
-        _ body: () throws -> T
-    ) rethrows -> T {
-        guard allowProcessEnvWrites else { return try body() }
-
-        return try Self.processEnvLock.withLock {
-            var previous: [String: String?] = [:]
-            for (name, value) in values {
-                previous[name] = rawGetEnvVar(name)
-                rawSetEnvVar(name, value: value)
-            }
-            defer {
-                for (name, value) in previous {
-                    if let value {
-                        rawSetEnvVar(name, value: value)
-                    } else {
-                        rawUnsetEnvVar(name)
-                    }
-                }
-            }
-            return try body()
-        }
+    func snapshotRemovedExports() -> Set<String> {
+        lock.withLock { removedExports }
     }
 
-    /// Restore a variable's ios_system env value if this environment is allowed to mutate it.
-    func restoreExportedEnvValue(_ name: String, value: String?) {
-        lock.withLock {
-            guard allowProcessEnvWrites else { return }
-            if let value {
-                setEnvVar(name, value: value)
-            } else {
-                unsetEnvVar(name)
-            }
-        }
+    func snapshotCommandAssignments() -> [String: String] {
+        lock.withLock { commandAssignments }
     }
 
-    /// Remove a variable from the exported tracking set without modifying ios_system env.
-    /// Used by pre-command assignment restoration to avoid destroying inherited env vars.
-    func removeFromExportedSet(_ name: String) {
-        lock.withLock {
-            _ = exportedNames.remove(name)
+    func setCommandAssignments(_ values: [String: String]) {
+        lock.withLock { commandAssignments = values }
+    }
+
+    /// A substitution or parenthesized group shares the foreground session.
+    /// Save the actual session directory separately from PWD, which can be
+    /// assigned independently. Isolated pipeline stages only change logical PWD.
+    func withSubshellState(_ body: () throws -> Int32) throws -> Int32 {
+        let key = IOSSystemSessionKey.key(for: sessionID)
+        let directory = isIsolatedContext ? nil : ios_getLogicalPWD(key) as String?
+        let vars = snapshotVariables()
+        let funcs = snapshotFunctions()
+        let exports = snapshotExportedNames()
+        let removed = snapshotRemovedExports()
+        let params = getAllPositionalParams()
+        let name = getScriptName()
+        let traps = trapRegistry.snapshot()
+        let savedOptions = options
+        let scopes = snapshotScopeStack()
+        let assignments = snapshotCommandAssignments()
+
+        if allowProcessEnvWrites {
+            lock.withLock {
+                subshellWrites.append([:])
+                // cd changes the session's PWD before calling exportVariable.
+                recordSubshellWrite("PWD")
+            }
         }
+        defer { restoreSubshellExports(exports, removed: removed) }
+        let result = Result { try body() }
+        restoreScopeStack(scopes)
+        setCommandAssignments(assignments)
+        restoreVariables(vars)
+        restoreFunctions(funcs)
+        setPositionalParams(params, scriptName: name)
+        trapRegistry.restore(traps)
+        updateOptions { $0 = savedOptions }
+        if let directory, ios_getLogicalPWD(key) as String? != directory {
+            ios_switchSession(key)
+            ios_setDirectoryURL(URL(fileURLWithPath: directory, isDirectory: true))
+            guard ios_getLogicalPWD(key) as String? == directory else {
+                throw ShellError.ioError("cannot restore the working directory after a subshell")
+            }
+        }
+        return try result.get()
     }
 
     /// Create an isolated environment copy for subshell/pipeline stages.
@@ -776,10 +829,12 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
         let lastCode = getLastExitCode()
         let traps = trapRegistry.snapshot()
 
+        copy.setCommandAssignments(snapshotCommandAssignments())
         copy.restoreVariables(vars)
         copy.restoreScopeStack(scopes)
         copy.restoreFunctions(funcs)
         copy.restoreExportedNames(exports.names)
+        copy.removedExports = snapshotRemovedExports()
 
         // Preserve inherited exported values that may only exist in ios_system env.
         for (exportedName, value) in exports.values where vars[exportedName] == nil {
@@ -788,6 +843,7 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
 
         copy.setPositionalParams(params, scriptName: name)
         copy.setLastExitCode(lastCode)
+        copy.nestingDepth = lock.withLock { nestingDepth }
         copy.trapRegistry.restore(traps)
         let opts = options
         copy.updateOptions { $0 = opts }
@@ -797,12 +853,6 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
     // MARK: - ios_system Environment Bridge
 
     private func getEnvVar(_ name: String) -> String? {
-        Self.processEnvLock.withLock {
-            rawGetEnvVar(name)
-        }
-    }
-
-    private func rawGetEnvVar(_ name: String) -> String? {
         // Ensure we're in the correct ios_system session context before querying
         let sessionPtr = IOSSystemSessionKey.key(for: sessionID)
         ios_switchSession(sessionPtr)
@@ -812,24 +862,14 @@ nonisolated final class ShellEnvironment: @unchecked Sendable {
     }
 
     private func setEnvVar(_ name: String, value: String) {
-        Self.processEnvLock.withLock {
-            rawSetEnvVar(name, value: value)
-        }
-    }
-
-    private func rawSetEnvVar(_ name: String, value: String) {
+        recordSubshellWrite(name)
         let sessionPtr = IOSSystemSessionKey.key(for: sessionID)
         ios_switchSession(sessionPtr)
         ios_setenv(name, value, 1)
     }
 
     private func unsetEnvVar(_ name: String) {
-        Self.processEnvLock.withLock {
-            rawUnsetEnvVar(name)
-        }
-    }
-
-    private func rawUnsetEnvVar(_ name: String) {
+        recordSubshellWrite(name)
         let sessionPtr = IOSSystemSessionKey.key(for: sessionID)
         ios_switchSession(sessionPtr)
         ios_unsetenv(name)

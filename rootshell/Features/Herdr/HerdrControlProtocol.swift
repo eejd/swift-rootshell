@@ -171,6 +171,18 @@ nonisolated enum HerdrControl {
         }
 
         init(from decoder: Decoder) throws {
+            // Match tmux's per-tree limits, counting both splits and leaves.
+            var remaining = 2048
+            try self.init(from: decoder, depth: 0, remaining: &remaining)
+        }
+
+        private init(from decoder: Decoder, depth: Int, remaining: inout Int) throws {
+            guard depth < 64, remaining > 0 else {
+                throw DecodingError.dataCorrupted(.init(
+                    codingPath: decoder.codingPath, debugDescription: "Herdr layout exceeds depth or node limit"
+                ))
+            }
+            remaining -= 1
             let values = try decoder.container(keyedBy: CodingKeys.self)
             switch try values.decode(String.self, forKey: .type) {
             case "pane":
@@ -184,8 +196,8 @@ nonisolated enum HerdrControl {
                 }
                 self = .split(
                     direction: try values.decode(Direction.self, forKey: .direction), ratio: ratio,
-                    first: try values.decode(Self.self, forKey: .first),
-                    second: try values.decode(Self.self, forKey: .second)
+                    first: try Self(from: values.superDecoder(forKey: .first), depth: depth + 1, remaining: &remaining),
+                    second: try Self(from: values.superDecoder(forKey: .second), depth: depth + 1, remaining: &remaining)
                 )
             default:
                 throw DecodingError.dataCorruptedError(
@@ -598,6 +610,22 @@ nonisolated enum HerdrControl {
         var foreground_cwd: String?
         let state_labels: [String: String]?
         var label: String?
+        /// Absent from servers that predate it.
+        var foreground_process: ForegroundProcess?
+
+        struct ForegroundProcess: Decodable, Sendable, Equatable {
+            let name: String
+            let argv: [String]?
+            /// The pane's own shell holds the foreground: it is at a prompt.
+            let is_shell: Bool
+        }
+
+        var foregroundProgram: ForegroundProgram? {
+            guard let process = foreground_process else { return nil }
+            return ForegroundProgram(
+                rawName: process.name, arguments: process.argv ?? [],
+                isShell: process.is_shell, source: .herdr)
+        }
 
         /// Prefer the foreground process, falling back to the shell when
         /// the server cannot resolve a usable foreground directory.
@@ -606,6 +634,16 @@ nonisolated enum HerdrControl {
                 guard let value else { continue }
                 let path = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 if path.hasPrefix("/") { return path }
+            }
+            return nil
+        }
+
+        /// Exact filesystem directory reported by herdr (`foreground_cwd` before
+        /// shell `cwd`), preserving any trailing whitespace in the directory name.
+        var workingDirectoryPath: String? {
+            for value in [foreground_cwd, cwd] {
+                guard let value, value.hasPrefix("/") else { continue }
+                return value
             }
             return nil
         }

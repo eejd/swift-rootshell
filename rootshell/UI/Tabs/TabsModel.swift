@@ -23,11 +23,14 @@ import Darwin
 nonisolated struct TabGroupID: Hashable, Codable, Sendable, Identifiable {
     nonisolated enum Kind: String, Codable, Sendable {
         case local
+        case browser
         case remoteHost
         case remoteDomain
         case remoteNetwork
         case tmux
         case herdr
+        case herdrCore
+        case rex
         case other
     }
 
@@ -39,11 +42,14 @@ nonisolated struct TabGroupID: Hashable, Codable, Sendable, Identifiable {
     var rawValue: String {
         switch kind {
         case .local: return "local"
+        case .browser: return "browser"
         case .remoteHost: return "host:\(value)"
         case .remoteDomain: return "domain:\(value)"
         case .remoteNetwork: return "network:\(value)"
         case .tmux: return "tmux:\(value)"
         case .herdr: return "herdr:\(value)"
+        case .herdrCore: return "herdr-core:\(value)"
+        case .rex: return "rex:\(value)"
         case .other: return "other:\(value)"
         }
     }
@@ -56,7 +62,18 @@ nonisolated struct TabGroupID: Hashable, Codable, Sendable, Identifiable {
         kind == .herdr ? UUID(uuidString: value) : nil
     }
 
+    static func herdrCore(ownerID: UUID) -> TabGroupID {
+        TabGroupID(kind: .herdrCore, value: ownerID.uuidString.lowercased())
+    }
+
+    /// One attached session of the Rex connection a gateway pane owns.
+    static func rex(ownerID: UUID, sessionID: String) -> TabGroupID {
+        TabGroupID(kind: .rex, value: ownerID.uuidString.lowercased() + "/" + sessionID)
+    }
+
     static let local = TabGroupID(kind: .local, value: "local")
+
+    static let browser = TabGroupID(kind: .browser, value: "browser")
 
     static func remoteHost(_ host: String) -> TabGroupID {
         TabGroupID(kind: .remoteHost, value: normalizeHost(host))
@@ -86,12 +103,18 @@ nonisolated struct TabGroupID: Hashable, Codable, Sendable, Identifiable {
         switch kind {
         case .local:
             return String(localized: "Local Shell", comment: "Tab group title for local terminals")
+        case .browser:
+            return String(localized: "Browser", comment: "Tab group title for browser tabs")
         case .remoteHost, .remoteDomain, .remoteNetwork:
             return value
         case .tmux:
             return "tmux"
         case .herdr:
             return "herdr"
+        case .herdrCore:
+            return "herdr-core"
+        case .rex:
+            return "Rex"
         case .other:
             return value.isEmpty ? String(localized: "Other", comment: "Tab group title for uncategorized terminals") : value
         }
@@ -161,6 +184,17 @@ struct TabGroup: Identifiable, Hashable {
     let tabIDs: [UUID]
 }
 
+/// How a tmux or herdr gateway is named. Local gateways have no machine name.
+struct GatewayNaming: Equatable {
+    let machine: String?
+    let isLocal: Bool
+
+    /// One-line form; menus have room to name a local gateway.
+    func menuComponents(session: String?) -> [String?] {
+        [isLocal ? String(localized: "Local Shell", comment: "Connection type: local terminal shell") : machine, session]
+    }
+}
+
 /// The label is not part of the identity, so same-named projects stay separate.
 nonisolated struct ProjectGroupID: Hashable, Codable, Sendable, Identifiable {
     let hostKey: String
@@ -172,8 +206,10 @@ nonisolated struct ProjectGroupID: Hashable, Codable, Sendable, Identifiable {
     var rawValue: String { "\(hostKey)\u{1f}\(path)" + (workspaceKey.map { "\u{1f}\($0)" } ?? "") }
 
     static let other = ProjectGroupID(hostKey: "", path: "")
+    static let browser = ProjectGroupID(hostKey: "", path: "", workspaceKey: "browser")
 
     var isOther: Bool { self == .other }
+    fileprivate var isProject: Bool { self != .other && self != .browser }
 
     init(hostKey: String?, path: String, workspaceKey: String? = nil) {
         self.hostKey = hostKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -214,6 +250,10 @@ nonisolated struct TabOrderProjection: Equatable, Sendable {
 final class TabModel: Identifiable {
     let id = UUID()
     let paneMove = PaneMoveState()
+    /// Local pan and magnification belong to this layout, even across tab switches.
+    let externalPreview = ExternalPreviewState()
+    /// Text Above Effect pane backgrounds, pushed by this tab's split host.
+    let paneUnderlay = PaneUnderlayModel()
     /// Stops a delayed move reply from overriding a newer focus choice.
     @ObservationIgnored private(set) var paneFocusRevision: UInt64 = 0
 
@@ -246,6 +286,70 @@ final class TabModel: Identifiable {
     var isHerdrWindow: Bool = false {
         didSet { markGroupingChanged(oldValue, isHerdrWindow) }
     }
+
+    var isHerdrCoreGateway: Bool = false {
+        didSet { markGroupingChanged(oldValue, isHerdrCoreGateway) }
+    }
+
+    /// An opened herdr-core terminal. Never persisted: the terminal keeps
+    /// running in the core and is reopened from the gateway's list.
+    var isHerdrCoreWindow: Bool = false {
+        didSet { markGroupingChanged(oldValue, isHerdrCoreWindow) }
+    }
+    var herdrCoreAddress: String?
+    /// The name given to this terminal's tab in Herdr. While set it is the
+    /// tab's title; nil lets the program name the tab.
+    var herdrCoreTabName: String?
+
+    /// Window membership is independent of sidebar overrides. One Rex
+    /// connection can project windows from multiple sessions at once.
+    var multiplexerWindowGroupID: TabGroupID? {
+        if isRexWindow, let owner = rexGatewayUUID, let session = rexSessionId {
+            return .rex(ownerID: owner, sessionID: session)
+        }
+        guard let owner = owningGatewayTerminalUUID else { return nil }
+        if isTmuxWindow { return .tmux(ownerID: owner) }
+        if isHerdrWindow { return .herdr(ownerID: owner) }
+        if isHerdrCoreWindow { return .herdrCore(ownerID: owner) }
+        return nil
+    }
+
+    /// A shell carrying a Rex session also serves as its gateway for tab selection.
+    var isMultiplexerGateway: Bool {
+        isTmuxGateway || isHerdrGateway || isHerdrCoreGateway || isRexGateway
+            || (rexGatewayUUID != nil && !isRexWindow)
+    }
+
+    /// Dedicated status pane. A carrying shell has a rexGatewayUUID too,
+    /// but still persists and closes as a shell.
+    var isRexGateway: Bool = false {
+        didSet { markGroupingChanged(oldValue, isRexGateway) }
+    }
+
+    /// A Rex window. Never persisted: the server keeps it, and the
+    /// controller rebuilds its tab on reconnect.
+    var isRexWindow: Bool = false {
+        didSet { markGroupingChanged(oldValue, isRexWindow) }
+    }
+    /// The gateway pane of the Rex connection this tab belongs to: one of
+    /// its windows, its status tab, or the shell that carries it.
+    var rexGatewayUUID: UUID? {
+        didSet { markGroupingChanged(oldValue, rexGatewayUUID) }
+    }
+    /// The gateway shares the active session's group without becoming a window.
+    var rexGatewayGroupSessionID: String? {
+        didSet { markGroupingChanged(oldValue, rexGatewayGroupSessionID) }
+    }
+    var rexSessionId: String? {
+        didSet { markGroupingChanged(oldValue, rexSessionId) }
+    }
+    var rexSessionLabel: String? {
+        didSet { markGroupingChanged(oldValue, rexSessionLabel) }
+    }
+    var rexWindowId: String?
+    /// A label a person gave the window. While set it is the tab's title and
+    /// pane titles do not replace it; nil lets the focused pane name the tab.
+    var rexWindowLabel: String?
 
     /// Another herdr client sizes this tab or holds its panes. Display only.
     var herdrIsControlledElsewhere = false
@@ -300,9 +404,6 @@ final class TabModel: Identifiable {
     /// Kept apart from `agentRow` so progress ticks don't re-render the bar.
     var agentID: String?
 
-    /// Every agent pane in split-tree order, unlike `agentRow`.
-    var agentPaneIDs: [UUID] = []
-
     /// The window still lives on the server and keeps reconciling, but tab UI
     /// skips it. Set only by `TmuxController`. A hidden gateway is client-local
     /// and never enters `@hidden`. (id=tmux-hidden-windows, id=tmux-hidden-gateway)
@@ -317,16 +418,66 @@ final class TabModel: Identifiable {
     /// Nil follows the global font.
     var tmuxFontSizeOverride: Double?
 
+    /// Per-tab mirrors of `TabsModel.selectedTabID` and `displayedTabID`.
+    /// Maintained in O(1) by `TabsModel` so per-tab views (`TerminalTabSlotView`,
+    /// `SidebarTabRowItem`, etc.) invalidate only the outgoing and incoming tabs
+    /// on a switch instead of re-evaluating all N tabs or their parent container.
+    var isSelectedInWindow: Bool = false
+    var isDisplayedInWindow: Bool = false
+
+    // One authoritative tree for layout, commands and persistence. Readers
+    // interested only in pane membership needn't observe every divider tick.
+    @ObservationIgnored private var storedTree: SplitTree<SplitPaneView>
+
     var splitTree: SplitTree<SplitPaneView> {
-        didSet {
-            AgentAttentionCenter.shared.topologyDidChange()
+        get {
+            access(keyPath: \.splitTree)
+            return storedTree
+        }
+        set {
+            let heldLocalPanes = isHerdrWindow && storedTree.contains { $0 is any ConnectionPane }
+            withMutation(keyPath: \.splitTree) {
+                storedTree = newValue
+                groupingRevision &+= 1
+                AgentAttentionCenter.shared.topologyDidChange()
+            }
+            if heldLocalPanes, !newValue.contains(where: { $0 is any ConnectionPane }) {
+                HerdrController.controller(forTab: self)?.localPanesDidClose()
+            }
         }
     }
+
+    /// The content host observes both ordinary tree edits and live ratios.
+    var splitLayout: SplitTree<SplitPaneView> {
+        access(keyPath: \.splitLayout)
+        return splitTree
+    }
+
+    func resizeSplit(_ node: SplitTree<SplitPaneView>.Node, ratio: Double) {
+        // Several pan samples can arrive before UIKit lays out the divider
+        // again. Match its structure and preserve the latest child ratios.
+        guard let current = storedTree.divider(matching: node),
+              case .split(let split) = current, split.ratio != ratio else { return }
+        let resized = SplitTree<SplitPaneView>.Node.split(.init(
+            direction: split.direction, ratio: ratio, left: split.left, right: split.right))
+        do {
+            let updated = try storedTree.replace(node: current, with: resized)
+            withMutation(keyPath: \.splitLayout) { storedTree = updated }
+        } catch {
+            Ghostty.logger.error("Failed to resize split: \(error)")
+        }
+    }
+
+    /// The terminal a local pane took focus from. It may move or disappear.
+    @ObservationIgnored weak var localPaneReturnTerminal: Ghostty.TerminalView?
 
     /// Setting this rewires title/health observation.
     var focusedPane: SplitPaneView? {
         didSet {
             guard oldValue !== focusedPane else { return }
+            if isMultiplexerWindow, focusedPane is any ConnectionPane, let terminal = oldValue?.asTerminal {
+                localPaneReturnTerminal = terminal
+            }
             paneFocusRevision &+= 1
             groupingRevision &+= 1
             startObserving()
@@ -337,13 +488,19 @@ final class TabModel: Identifiable {
     /// Nil when a non-terminal pane holds focus.
     var focusedTerminal: Ghostty.TerminalView? {
         get { focusedPane as? Ghostty.TerminalView }
-        set { focusedPane = newValue }
+        set {
+            if let pane = focusedPane, pane is any ConnectionPane {
+                pane.isLogicallyFocused = false
+                pane.focusDidChange(false)
+            }
+            focusedPane = newValue
+        }
     }
 
     /// Resolve the focused pane first, including tmux's transport-independent
     /// gateway. Projected windows and restored placeholders have no own session.
     var connectionInfo: ConnectionInfo? {
-        if let info = (focusedPane as? VNCPaneView)?.connectionInfo {
+        if let info = (focusedPane as? any ConnectionPane)?.connectionInfo {
             return info
         }
         let terminal = focusedTerminal
@@ -362,12 +519,30 @@ final class TabModel: Identifiable {
         if let terminal, let controller = terminal.herdrController, !controller.didEnd {
             return controller.connectionInfo(tabID: nil, terminalID: nil)
         }
+        if let binding = terminal?.herdrCorePaneBinding,
+           let info = HerdrCoreController.controller(forGateway: binding.gatewayUUID)?.gatewayConnectionInfo {
+            return info
+        }
+        if let terminal, let controller = terminal.herdrCoreController, !controller.didEnd,
+           let info = controller.gatewayConnectionInfo {
+            return info
+        }
+        if let terminal, let controller = RexController.controller(forGateway: terminal.uuid),
+           controller.showsGatewayCard {
+            return controller.connectionInfo()
+        }
         if let info = terminal?.session?.connectionInfo { return info }
         if isTmuxWindow, let owner = owningGatewayTerminalUUID {
             return tmuxConnectionInfo(owner: owner, windowID: tmuxWindowId, paneID: nil)
         }
         if isHerdrWindow, let owner = owningGatewayTerminalUUID {
             return HerdrController.connectionInfo(gatewayUUID: owner, tabID: herdrTabId, terminalID: nil)
+        }
+        if isHerdrCoreWindow, let owner = owningGatewayTerminalUUID {
+            return HerdrCoreController.controller(forGateway: owner)?.gatewayConnectionInfo
+        }
+        if isRexWindow || isRexGateway, let owner = rexGatewayUUID {
+            return RexController.connectionInfo(gatewayUUID: owner, sessionID: rexSessionId, windowID: rexWindowId)
         }
         return nil
     }
@@ -380,7 +555,7 @@ final class TabModel: Identifiable {
             windowID: windowID,
             paneID: paneID,
             openedAt: Date()
-        ), transport: gateway?.session?.connectionInfo)
+        ), transport: .gateway(of: gateway?.session))
     }
 
     // MARK: - Mirrored State (driven by the focused terminal's @Published properties)
@@ -388,6 +563,10 @@ final class TabModel: Identifiable {
     /// The session title, or the connection's display name when that is empty
     /// or "ghostty".
     var title: String = "Terminal"
+
+    /// A menu takes a copy at presentation. Reading the backing storage
+    /// avoids subscribing the entire open menu to every OSC title frame.
+    var menuTitleSnapshot: String { _title }
 
     /// Nil for non-SSH or pre-connect.
     var connectionHealth: ConnectionHealth?
@@ -399,6 +578,10 @@ final class TabModel: Identifiable {
     // MARK: - Internal observation storage
 
     @ObservationIgnored private var observationCancellables = Set<AnyCancellable>()
+    @ObservationIgnored private weak var observedTerminal: Ghostty.TerminalView?
+    @ObservationIgnored private var observedTerminalHasReceivedRealTitle = true
+    @ObservationIgnored private let armedTitleObservations = WeakObservationTracker()
+    @ObservationIgnored private let armedHealthObservations = WeakObservationTracker()
     private(set) var groupingRevision = 0 {
         didSet { tabsModel?.tabGroupingInputsDidChange() }
     }
@@ -410,12 +593,14 @@ final class TabModel: Identifiable {
     /// Latest title held back while the tab-switch gate is up.
     @ObservationIgnored private var deferredTitle: String?
 
-    /// Leading-and-trailing throttle so ~10 Hz agent title spinners don't
-    /// invalidate the whole window graph on every frame.
-    @ObservationIgnored private var pendingPublishedTitle: String?
+    /// Leading-and-trailing throttle with bounded scroll deferral so ~10 Hz
+    /// agent title spinners don't invalidate SwiftUI chrome on every frame or
+    /// mid-scroll flick.
+    @ObservationIgnored private var titleThrottle = TerminalTitlePublicationThrottle(
+        minimumInterval: 0.2,
+        maxScrollDeferral: 0.4
+    )
     @ObservationIgnored private var titlePublicationTimer: Timer?
-    @ObservationIgnored private var lastTitlePublicationUptime: TimeInterval = 0
-    private var minimumTitlePublicationInterval: TimeInterval { isHerdrWindow ? 0.075 : 0.2 }
 
     private func markGroupingChanged<T: Equatable>(_ oldValue: T, _ newValue: T) {
         if oldValue != newValue {
@@ -434,10 +619,10 @@ final class TabModel: Identifiable {
         self.title = title
 
         if let paneView {
-            self.splitTree = SplitTree(view: paneView)
+            self.storedTree = SplitTree(view: paneView)
             self.focusedPane = paneView
         } else {
-            self.splitTree = SplitTree()
+            self.storedTree = SplitTree()
             self.focusedPane = nil
         }
 
@@ -459,7 +644,7 @@ final class TabModel: Identifiable {
          focusedPane: SplitPaneView?,
          windowId: String) {
         self.windowId = windowId
-        self.splitTree = splitTree
+        self.storedTree = splitTree
         // Order matters: this didSet fires during init and would overwrite the
         // saved title, so restore it afterwards and re-observe preserving it.
         self.focusedPane = focusedPane
@@ -512,9 +697,14 @@ final class TabModel: Identifiable {
     /// `preserveExistingTitle` keeps a restored title over the pre-connect "ghostty".
     func startObserving(preserveExistingTitle: Bool = false) {
         observationCancellables.removeAll()
+        observedTerminal = nil
         cancelPendingTitlePublication()
+        subscribeToScrollActivityNotifications()
         if isHerdrWindow {
             HerdrController.controller(forTab: self)?.refreshTitle(of: self)
+        }
+        if isRexWindow {
+            RexController.controller(forTab: self)?.refreshTitle(of: self)
         }
 
         // The pane, not the terminal shim, so a focused non-terminal isn't skipped.
@@ -522,22 +712,28 @@ final class TabModel: Identifiable {
             if !isHerdrWindow, title != "Terminal" {
                 title = "Terminal"
             }
+            if connectionHealth != nil {
+                connectionHealth = nil
+            }
             recomputeRoamProtocol()
             return
         }
         guard let focusedTerminal = pane.asTerminal else {
-            // Only VNC panes publish a title; others keep the current one.
-            if let vncPane = pane as? VNCPaneView {
+            // Only connection panes publish a title; others keep the current one.
+            if !isMultiplexerWindow, let remotePane = pane as? any ConnectionPane {
                 let titlePublisher = preserveExistingTitle
-                    ? vncPane.$displayTitle.dropFirst().eraseToAnyPublisher()
-                    : vncPane.$displayTitle.eraseToAnyPublisher()
+                    ? remotePane.displayTitlePublisher.dropFirst().eraseToAnyPublisher()
+                    : remotePane.displayTitlePublisher
                 titlePublisher
                     .receive(on: DispatchQueue.main)
                     .sink { [weak self] newTitle in
-                        guard let self, self.title != newTitle else { return }
+                        guard let self else { return }
                         self.applyResolvedTitle(newTitle)
                     }
                     .store(in: &observationCancellables)
+            }
+            if connectionHealth != nil {
+                connectionHealth = nil
             }
             subscribeToRoamProtocolNotifications()
             recomputeRoamProtocol()
@@ -548,51 +744,84 @@ final class TabModel: Identifiable {
         if !preserveExistingTitle,
            !isTmuxWindow,
            !isHerdrWindow,
-           let resolved = Self.resolveTitle(rawTitle: focusedTerminal.title, on: focusedTerminal),
+           rexWindowLabel == nil,
+           herdrCoreTabName == nil,
+           let resolved = Self.resolveTitle(rawTitle: focusedTerminal.state.title, on: focusedTerminal),
            title != resolved {
             title = resolved
         }
 
-        // Restored tabs drop fallback titles ("ghostty", "") until a real one arrives.
-        var hasReceivedRealTitle = !preserveExistingTitle
-        let titlePublisher: AnyPublisher<String, Never> = preserveExistingTitle
-            ? focusedTerminal.$title.dropFirst().eraseToAnyPublisher()
-            : focusedTerminal.$title.eraseToAnyPublisher()
-        titlePublisher
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self, weak focusedTerminal] newTitle in
-                guard let self, let focusedTerminal else { return }
-                // (id=tmux-window-title-single-writer)
-                if self.isTmuxWindow || self.isHerdrWindow { return }
-                if !hasReceivedRealTitle {
-                    if Self.shouldUseFallbackTitle(newTitle) {
-                        return
-                    }
-                    hasReceivedRealTitle = true
-                }
-                guard let resolved = Self.resolveTitle(rawTitle: newTitle, on: focusedTerminal)
-                else { return }
-                self.applyResolvedTitle(resolved)
-            }
-            .store(in: &observationCancellables)
+        if connectionHealth != focusedTerminal.state.connectionHealth {
+            connectionHealth = focusedTerminal.state.connectionHealth
+        }
 
-        focusedTerminal.$connectionHealth
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] health in
-                guard let self else { return }
-                if self.connectionHealth != health {
-                    self.connectionHealth = health
-                }
-            }
-            .store(in: &observationCancellables)
+        observedTerminal = focusedTerminal
+        observedTerminalHasReceivedRealTitle = !preserveExistingTitle
+
+        armTerminalTitleObservation(terminal: focusedTerminal)
+        armTerminalHealthObservation(terminal: focusedTerminal)
 
         subscribeToRoamProtocolNotifications()
 
         recomputeRoamProtocol()
     }
 
+    private func armTerminalTitleObservation(terminal: Ghostty.TerminalView) {
+        guard observedTerminal === terminal else { return }
+        let terminalState = terminal.state
+        guard armedTitleObservations.tryArm(terminalState) else { return }
+        withObservationTracking {
+            _ = terminalState.title
+        } onChange: { [weak self, weak terminal, weak terminalState] in
+            Task { @MainActor [weak self, weak terminal, weak terminalState] in
+                if let terminalState {
+                    self?.armedTitleObservations.disarm(terminalState)
+                }
+                guard let self, let terminal, self.observedTerminal === terminal else { return }
+                let newTitle = terminal.state.title
+                // (id=tmux-window-title-single-writer)
+                if !self.isTmuxWindow && !self.isHerdrWindow && self.rexWindowLabel == nil
+                    && self.herdrCoreTabName == nil {
+                    if !self.observedTerminalHasReceivedRealTitle {
+                        if !Self.shouldUseFallbackTitle(newTitle) {
+                            self.observedTerminalHasReceivedRealTitle = true
+                            if let resolved = Self.resolveTitle(rawTitle: newTitle, on: terminal) {
+                                self.applyResolvedTitle(resolved)
+                            }
+                        }
+                    } else if let resolved = Self.resolveTitle(rawTitle: newTitle, on: terminal) {
+                        self.applyResolvedTitle(resolved)
+                    }
+                }
+                self.armTerminalTitleObservation(terminal: terminal)
+            }
+        }
+    }
+
+    private func armTerminalHealthObservation(terminal: Ghostty.TerminalView) {
+        guard observedTerminal === terminal else { return }
+        let terminalState = terminal.state
+        guard armedHealthObservations.tryArm(terminalState) else { return }
+        withObservationTracking {
+            _ = terminalState.connectionHealth
+        } onChange: { [weak self, weak terminal, weak terminalState] in
+            Task { @MainActor [weak self, weak terminal, weak terminalState] in
+                if let terminalState {
+                    self?.armedHealthObservations.disarm(terminalState)
+                }
+                guard let self, let terminal, self.observedTerminal === terminal else { return }
+                let health = terminal.state.connectionHealth
+                if self.connectionHealth != health {
+                    self.connectionHealth = health
+                }
+                self.armTerminalHealthObservation(terminal: terminal)
+            }
+        }
+    }
+
     func stopObserving() {
         observationCancellables.removeAll()
+        observedTerminal = nil
         cancelPendingTitlePublication()
     }
 
@@ -615,48 +844,102 @@ final class TabModel: Identifiable {
         scheduleTitlePublication(pending)
     }
 
-    private func scheduleTitlePublication(_ resolved: String) {
-        guard title != resolved || pendingPublishedTitle != nil else { return }
-        pendingPublishedTitle = resolved
+    private func subscribeToScrollActivityNotifications() {
+        NotificationCenter.default.publisher(for: TerminalScrollActivity.didChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, !TerminalScrollActivity.isActive else { return }
+                self.titleThrottle.noteScrollingEnded()
+                if self.titleThrottle.hasPendingValue {
+                    self.publishPendingTitle()
+                }
+            }
+            .store(in: &observationCancellables)
+    }
 
-        let now = ProcessInfo.processInfo.systemUptime
-        let elapsed = now - lastTitlePublicationUptime
-        if lastTitlePublicationUptime == 0 || elapsed >= minimumTitlePublicationInterval {
-            publishPendingTitle()
+    var hasBackgroundDeferredTitle: Bool {
+        titleThrottle.hasPendingValue
+    }
+
+    func replayBackgroundDeferredTitleIfNeeded() {
+        guard !Ghostty.isAppBackgroundedAtomic, titleThrottle.hasPendingValue else { return }
+        publishPendingTitle()
+    }
+
+    private func scheduleTitlePublication(_ resolved: String) {
+        if Ghostty.isAppBackgroundedAtomic {
+            titlePublicationTimer?.invalidate()
+            titlePublicationTimer = nil
+            titleThrottle.holdForBackground(resolved, currentPublished: title)
             return
         }
-
-        guard titlePublicationTimer == nil else { return }
-        let timer = Timer(
-            timeInterval: minimumTitlePublicationInterval - elapsed,
-            repeats: false
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.publishPendingTitle()
-            }
-        }
-        titlePublicationTimer = timer
-        RunLoop.main.add(timer, forMode: .common)
+        let decision = titleThrottle.submit(
+            resolved,
+            currentPublished: title,
+            now: ProcessInfo.processInfo.systemUptime,
+            isScrolling: TerminalScrollActivity.isActive
+        )
+        applyTitlePublicationDecision(decision)
     }
 
     private func publishPendingTitle() {
-        titlePublicationTimer?.invalidate()
-        titlePublicationTimer = nil
-        guard let pending = pendingPublishedTitle else { return }
-        pendingPublishedTitle = nil
-        lastTitlePublicationUptime = ProcessInfo.processInfo.systemUptime
-        let signpost = TmuxPipelineSignposts.begin("tab.title.publish")
-        defer { TmuxPipelineSignposts.end("tab.title.publish", signpost) }
-        if title != pending { title = pending }
+        if Ghostty.isAppBackgroundedAtomic {
+            titlePublicationTimer?.invalidate()
+            titlePublicationTimer = nil
+            return
+        }
+        if tabsModel?.isTabSwitchAnimating == true {
+            titlePublicationTimer?.invalidate()
+            titlePublicationTimer = nil
+            if deferredTitle == nil, let pending = titleThrottle.pendingValue {
+                deferredTitle = pending
+            }
+            return
+        }
+        let decision = titleThrottle.pollDue(
+            currentPublished: title,
+            now: ProcessInfo.processInfo.systemUptime,
+            isScrolling: TerminalScrollActivity.isActive
+        )
+        applyTitlePublicationDecision(decision)
+    }
+
+    private func applyTitlePublicationDecision(_ decision: TerminalTitlePublicationThrottle.Decision) {
+        switch decision {
+        case .noop:
+            if !titleThrottle.hasPendingValue {
+                titlePublicationTimer?.invalidate()
+                titlePublicationTimer = nil
+            }
+        case .publishNow(let next):
+            titlePublicationTimer?.invalidate()
+            titlePublicationTimer = nil
+            let signpost = TmuxPipelineSignposts.begin("tab.title.publish")
+            defer { TmuxPipelineSignposts.end("tab.title.publish", signpost) }
+            if title != next { title = next }
+        case .scheduleAfter(let delay):
+            titlePublicationTimer?.invalidate()
+            let timer = Timer(
+                timeInterval: max(0.005, delay),
+                repeats: false
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.titlePublicationTimer = nil
+                    self.publishPendingTitle()
+                }
+            }
+            titlePublicationTimer = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
     }
 
     /// So a stale timer can't overwrite the new pane's initial title.
     private func cancelPendingTitlePublication() {
         titlePublicationTimer?.invalidate()
         titlePublicationTimer = nil
-        pendingPublishedTitle = nil
+        titleThrottle.reset()
         deferredTitle = nil
-        lastTitlePublicationUptime = 0
     }
 
     func recomputeRoamProtocol() {
@@ -670,7 +953,9 @@ final class TabModel: Identifiable {
 
     /// Nil means keep the existing title (local shells with a fallback title).
     static func resolveTitle(rawTitle: String, on terminal: Ghostty.TerminalView) -> String? {
-        if !shouldUseFallbackTitle(rawTitle) { return rawTitle }
+        if !shouldUseFallbackTitle(rawTitle) {
+            return terminal.isHerdrCorePane ? HerdrCore.shortTitle(rawTitle) : rawTitle
+        }
         switch terminal.connectionConfig {
         case .ssh(let config): return config.displayName
         case .mosh(let config): return config.sshConfig.displayName
@@ -685,6 +970,8 @@ final class TabModel: Identifiable {
         case .trzszTransfer(_, let displayName, _): return displayName
         // Unreachable for terminals; kept for exhaustiveness.
         case .vnc(let config): return config.displayName
+        case .kvm(let config): return config.displayName
+        case .browser(let config): return config.displayName
         }
     }
 
@@ -738,48 +1025,220 @@ final class TabModel: Identifiable {
 @MainActor
 @Observable
 final class TabsModel {
+    @ObservationIgnored weak var tabCloseEffectStage: TabCloseEffectStage?
     @ObservationIgnored private(set) var selectionRevision: UInt64 = 0
-    /// Held until the herdr gateway's first snapshot; selecting another tab cancels it.
-    @ObservationIgnored var pendingHerdrSelection: SerializableHerdrSelection?
+    /// Local pane choices only. A server replacing the focused leaf as
+    /// part of a move must not cancel following that move.
+    @ObservationIgnored var userPaneFocusRevision: UInt64 = 0
+    /// One projected destination per window. Its gateway occupies the
+    /// selection until the first snapshot or a newer local selection.
+    enum PendingProjection {
+        case herdr(SerializableHerdrSelection)
+        case core(SerializableHerdrCoreSelection)
+        case rex(UUID, windowID: String)
+
+        var owner: UUID {
+            switch self {
+            case .herdr(let target): target.gatewayTerminalUUID
+            case .core(let target): target.gatewayTerminalUUID
+            case .rex(let owner, _): owner
+            }
+        }
+    }
+
+    var pendingProjection: PendingProjection? {
+        didSet {
+            if oldValue?.owner != pendingProjection?.owner {
+                revealedProjectionOwner = nil
+            }
+        }
+    }
+
+    /// Visibility and navigation have separate lifetimes. An authentication
+    /// prompt, retry or deadline can expose the gateway while its destination
+    /// still needs to survive an autosave and the next successful snapshot.
+    @ObservationIgnored private var revealedProjectionOwner: UUID?
+    @ObservationIgnored var cancelledHerdrRestoreOwner: UUID?
+    @ObservationIgnored private var gatewayRevealTask: Task<Void, Never>?
+    @ObservationIgnored private var heldGatewayViews: [Ghostty.TerminalView] = []
+
+    private func releaseGatewayKeyboard(restoreFocus: Bool) {
+        guard !heldGatewayViews.isEmpty else { return }
+        for view in heldGatewayViews {
+            view.setWaitingForGatewayReveal(false, restoreFocus: restoreFocus)
+        }
+        heldGatewayViews.removeAll()
+    }
+
+    var pendingHerdrSelection: SerializableHerdrSelection? {
+        guard case .herdr(let target) = pendingProjection else { return nil }
+        return target
+    }
+
+    func pendingRexWindow(for gateway: UUID) -> String? {
+        guard case .rex(let owner, let windowID) = pendingProjection, owner == gateway else { return nil }
+        return windowID
+    }
+
+    /// A carrying shell is ready, so a missing controller now means
+    /// auto-attach was suppressed, unsupported or could not start.
+    func gatewayStartupCompleted(owner: UUID) {
+        if HerdrController.controller(forGateway: owner) == nil {
+            finishHerdrRestore(owner: owner)
+        }
+        guard let target = pendingProjection, target.owner == owner else { return }
+        switch target {
+        case .core where HerdrCoreController.controller(forGateway: owner) == nil,
+             .rex where RexController.controller(forGateway: owner) == nil:
+            finishProjectionRestore(owner: owner)
+        default: break
+        }
+    }
+
+    func revealRestoringGateway(owner: UUID) {
+        guard pendingProjection?.owner == owner, revealedProjectionOwner != owner else { return }
+        revealedProjectionOwner = owner
+        syncDisplayedTab()
+    }
+
+    func userDidInteractWithGateway(tabID: UUID?) {
+        guard let tabID, selectedTabID == tabID, displayedTabID == tabID,
+              let target = pendingProjection, target.owner == revealedProjectionOwner else { return }
+        cancelledHerdrRestoreOwner = pendingHerdrSelection?.gatewayTerminalUUID
+        pendingProjection = nil
+    }
+
+    func finishHerdrRestore(owner: UUID) {
+        // Cancellation already cleared the destination. Its one-shot focus
+        // decision must not survive a failed or stopped attachment.
+        if cancelledHerdrRestoreOwner == owner { cancelledHerdrRestoreOwner = nil }
+        if pendingHerdrSelection?.gatewayTerminalUUID == owner { finishProjectionRestore(owner: owner) }
+    }
+
+    func finishProjectionRestore(owner: UUID) {
+        guard pendingProjection?.owner == owner else { return }
+        pendingProjection = nil
+        syncDisplayedTab()
+    }
+
     var tabs: [TabModel] = [] {
         didSet {
             indexByIDCache = nil
             groupingInputsRevision &+= 1
             invalidateGroupingCache()
-            for tab in tabs { tab.tabsModel = self }
+            let currentSelectedID = selectedTabID
+            let currentDisplayedID = displayedTabID
+            for tab in tabs {
+                tab.tabsModel = self
+                let shouldSelect = tab.id == currentSelectedID
+                if tab.isSelectedInWindow != shouldSelect {
+                    tab.isSelectedInWindow = shouldSelect
+                }
+                let shouldDisplay = tab.id == currentDisplayedID
+                if tab.isDisplayedInWindow != shouldDisplay {
+                    tab.isDisplayedInWindow = shouldDisplay
+                }
+            }
             let liveIDs = Set(tabs.map(\.id))
             primaryProjectAssignments = primaryProjectAssignments.filter { liveIDs.contains($0.key) }
+            selectionHistory.removeAll { !liveIDs.contains($0) }
+            pruneWarmTabs(keeping: liveIDs)
+            scheduleSelectedGroupRefresh()
             AgentAttentionCenter.shared.topologyDidChange()
         }
+    }
+
+    /// Stored mirror of the selected tab's effective group, kept in sync with
+    /// both `selectedTabID` and `groupingInputsRevision`. Reading `selectedGroupID`
+    /// hits this fast path during tab switches so sidebar gateway headers only
+    /// invalidate when the selected tab actually crosses groups or grouping
+    /// inputs change (overrides, async tmux/herdr classification).
+    private var cachedSelectedGroupID: TabGroupID?
+    @ObservationIgnored private var selectedGroupCacheRevision: GroupingRevision?
+    @ObservationIgnored private var selectedGroupRefreshScheduled = false
+
+    var selectedGroupID: TabGroupID? {
+        let currentGrouping = currentGroupingRevision
+        if selectedGroupCacheRevision == currentGrouping {
+            return cachedSelectedGroupID
+        }
+        return effectiveGroupID(for: selectedTab)
     }
 
     /// Nil only when `tabs` is empty. Every selection change funnels through here.
     var selectedTabID: UUID? {
         didSet {
             guard oldValue != selectedTabID else { return }
+            if let selectedTabID {
+                selectionHistory.removeAll { $0 == selectedTabID }
+                selectionHistory.append(selectedTabID)
+            }
             selectionRevision &+= 1
-            if let pending = pendingHerdrSelection,
-               selectedTab?.splitTree.terminalLeaves.contains(where: { $0.uuid == pending.gatewayTerminalUUID }) != true {
-                pendingHerdrSelection = nil
+            releaseGatewayKeyboard(restoreFocus: false)
+            gatewayRevealTask?.cancel()
+            gatewayRevealTask = nil
+            if let owner = pendingProjection?.owner,
+               selectedTab?.splitTree.contains(where: { $0.uuid == owner }) != true {
+                cancelledHerdrRestoreOwner = pendingHerdrSelection?.gatewayTerminalUUID
+                pendingProjection = nil
+            }
+            if let oldValue, let oldTab = tab(withID: oldValue), oldTab.isSelectedInWindow {
+                oldTab.isSelectedInWindow = false
+            }
+            if let newValue = selectedTabID, let newTab = tab(withID: newValue), !newTab.isSelectedInWindow {
+                newTab.isSelectedInWindow = true
+            }
+            if let oldValue {
+                recordWarmTab(oldValue)
+            }
+            if let newValue = selectedTabID {
+                removeWarmTabTracking(newValue)
             }
             beginTabSwitchAnimationGate()
-            if let tab = selectedTab { rememberSelectionScope(of: tab) }
+            let currentTab = selectedTab
+            let newGroup = refreshSelectedGroupID(for: currentTab)
+            if let tab = currentTab { rememberSelectionScope(of: tab) }
             if isGroupedModeEnabled, !isProjectGroupingActive,
-               let selectedGroup = effectiveGroupID(for: selectedTab),
+               let selectedGroup = newGroup,
                activeGroupID != selectedGroup {
                 activeGroupID = selectedGroup
             }
             syncDisplayedTab()
-            AgentAttentionCenter.shared.visibilityDidChange()
-            HerdrController.selectedTabDidChange(in: self)
+            if !isRapidTabSwitching {
+                AgentAttentionCenter.shared.visibilityDidChange()
+                HerdrController.selectedTabDidChange(in: self)
+                HerdrCoreController.selectedTabDidChange(in: self)
+                RexController.selectedTabDidChange(in: self)
+            }
         }
     }
 
+    // Oldest first. Unlike warm tabs, visits survive long sessions and include non-terminal panes.
+    @ObservationIgnored private var selectionHistory: [UUID] = []
     @ObservationIgnored private var lastSelectedTabByScope: [ScopeKey: UUID] = [:]
 
     /// Lags `selectedTabID` until the target's terminals present a first frame,
     /// so a swap never shows the empty translucent layer. Focus doesn't lag.
-    var displayedTabID: UUID?
+    var displayedTabID: UUID? {
+        didSet {
+            guard oldValue != displayedTabID else { return }
+            if displayedTabID == selectedTabID {
+                if let owner = pendingProjection?.owner {
+                    revealedProjectionOwner = owner
+                    for view in selectedTab?.splitTree.terminalLeaves ?? [] {
+                        view.revealedGatewayModel = self
+                    }
+                }
+                releaseGatewayKeyboard(restoreFocus: true)
+            }
+            if let oldValue, let oldTab = tab(withID: oldValue), oldTab.isDisplayedInWindow {
+                oldTab.isDisplayedInWindow = false
+            }
+            if let newValue = displayedTabID, let newTab = tab(withID: newValue), !newTab.isDisplayedInWindow {
+                newTab.isDisplayedInWindow = true
+            }
+        }
+    }
 
     /// Runtime-only, so restoration always lands non-full-screen.
     var fullScreenPaneID: UUID?
@@ -837,6 +1296,7 @@ final class TabsModel {
         didSet {
             groupingInputsRevision &+= 1
             invalidateGroupingCache()
+            scheduleSelectedGroupRefresh()
         }
     }
 
@@ -847,6 +1307,40 @@ final class TabsModel {
 
     func tabGroupingInputsDidChange() {
         groupingInputsRevision &+= 1
+        scheduleSelectedGroupRefresh()
+    }
+
+    @discardableResult
+    private func refreshSelectedGroupID(for tab: TabModel? = nil) -> TabGroupID? {
+        let target = tab ?? selectedTab
+        let resolved = effectiveGroupID(for: target)
+        selectedGroupCacheRevision = currentGroupingRevision
+        if cachedSelectedGroupID != resolved {
+            cachedSelectedGroupID = resolved
+        }
+        return resolved
+    }
+
+    /// Coalesces grouping-input bursts (e.g. tmux/herdr attach classifying
+    /// many tabs at once) into one cache update so `selectedGroupID` returns to
+    /// its O(1) non-`selectedTabID`-observing fast path.
+    private func scheduleSelectedGroupRefresh() {
+        guard !selectedGroupRefreshScheduled else { return }
+        selectedGroupRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.selectedGroupRefreshScheduled = false
+            RexController.updateGatewayTabVisibility(in: self)
+            let resolved = self.refreshSelectedGroupID()
+            if let tab = self.selectedTab {
+                self.rememberSelectionScope(of: tab)
+            }
+            if self.isGroupedModeEnabled, !self.isProjectGroupingActive,
+               let resolved,
+               self.activeGroupID != resolved {
+                self.activeGroupID = resolved
+            }
+        }
     }
 
     /// Unknown ids are kept so late-classified groups recover their position.
@@ -856,7 +1350,8 @@ final class TabsModel {
     var sidebarGroupTabOrders: [String: [UUID]] = [:] {
         didSet {
             guard oldValue != sidebarGroupTabOrders else { return }
-            orderRevision &+= 1
+            // Even a cached grouping read must observe a reorder.
+            groupingInputsRevision &+= 1
             invalidateGroupingCache()
         }
     }
@@ -882,13 +1377,47 @@ final class TabsModel {
 
     /// Sticky while present, so focus changes don't move a split tab between sections.
     @ObservationIgnored private var primaryProjectAssignments: [UUID: ProjectGroupID] = [:]
-    @ObservationIgnored private var orderRevision: UInt64 = 0
+    private var orderRevision: UInt64 = 0
 
     @ObservationIgnored private var groupingCache: GroupingSnapshot?
     @ObservationIgnored private var navigationCache: NavigationSnapshot?
+    @ObservationIgnored private var orderedGroupsCache: (revision: GroupingRevision, order: [String], groups: [TabGroup])?
+    @ObservationIgnored private var hasAnyProjectCache: (grouping: GroupingRevision, projectClock: UInt64, value: Bool)?
+
+    // MARK: - Warm LRU Occlusion Grace Cache
+
+    /// Recently visited non-selected terminal tabs kept briefly un-occluded so
+    /// switching back/forth or reversing direction reveals in 1 frame with zero
+    /// Metal cold-redraw or CADisplayLink polling.
+    @ObservationIgnored private static let maxWarmBackgroundTabs = 2
+    @ObservationIgnored private static let warmTabGraceInterval: CFTimeInterval = 4.0
+    @ObservationIgnored private var warmTabOrder: [UUID] = []
+    @ObservationIgnored private var warmTabExpirations: [UUID: CFTimeInterval] = [:]
+    @ObservationIgnored private var warmEvictionTimer: Timer?
+    @ObservationIgnored var onWarmTabEvicted: ((UUID) -> Void)?
+
+    // MARK: - Rapid Key-Repeat Tab Scrubbing
+
+    /// True while the user is holding down Cmd+Shift+[ / ] (or rapidly stepping
+    /// through 3+ tabs). Tab-bar and sidebar highlights stay live, while heavy
+    /// landing-only work (first responder, Ghostty focus, tmux/herdr select,
+    /// cold Metal wakes, AgentAttention sweeps) defers until settle.
+    @ObservationIgnored private(set) var isRapidTabSwitching = false
+    @ObservationIgnored private var lastKeyboardTabSwitchTime: CFTimeInterval = 0
+    @ObservationIgnored private var consecutiveRapidSwitches = 0
+    @ObservationIgnored private var rapidSwitchSettleTimer: Timer?
+    @ObservationIgnored private(set) var rapidSwitchOriginTabID: UUID?
+    @ObservationIgnored var onRapidTabSwitchSettled: ((UUID?, UUID?) -> Void)?
+
+    deinit {
+        tabSwitchAnimationTimer?.invalidate()
+        warmEvictionTimer?.invalidate()
+        rapidSwitchSettleTimer?.invalidate()
+    }
 
     private struct GroupingRevision: Equatable {
         let inputs: UInt64
+        let profiles: UInt64
     }
 
     private struct GroupingSnapshot {
@@ -901,6 +1430,9 @@ final class TabsModel {
         let visibleIndexByID: [UUID: Int]
         /// Position among the non-hidden members of the tab's own group.
         let groupPositionByID: [UUID: Int]
+        /// Ordered gateway owner IDs shared by both top `TabBar` and `VerticalTabSidebar`.
+        let gatewayOwnerIDs: [UUID]
+        let availableGroups: [TabGroup]
     }
 
     private struct NavigationRevision: Equatable {
@@ -909,8 +1441,7 @@ final class TabsModel {
         let activeGroupID: TabGroupID?
         let selectedFallbackID: UUID?
         let projectScopedInbox: Bool
-        /// All visible tabs, not just the selected one.
-        let projectMembership: [String]
+        let projectClockRevision: UInt64
         let orderRevision: UInt64
     }
 
@@ -933,14 +1464,167 @@ final class TabsModel {
     private func invalidateGroupingCache() {
         groupingCache = nil
         navigationCache = nil
+        orderedGroupsCache = nil
+        hasAnyProjectCache = nil
     }
 
     private func invalidateNavigationCache() {
         navigationCache = nil
     }
 
+    // MARK: - Warm Tab LRU Helpers
+
+    var warmTabIDs: Set<UUID> {
+        Set(warmTabOrder)
+    }
+
+    func isWarmTab(_ id: UUID) -> Bool {
+        warmTabExpirations[id] != nil
+    }
+
+    private func recordWarmTab(_ id: UUID) {
+        guard let tab = tab(withID: id),
+              !tab.splitTree.isEmpty,
+              tab.splitTree.allSatisfy({ $0.asTerminal != nil }) else {
+            return
+        }
+        // Only keep tabs that have actually rendered a frame warm; an unrendered
+        // tab passed through during scrubbing shouldn't occupy a warm slot.
+        guard tab.splitTree.shownTerminalLeaves.allSatisfy({ $0.hasRenderedFirstFrame }) else {
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        warmTabOrder.removeAll { $0 == id }
+        warmTabOrder.insert(id, at: 0)
+        warmTabExpirations[id] = now + Self.warmTabGraceInterval
+
+        while warmTabOrder.count > Self.maxWarmBackgroundTabs {
+            let evicted = warmTabOrder.removeLast()
+            warmTabExpirations.removeValue(forKey: evicted)
+            onWarmTabEvicted?(evicted)
+        }
+        rescheduleWarmEvictionTimer(now: now)
+    }
+
+    private func removeWarmTabTracking(_ id: UUID) {
+        guard warmTabExpirations.removeValue(forKey: id) != nil else { return }
+        warmTabOrder.removeAll { $0 == id }
+        rescheduleWarmEvictionTimer(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    private func pruneWarmTabs(keeping liveIDs: Set<UUID>) {
+        guard !warmTabOrder.isEmpty else { return }
+        warmTabOrder.removeAll { !liveIDs.contains($0) }
+        warmTabExpirations = warmTabExpirations.filter { liveIDs.contains($0.key) }
+        rescheduleWarmEvictionTimer(now: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func clearWarmTabs(occludeEvicted: Bool = false) {
+        warmEvictionTimer?.invalidate()
+        warmEvictionTimer = nil
+        let evicted = warmTabOrder
+        warmTabOrder.removeAll()
+        warmTabExpirations.removeAll()
+        if occludeEvicted {
+            for id in evicted {
+                onWarmTabEvicted?(id)
+            }
+        }
+    }
+
+    private func rescheduleWarmEvictionTimer(now: TimeInterval) {
+        warmEvictionTimer?.invalidate()
+        warmEvictionTimer = nil
+        guard let nextDeadline = warmTabExpirations.values.min() else { return }
+        let delay = max(0.05, nextDeadline - now)
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.evictExpiredWarmTabs()
+            }
+        }
+        warmEvictionTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private func evictExpiredWarmTabs() {
+        let now = ProcessInfo.processInfo.systemUptime
+        var expired: [UUID] = []
+        for id in warmTabOrder {
+            if let deadline = warmTabExpirations[id], deadline <= now + 0.02 {
+                expired.append(id)
+            }
+        }
+        for id in expired {
+            warmTabExpirations.removeValue(forKey: id)
+            warmTabOrder.removeAll { $0 == id }
+            onWarmTabEvicted?(id)
+        }
+        rescheduleWarmEvictionTimer(now: now)
+    }
+
+    // MARK: - Rapid Key-Repeat Scrubbing Helpers
+
+    /// Records a keyboard-driven sequential tab switch (`Cmd+Shift-[` / `]`).
+    /// Returns `true` when rapid key-repeat scrubbing is active (3rd+ rapid step
+    /// within 140ms), signaling callers to defer heavy landing-only work until
+    /// `flushRapidTabSwitchIfNeeded()` runs after a 75ms settle window.
+    func noteKeyboardTabSwitch(from oldID: UUID?) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        let dt = now - lastKeyboardTabSwitchTime
+        lastKeyboardTabSwitchTime = now
+
+        if dt < 0.14 {
+            consecutiveRapidSwitches += 1
+        } else {
+            consecutiveRapidSwitches = 0
+        }
+
+        if consecutiveRapidSwitches >= 2 {
+            if !isRapidTabSwitching {
+                isRapidTabSwitching = true
+                rapidSwitchOriginTabID = oldID
+            }
+            scheduleRapidSwitchSettleTimer()
+            return true
+        }
+        return false
+    }
+
+    /// Immediately commits any pending deferred rapid-scrubbing activation.
+    /// Call before non-scrubbing selections (clicks, Cmd+1..9), tab closes, or
+    /// user keystrokes so focus/input never lands on a stale tab.
+    func flushRapidTabSwitchIfNeeded() {
+        rapidSwitchSettleTimer?.invalidate()
+        rapidSwitchSettleTimer = nil
+        consecutiveRapidSwitches = 0
+        guard isRapidTabSwitching else { return }
+        isRapidTabSwitching = false
+        let origin = rapidSwitchOriginTabID
+        rapidSwitchOriginTabID = nil
+        syncDisplayedTab()
+        AgentAttentionCenter.shared.visibilityDidChange()
+        HerdrController.selectedTabDidChange(in: self)
+        HerdrCoreController.selectedTabDidChange(in: self)
+        RexController.selectedTabDidChange(in: self)
+        onRapidTabSwitchSettled?(origin, selectedTabID)
+    }
+
+    private func scheduleRapidSwitchSettleTimer() {
+        rapidSwitchSettleTimer?.invalidate()
+        let timer = Timer(timeInterval: 0.075, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.flushRapidTabSwitchIfNeeded()
+            }
+        }
+        rapidSwitchSettleTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     private var currentGroupingRevision: GroupingRevision {
-        GroupingRevision(inputs: groupingInputsRevision)
+        GroupingRevision(
+            inputs: groupingInputsRevision,
+            profiles: ConnectionProfileChangeClock.shared.revision
+        )
     }
 
     private func groupingSnapshot() -> GroupingSnapshot {
@@ -960,17 +1644,31 @@ final class TabsModel {
         var buckets: [TabGroupID: [UUID]] = [:]
         var order: [TabGroupID] = []
 
+        // Insert gateways after collecting the window groups. A gateway moving
+        // between sessions must not change the order of the sessions themselves.
+        var rexGateways: [(group: TabGroupID, tabID: UUID)] = []
         for tab in groupableTabs {
             let auto = autoIDs[tab.id] ?? .other(String(localized: "Other", comment: "Tab group title for uncategorized terminals"))
             let override = tabGroupOverrides[tab.id].flatMap { validIDs.contains($0) ? $0 : nil }
-            let id = override ?? auto
+            // Suspend a carrying shell's custom group until it disconnects.
+            let id = auto.kind == .rex ? auto : (override ?? auto)
             effectiveIDs[tab.id] = id
+            if tab.rexGatewayUUID != nil, !tab.isRexWindow, tab.rexGatewayGroupSessionID != nil {
+                rexGateways.append((id, tab.id))
+                continue
+            }
             if buckets[id] == nil { order.append(id) }
             buckets[id, default: []].append(tab.id)
         }
+        for (id, gateway) in rexGateways {
+            if buckets[id] == nil { order.append(id) }
+            // Keep ⌘1 on the gateway even if its shell moved in flat mode.
+            buckets[id, default: []].insert(gateway, at: 0)
+        }
         let byID = Dictionary(uniqueKeysWithValues: groupableTabs.map { ($0.id, $0) })
         for (groupID, tabIDs) in buckets {
-            var ordered = TabOrderRules.applyingPreferredOrder(
+            // A Rex session's order is its server's, which `tabs` follows.
+            var ordered = groupID.kind == .rex ? tabIDs : TabOrderRules.applyingPreferredOrder(
                 sidebarGroupTabOrders[groupID.rawValue] ?? [],
                 to: tabIDs
             )
@@ -989,15 +1687,23 @@ final class TabsModel {
             }
         }
 
+        let allByID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
+        let resolvedGroups: [TabGroup] = order.compactMap { id in
+            guard let tabIDs = buckets[id], !tabIDs.isEmpty else { return nil }
+            return TabGroup(id: id, title: groupTitle(for: id, tabIDs: tabIDs, byID: allByID), tabIDs: tabIDs)
+        }
+        let gatewayOwnerIDs = TmuxTabBadgeResolver.activeGatewayOwnerIDs(in: tabs)
+
         let snapshot = GroupingSnapshot(
             revision: revision,
             visibleTabs: visibleTabs,
             effectiveIDs: effectiveIDs,
             groupOrder: order,
             groupTabIDs: buckets,
-            visibleIndexByID: Dictionary(visibleTabs.enumerated().map { ($1.id, $0) },
-                                         uniquingKeysWith: { first, _ in first }),
-            groupPositionByID: groupPositionByID
+            visibleIndexByID: Dictionary(firstWins: visibleTabs.enumerated().map { ($1.id, $0) }),
+            groupPositionByID: groupPositionByID,
+            gatewayOwnerIDs: gatewayOwnerIDs,
+            availableGroups: resolvedGroups
         )
         groupingCache = snapshot
         return snapshot
@@ -1028,23 +1734,24 @@ final class TabsModel {
 
     private func navigationSnapshot() -> NavigationSnapshot {
         let grouping = groupingSnapshot()
-        // A dissolved active group falls back to the selected tab's group, not all tabs.
-        let resolvedActiveGroupID = activeGroupID.flatMap { grouping.groupTabIDs[$0] != nil ? $0 : nil }
-        let usesSelectedFallback = isGroupedModeEnabled && resolvedActiveGroupID == nil
-        let projectMembership: [String] = projectScopedInboxEnabled
-            ? grouping.visibleTabs.map(Self.projectMembershipRevision(for:))
-            : []
-        let anyProject = projectScopedInboxEnabled && grouping.visibleTabs.contains {
-            !projectCandidates(for: $0).isEmpty
-        }
+        // A regrouped tab can move before the deferred active-group refresh.
+        // Resolve the bar and gestures from the same selected identity.
+        let resolvedActiveGroupID = isGroupedModeEnabled
+            ? selectedGroupID ?? activeGroupID.flatMap { grouping.groupTabIDs[$0] != nil ? $0 : nil }
+            : nil
+        let projectClockRevision: UInt64 = projectScopedInboxEnabled ? ProjectGroupingClock.shared.revision : 0
+        let anyProject = projectScopedInboxEnabled && computeHasAnyProject(
+            grouping: grouping,
+            projectClockRevision: projectClockRevision
+        )
         let projectGrouping = projectScopedInboxEnabled && isGroupedModeEnabled && anyProject
         let revision = NavigationRevision(
             groupingRevision: grouping.revision,
             isGroupedModeEnabled: isGroupedModeEnabled,
-            activeGroupID: activeGroupID,
-            selectedFallbackID: (projectGrouping || usesSelectedFallback) ? selectedTabID : nil,
+            activeGroupID: resolvedActiveGroupID,
+            selectedFallbackID: projectGrouping ? selectedTabID : nil,
             projectScopedInbox: projectGrouping,
-            projectMembership: projectMembership,
+            projectClockRevision: projectClockRevision,
             orderRevision: orderRevision
         )
         if let navigationCache, navigationCache.revision == revision {
@@ -1072,14 +1779,14 @@ final class TabsModel {
             activeProjectID = activeSection?.id
             activeScopeTitle = activeSection?.title
         } else if isGroupedModeEnabled {
-            let groupID = resolvedActiveGroupID ?? selectedTabID.flatMap { grouping.effectiveIDs[$0] }
+            let groupID = resolvedActiveGroupID
             navigationIDs = groupID.flatMap { grouping.groupTabIDs[$0] }
                 ?? grouping.visibleTabs.map(\.id)
             sections = allProjectSections
             mode = .userGrouped(groupID)
             activeProjectID = nil
             activeScopeTitle = groupID.flatMap { id in
-                availableGroups.first(where: { $0.id == id })?.title
+                grouping.availableGroups.first(where: { $0.id == id })?.title
             }
         } else {
             navigationIDs = grouping.visibleTabs.map(\.id)
@@ -1109,22 +1816,26 @@ final class TabsModel {
         return snapshot
     }
 
-    var hasAnyProject: Bool {
-        visibleTabs.contains { !projectCandidates(for: $0).isEmpty }
+    private func computeHasAnyProject(grouping: GroupingSnapshot, projectClockRevision: UInt64) -> Bool {
+        if let cached = hasAnyProjectCache,
+           cached.grouping == grouping.revision,
+           cached.projectClock == projectClockRevision {
+            return cached.value
+        }
+        let value = grouping.visibleTabs.contains { !projectCandidates(for: $0).isEmpty }
+        hasAnyProjectCache = (grouping.revision, projectClockRevision, value)
+        return value
     }
 
-    /// Includes pane UUIDs so swapping a same-labelled pane still invalidates.
-    private static func projectMembershipRevision(for tab: TabModel) -> String {
-        let values = tab.splitTree.map { pane in
-            let project = pane.presentation.projectForGrouping
-            let projectKey = project.map {
-                "\($0.hostKey ?? ""):\($0.identityPath):\($0.label)"
-            } ?? ""
-            let isAgent = pane.presentation.agentRow != nil ? "agent" : "other"
-            return "\(pane.uuid.uuidString)=\(isAgent):\(projectKey)"
-        }
-        let fallback = workspaceProjectCandidate(for: tab).map { "\($0.id.rawValue):\($0.label)" } ?? ""
-        return ([fallback] + values).joined(separator: "|")
+    var hasAnyProject: Bool {
+        let grouping = groupingSnapshot()
+        let clockRev = ProjectGroupingClock.shared.revision
+        return computeHasAnyProject(grouping: grouping, projectClockRevision: clockRev)
+    }
+
+    /// Cached ordered gateway owner IDs shared by top `TabBar` and `VerticalTabSidebar`.
+    var activeGatewayOwnerIDs: [UUID] {
+        groupingSnapshot().gatewayOwnerIDs
     }
 
     private static func projectGroupID(for project: AgentProjectIdentity) -> ProjectGroupID {
@@ -1162,7 +1873,9 @@ final class TabsModel {
            candidates.contains(where: { $0.id == assigned }) {
             return assigned
         }
-        let next = candidates.first?.id ?? .other
+        // A standalone browser has no project directory. Keep its tabs
+        // out of the unassigned terminal section when projects are active.
+        let next = candidates.first?.id ?? (Self.isBrowser(tab) ? .browser : .other)
         primaryProjectAssignments[tab.id] = next
         return next
     }
@@ -1186,6 +1899,10 @@ final class TabsModel {
                 }
             }
             let primary = primaryProjectGroupID(for: tab)
+            if primary == .browser, labels[.browser] == nil {
+                discovered.append(.browser)
+                labels[.browser] = TabGroupID.browser.title
+            }
             if primary.isOther, labels[.other] == nil {
                 discovered.append(.other)
                 labels[.other] = String(localized: "Other")
@@ -1203,14 +1920,14 @@ final class TabsModel {
             orderedIDs.append(.other)
         }
 
-        let duplicateIDsByLabel = Dictionary(grouping: orderedIDs.filter { !$0.isOther }) {
+        let duplicateIDsByLabel = Dictionary(grouping: orderedIDs.filter(\.isProject)) {
             labels[$0] ?? String(localized: "Project")
         }
 
         return orderedIDs.map { id in
             let rawLabel = labels[id] ?? (id.isOther ? String(localized: "Other") : String(localized: "Project"))
             let title: String
-            if !id.isOther, let duplicateIDs = duplicateIDsByLabel[rawLabel],
+            if id.isProject, let duplicateIDs = duplicateIDsByLabel[rawLabel],
                duplicateIDs.count > 1 {
                 let sameHostIDs = duplicateIDs.filter { $0.hostKey == id.hostKey }
                 let pathSuffix = TabOrderRules.shortestUniquePathSuffix(
@@ -1353,6 +2070,17 @@ final class TabsModel {
         navigationSnapshot().indexByID[id]
     }
 
+    /// Swipes and keyboard navigation wrap within the displayed order.
+    /// Never guess a position if selection is changing during a regroup.
+    func adjacentTabID(forward: Bool) -> UUID? {
+        let snapshot = navigationSnapshot()
+        guard let selectedTabID, let index = snapshot.indexByID[selectedTabID],
+              snapshot.tabs.count > 1 else { return nil }
+        let count = snapshot.tabs.count
+        let target = (index + (forward ? 1 : count - 1)) % count
+        return snapshot.tabs[target].id
+    }
+
     /// Workspace siblings in the current presentation, not the navigation set.
     func herdrReorderTabIDs(for tab: TabModel) -> [String]? {
         guard tab.isHerdrWindow, let ownerID = tab.owningGatewayTerminalUUID,
@@ -1374,9 +2102,8 @@ final class TabsModel {
         }.compactMap(\.herdrTabId)
     }
 
-    /// Only the native herdr group follows server order.
-    func synchronizeHerdrGroupOrder(_ orderedIDs: [UUID], ownerID: UUID) {
-        let groupID = TabGroupID.herdr(ownerID: ownerID)
+    /// Only groups arranged by their server, herdr and herdr-core, follow its order.
+    func synchronizeGroupOrder(_ orderedIDs: [UUID], in groupID: TabGroupID) {
         guard let group = availableGroups.first(where: { $0.id == groupID }) else { return }
         let members = Set(group.tabIDs)
         guard let replacement = TabOrderRules.replacingSubsequence(
@@ -1390,6 +2117,7 @@ final class TabsModel {
     func moveTabInActiveOrder(movingID: UUID, toTargetID targetID: UUID) -> Bool {
         guard movingID != targetID,
               let movingTab = tab(withID: movingID),
+              movingTab.allowsLocalReorder(inProject: isProjectGroupingActive),
               tab(withID: targetID) != nil else { return false }
 
         switch orderProjection.mode {
@@ -1405,6 +2133,10 @@ final class TabsModel {
             else { return false }
             guard let movedOrder = TabOrderRules.moving(movingID, to: targetID, in: ordered)
             else { return false }
+            if sourceGroup.kind == .rex {
+                guard movingTab.isRexWindow, tab(withID: targetID)?.isRexWindow == true else { return false }
+                return setRawOrder(ofRexSession: movedOrder)
+            }
             withAnimation(.snappy(duration: 0.28, extraBounce: 0.0)) {
                 sidebarGroupTabOrders[sourceGroup.rawValue] = movedOrder
             }
@@ -1441,6 +2173,20 @@ final class TabsModel {
         return true
     }
 
+    /// A Rex session's tabs keep its server's order, which is the order
+    /// they have in `tabs`: a move rearranges them there, in the slots they
+    /// hold, and the drop tells the server.
+    private func setRawOrder(ofRexSession orderedIDs: [UUID]) -> Bool {
+        let byID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
+        let windows = orderedIDs.filter { byID[$0]?.isRexWindow == true }
+        guard !windows.isEmpty,
+              let replacement = TabOrderRules.replacingSubsequence(windows, in: tabs.map(\.id)) else { return false }
+        withAnimation(.snappy(duration: 0.28, extraBounce: 0.0)) {
+            tabs = replacement.compactMap { byID[$0] }
+        }
+        return true
+    }
+
     func setActiveOrder(_ orderedIDs: [UUID]) {
         let live = Set(tabs.map(\.id))
         let normalized = orderedIDs.filter { live.contains($0) }
@@ -1455,6 +2201,10 @@ final class TabsModel {
             animatedPermute(slots: slots, newOrder: orderedTabs)
         case .userGrouped(let groupID):
             guard let groupID else { return }
+            if groupID.kind == .rex {
+                _ = setRawOrder(ofRexSession: normalized)
+                return
+            }
             sidebarGroupTabOrders[groupID.rawValue] = normalized
         case .projectGrouped:
             guard let first = normalized.first,
@@ -1488,6 +2238,10 @@ final class TabsModel {
                     orderedIDs,
                     in: fullOrder
                   ) else { return }
+            if groupID.kind == .rex {
+                _ = setRawOrder(ofRexSession: orderedIDs)
+                return
+            }
             sidebarGroupTabOrders[groupID.rawValue] = replacement
             // Keep the canonical sibling slots aligned for multiplexer drags.
             let rawIDs = tabs.map(\.id)
@@ -1592,13 +2346,13 @@ final class TabsModel {
         switch projection.mode {
         case .flat:
             return nil
-        case .userGrouped:
+        case .userGrouped(let groupID):
             let visible = Set(groupingSnapshot().visibleTabs.map(\.id))
             scopes = orderedGroups.compactMap { group in
                 let ids = group.tabIDs.filter(visible.contains)
                 return ids.isEmpty ? nil : ScopeInfo(key: .group(group.id), title: group.title, tabIDs: ids)
             }
-            activeIndex = activeGroupID.flatMap { id in scopes.firstIndex { $0.key == .group(id) } }
+            activeIndex = groupID.flatMap { id in scopes.firstIndex { $0.key == .group(id) } }
         case .projectGrouped:
             scopes = projection.projectSections
                 .filter { !$0.tabIDs.isEmpty }
@@ -1615,87 +2369,137 @@ final class TabsModel {
     }
 
     var availableGroups: [TabGroup] {
-        let snapshot = groupingSnapshot()
-        let byID = Dictionary(uniqueKeysWithValues: tabs.map { ($0.id, $0) })
-
-        return snapshot.groupOrder.compactMap { id in
-            guard let tabIDs = snapshot.groupTabIDs[id], !tabIDs.isEmpty else { return nil }
-            return TabGroup(id: id, title: groupTitle(for: id, tabIDs: tabIDs, byID: byID), tabIDs: tabIDs)
-        }
+        groupingSnapshot().availableGroups
     }
 
     /// Sidebar order; groups without a saved position go last.
     var orderedGroups: [TabGroup] {
-        let groups = availableGroups
+        let snapshot = groupingSnapshot()
         let groupOrder = sidebarGroupOrder
-        guard !groupOrder.isEmpty else { return groups }
-        let orderIndex = Dictionary(uniqueKeysWithValues: groupOrder.enumerated().map { ($0.element, $0.offset) })
-        return groups.enumerated().sorted { lhs, rhs in
-            let l = orderIndex[lhs.element.id.rawValue] ?? Int.max
-            let r = orderIndex[rhs.element.id.rawValue] ?? Int.max
-            if l != r { return l < r }
-            return lhs.offset < rhs.offset
-        }.map { $0.element }
+        if let cached = orderedGroupsCache,
+           cached.revision == snapshot.revision,
+           cached.order == groupOrder {
+            return cached.groups
+        }
+        let groups = snapshot.availableGroups
+        let result: [TabGroup]
+        if groupOrder.isEmpty {
+            result = groups
+        } else {
+            let orderIndex = Dictionary(uniqueKeysWithValues: groupOrder.enumerated().map { ($0.element, $0.offset) })
+            result = groups.enumerated().sorted { lhs, rhs in
+                let l = orderIndex[lhs.element.id.rawValue] ?? Int.max
+                let r = orderIndex[rhs.element.id.rawValue] ?? Int.max
+                if l != r { return l < r }
+                return lhs.offset < rhs.offset
+            }.map { $0.element }
+        }
+        orderedGroupsCache = (snapshot.revision, groupOrder, result)
+        return result
     }
 
-    /// Stays in the current scope unless its last tab is closing.
-    func groupedCloseNeighbor(for closingID: UUID) -> UUID? {
-        if isProjectGroupingActive {
-            let ids = orderProjection.navigationTabIDs
-            guard let index = ids.firstIndex(of: closingID) else { return nil }
-            if index + 1 < ids.count { return ids[index + 1] }
-            if index > 0 { return ids[index - 1] }
-
-            let flattened = projectSections.flatMap(\.tabIDs)
-            guard let flattenedIndex = flattened.firstIndex(of: closingID) else { return nil }
-            if flattenedIndex + 1 < flattened.count { return flattened[flattenedIndex + 1] }
-            if flattenedIndex > 0 { return flattened[flattenedIndex - 1] }
-            return nil
+    /// Resolve before removal, while the closing tab still belongs to its scope.
+    /// Server updates may remove several tabs in a single reconciliation.
+    func selectionAfterRemovingTabs(_ removedIDs: Set<UUID>) -> UUID? {
+        guard let closingID = selectedTabID, removedIDs.contains(closingID) else {
+            return selectedTabID
         }
 
-        guard isGroupedModeEnabled else { return nil }
-        let snapshot = groupingSnapshot()
-        guard let groupID = snapshot.effectiveIDs[closingID] else { return nil }
-        let visibleIDs = Set(snapshot.visibleTabs.map { $0.id })
+        // A gateway usually enters history when the session starts, before
+        // the user has even visited a second window. Prefer working tabs.
+        let closingTab = tab(withID: closingID)
+        func successor(in order: [UUID]) -> UUID? {
+            guard let index = order.firstIndex(of: closingID) else { return nil }
+            let members = Set(order)
+            func candidate(includingGateways: Bool) -> UUID? {
+                func available(_ id: UUID) -> Bool {
+                    guard members.contains(id), !removedIDs.contains(id),
+                          let tab = tab(withID: id), isUsableFallback(tab) else { return false }
+                    return includingGateways || !tab.isMultiplexerGateway
+                }
+                return selectionHistory.last(where: available)
+                    ?? order[(index + 1)...].first(where: available)
+                    ?? order[..<index].last(where: available)
+            }
 
-        // Same-group sibling (within-group order matches the sidebar).
-        let groupTabs = (snapshot.groupTabIDs[groupID] ?? []).filter { visibleIDs.contains($0) }
-        if let i = groupTabs.firstIndex(of: closingID) {
-            if i + 1 < groupTabs.count { return groupTabs[i + 1] }
-            if i > 0 { return groupTabs[i - 1] }
+            if closingTab?.isMultiplexerWindow == true, let workingTab = candidate(includingGateways: false) {
+                return workingTab
+            }
+            return candidate(includingGateways: true)
         }
 
-        // Group will be empty: nearest tab in flattened display order.
-        let flattened = orderedGroups.flatMap { $0.tabIDs }.filter { visibleIDs.contains($0) }
-        guard let f = flattened.firstIndex(of: closingID) else { return nil }
-        if f + 1 < flattened.count { return flattened[f + 1] }
-        if f > 0 { return flattened[f - 1] }
-        return nil
+        // Exhaust the closing tab's group or project before changing scope.
+        if let scopes = scopeList()?.scopes {
+            if let scope = scopes.first(where: { $0.tabIDs.contains(closingID) }),
+               let sibling = successor(in: scope.tabIDs) {
+                return sibling
+            }
+            if let next = successor(in: scopes.flatMap(\.tabIDs)) { return next }
+        } else if case .flat = orderProjection.mode, let session = closingTab?.multiplexerWindowGroupID {
+            // Keep flat tab order while preferring windows from this session.
+            let windows = tabs.compactMap { $0.multiplexerWindowGroupID == session ? $0.id : nil }
+            if let sibling = successor(in: windows) { return sibling }
+        }
+        return successor(in: tabs.map(\.id))
     }
 
     private func groupTitle(for id: TabGroupID, tabIDs: [UUID], byID: [UUID: TabModel]) -> String {
+        if id.kind == .rex {
+            // Several servers and sessions can be open at once; name each.
+            let members = tabIDs.compactMap { byID[$0] }
+            // With no attached windows the gateway is the only member.
+            guard let tab = members.first(where: { $0.isRexWindow }) ?? members.first(where: { $0.rexGatewayUUID != nil })
+            else { return id.title }
+            let server = RexController.controller(forTab: tab)?.serverName
+            return TabOrderRules.scopeTitle(components: [server, tab.rexSessionLabel], fallback: id.title)
+        }
         if id.kind == .herdr {
-            // Session name, then host: the same shape as a tmux family.
             let tabs = tabIDs.compactMap { byID[$0] }
             let gateway = tabs.first(where: { $0.isHerdrGateway })
             let session = gateway?.herdrSessionName
                 ?? tabs.first?.owningGatewayTerminalUUID
                     .flatMap { HerdrController.controller(forGateway: $0)?.sessionName }
-            let host = gateway.flatMap { groupHostLabel(for: $0) }
-            return TabOrderRules.scopeTitle(components: [session, host], fallback: id.title)
+            let components = gateway.map { gatewayNaming(for: $0).menuComponents(session: session) } ?? [session]
+            return TabOrderRules.scopeTitle(components: components, fallback: id.title)
+        }
+        if id.kind == .herdrCore {
+            // Several hosts each have a herdr-core family; name them apart.
+            guard let gateway = tabIDs.compactMap({ byID[$0] }).first(where: { $0.isHerdrCoreGateway }),
+                  let ownerID = Self.herdrCoreOwnerID(for: gateway) else { return id.title }
+            let session = HerdrCoreController.controller(forGateway: ownerID)?.sessionName
+            return TabOrderRules.scopeTitle(
+                components: gatewayNaming(for: gateway).menuComponents(session: session),
+                fallback: id.title
+            )
         }
         guard id.kind == .tmux else { return id.title }
         if let gateway = tabIDs.compactMap({ byID[$0] }).first(where: { $0.isTmuxGateway }) {
-            let controller = gateway.splitTree.terminalLeaves
-                .first(where: { $0.tmuxController != nil })?
-                .tmuxController
-            let host = controller?.connectionKey ?? controller?.gatewaySourceDisplayName
             return TabOrderRules.scopeTitle(
-                components: [gateway.tmuxSessionName, host],
+                components: gatewayNaming(for: gateway).menuComponents(session: gateway.tmuxSessionName),
                 fallback: id.title
             )
         }
         return id.title
+    }
+
+    func gatewayNaming(for gateway: TabModel) -> GatewayNaming {
+        let isLocal = Self.isLocal(gateway)
+        return GatewayNaming(machine: isLocal ? nil : gatewayMachineName(for: gateway), isLocal: isLocal)
+    }
+
+    /// Profile name, else the host without an mDNS suffix.
+    private func gatewayMachineName(for gateway: TabModel) -> String? {
+        let pane = Self.groupingPane(for: gateway)
+        if let profileID = pane?.asTerminal?.sourceProfileID,
+           let name = ConnectionProfileManager.shared.profile(for: profileID)?.name
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        guard let host = groupHostLabel(for: gateway) else {
+            return pane.flatMap(Self.groupingConnectionConfig)?.displayName
+        }
+        return host.hasSuffix(".local") ? String(host.dropLast(".local".count)) : host
     }
 
     func effectiveGroupID(for tab: TabModel?) -> TabGroupID? {
@@ -1710,7 +2514,8 @@ final class TabsModel {
     }
 
     func setGroupOverride(for tabID: UUID, to groupID: TabGroupID) {
-        guard tab(withID: tabID) != nil else { return }
+        // Rex groups follow the server, never an override.
+        guard let tab = tab(withID: tabID), tab.rexGatewayUUID == nil, groupID.kind != .rex else { return }
         let validIDs = Set(groupingSnapshot().groupOrder)
         guard validIDs.contains(groupID) else { return }
         tabGroupOverrides[tabID] = groupID
@@ -1752,12 +2557,12 @@ final class TabsModel {
         index(of: id).map { tabs[$0] }
     }
 
+    private func isUsableFallback(_ tab: TabModel) -> Bool {
+        !tab.isHiddenTmuxWindow && !(tab.awaitingTmuxReconcile && tab.splitTree.isEmpty)
+    }
+
     /// Repairs a missing or hidden selection. (id=tmux-hidden-windows)
     func repairSelectionIfNeeded() {
-        func isUsableFallback(_ tab: TabModel) -> Bool {
-            !tab.isHiddenTmuxWindow && !(tab.awaitingTmuxReconcile && tab.splitTree.isEmpty)
-        }
-
         if let id = selectedTabID,
            let current = tabs.first(where: { $0.id == id }),
            !current.isHiddenTmuxWindow { return }
@@ -1813,7 +2618,13 @@ final class TabsModel {
 
         var ids: [UUID: TabGroupID] = [:]
         for tab in groupableTabs {
-            if let ownerID = TmuxTabBadgeResolver.herdrOwnerID(for: tab) {
+            if tab.isRexWindow, let ownerID = tab.rexGatewayUUID, let sessionID = tab.rexSessionId {
+                ids[tab.id] = .rex(ownerID: ownerID, sessionID: sessionID)
+            } else if let ownerID = tab.rexGatewayUUID {
+                ids[tab.id] = .rex(ownerID: ownerID, sessionID: tab.rexGatewayGroupSessionID ?? "")
+            } else if let ownerID = Self.herdrCoreOwnerID(for: tab) {
+                ids[tab.id] = .herdrCore(ownerID: ownerID)
+            } else if let ownerID = TmuxTabBadgeResolver.herdrOwnerID(for: tab) {
                 ids[tab.id] = .herdr(ownerID: ownerID)
             } else if let ownerID = Self.tmuxOwnerID(for: tab) {
                 ids[tab.id] = .tmux(ownerID: ownerID)
@@ -1829,6 +2640,8 @@ final class TabsModel {
                 }
             } else if Self.isLocal(tab) {
                 ids[tab.id] = .local
+            } else if Self.isBrowser(tab) {
+                ids[tab.id] = .browser
             } else {
                 ids[tab.id] = .other(Self.fallbackGroupTitle(for: tab))
             }
@@ -1836,10 +2649,24 @@ final class TabsModel {
         return ids
     }
 
+    /// The gateway terminal UUID a herdr-core tab family hangs off.
+    static func herdrCoreOwnerID(for tab: TabModel) -> UUID? {
+        if tab.isHerdrCoreWindow { return tab.owningGatewayTerminalUUID }
+        guard tab.isHerdrCoreGateway else { return nil }
+        return tab.splitTree.terminalLeaves.first(where: { $0.herdrCoreController != nil })?.uuid
+    }
+
     private static func isLocal(_ tab: TabModel) -> Bool {
         guard let pane = groupingPane(for: tab),
               let config = groupingConnectionConfig(for: pane) else { return false }
         if case .local = config { return true }
+        return false
+    }
+
+    private static func isBrowser(_ tab: TabModel) -> Bool {
+        guard let pane = groupingPane(for: tab),
+              let config = groupingConnectionConfig(for: pane) else { return false }
+        if case .browser = config { return true }
         return false
     }
 
@@ -1875,13 +2702,20 @@ final class TabsModel {
     }
 
     private static func groupingPane(for tab: TabModel) -> SplitPaneView? {
-        // The pane, so a focused non-terminal isn't grouped by a background terminal.
-        tab.focusedPane ?? tab.splitTree.first
+        // Floating overlays never determine the host tab's group. Focusing a
+        // browser or a local multiplexer split also keeps the terminal's group.
+        guard let root = tab.splitTree.root else { return tab.splitTree.first ?? tab.focusedPane }
+        let pane = tab.focusedPane.flatMap { root.contains($0) ? $0 : nil } ?? root.leftmostLeaf()
+        if pane is BrowserPaneView || (tab.isMultiplexerWindow && pane is any ConnectionPane), tab.splitTree.isSplit,
+           let terminal = root.leaves().first(where: { $0.asTerminal != nil }) {
+            return terminal
+        }
+        return pane
     }
 
     private static func groupingConnectionConfig(for pane: SplitPaneView) -> ConnectionConfig? {
-        if let vncPane = pane as? VNCPaneView {
-            return .vnc(vncPane.config)
+        if let remotePane = pane as? any ConnectionPane {
+            return remotePane.connectionConfig
         }
         guard let terminal = pane.asTerminal else { return nil }
         if let embeddedProvider = terminal.session as? EmbeddedConnectionConfigProviding,
@@ -1906,6 +2740,8 @@ final class TabsModel {
             return TabGroupID.normalizeHost(console.instanceLabel)
         case .vnc(let vnc):
             return TabGroupID.normalizeHost(vnc.host)
+        case .kvm(let kvm):
+            return TabGroupID.normalizeHost(kvm.host)
         default:
             return nil
         }
@@ -1931,7 +2767,7 @@ final class TabsModel {
         let tabs = self.tabs
         if let cache = indexByIDCache { return cache[id] }
         // First occurrence wins, as `firstIndex` did.
-        let cache = Dictionary(tabs.enumerated().map { ($1.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let cache = Dictionary(firstWins: tabs.enumerated().map { ($1.id, $0) })
         indexByIDCache = cache
         return cache[id]
     }
@@ -1960,32 +2796,46 @@ final class TabsModel {
     }
 
     /// A failed or ended controller lifts the hold so its error card shows.
-    private func isAwaitingHerdrRestoreReveal(for tab: TabModel) -> Bool {
-        guard let pending = pendingHerdrSelection,
-              tab.splitTree.terminalLeaves.contains(where: { $0.uuid == pending.gatewayTerminalUUID })
-        else { return false }
-        guard let controller = HerdrController.controller(forGateway: pending.gatewayTerminalUUID) else { return true }
-        // A transient connect failure with a retry queued is still "connecting".
-        return !controller.didEnd && (controller.connectionError == nil || controller.isReconnectPending)
+    private func isAwaitingGatewayReveal(for tab: TabModel) -> Bool {
+        guard let projection = pendingProjection, revealedProjectionOwner != projection.owner,
+              tab.splitTree.contains(where: { $0.uuid == projection.owner }) else { return false }
+        switch projection {
+        case .herdr:
+            guard let controller = HerdrController.controller(forGateway: projection.owner) else { return true }
+            return !controller.didEnd && (controller.connectionError == nil || controller.isReconnectPending)
+        case .core:
+            guard let controller = HerdrCoreController.controller(forGateway: projection.owner) else { return true }
+            return !controller.didEnd && controller.phase == .connecting
+        case .rex:
+            guard let controller = RexController.controller(forGateway: projection.owner) else { return true }
+            // Reused connections can be connected while attaching a saved session.
+            return !controller.didEnd && (controller.phase == .connecting || controller.phase == .connected)
+        }
     }
 
-    /// Honors the herdr restore hold.
+    /// Keep the gateway off screen while its projected tab returns.
     func displaySelectedTabImmediately() {
         guard let selectedTabID, let tab = selectedTab else { return }
-        if isAwaitingHerdrRestoreReveal(for: tab) {
-            scheduleHerdrRevealFailOpen(generation: displayRevealGeneration, targetID: tab.id)
+        if isAwaitingGatewayReveal(for: tab) {
+            scheduleGatewayReveal(targetID: tab.id)
             return
         }
         displayedTabID = selectedTabID
     }
 
-    /// Last resort for a host that neither answers nor errors.
-    private func scheduleHerdrRevealFailOpen(generation: Int, targetID: UUID) {
-        Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(10))
-            guard let self, self.displayRevealGeneration == generation else { return }
-            guard self.displayedTabID != targetID, self.selectedTabID == targetID else { return }
-            Ghostty.logger.warning("herdr gateway reveal timed out waiting for its snapshot; revealing anyway")
+    /// One deadline per selection. Background topology changes can call
+    /// syncDisplayedTab repeatedly and must never postpone access to recovery.
+    private func scheduleGatewayReveal(targetID: UUID) {
+        guard gatewayRevealTask == nil, displayedTabID != targetID else { return }
+        heldGatewayViews = selectedTab?.splitTree.terminalLeaves ?? []
+        for view in heldGatewayViews {
+            view.setWaitingForGatewayReveal(true, restoreFocus: false)
+        }
+        gatewayRevealTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            guard let self, self.selectedTabID == targetID else { return }
+            self.gatewayRevealTask = nil
+            guard self.displayedTabID != targetID else { return }
             self.displayedTabID = targetID
         }
     }
@@ -1997,7 +2847,7 @@ final class TabsModel {
         if let releasing = heldCloses[closingID] { return !releasing }
         guard closingID == displayedTabID, let successorID,
               let successor = tab(withID: successorID) else { return false }
-        let pending = successor.splitTree.terminalLeaves.filter { !$0.hasRenderedFirstFrame }
+        let pending = successor.splitTree.shownTerminalLeaves.filter { !$0.hasRenderedFirstFrame }
         guard !pending.isEmpty else { return false }
 
         heldCloses[closingID] = false
@@ -2008,11 +2858,11 @@ final class TabsModel {
             self.heldCloses[closingID] = nil
         }
         // Hidden at opacity 0, it renders without showing.
-        for pane in successor.splitTree { pane.setOcclusion(true) }
+        for pane in successor.splitTree.shownLeaves { pane.setOcclusion(true) }
         for view in pending {
             view.notifyOnFirstFrame { [weak self] in
                 guard let self, let successor = self.tab(withID: successorID),
-                      successor.splitTree.terminalLeaves.allSatisfy({ $0.hasRenderedFirstFrame }) else { return }
+                      successor.splitTree.shownTerminalLeaves.allSatisfy({ $0.hasRenderedFirstFrame }) else { return }
                 // Off the first-frame callback loop.
                 Task { @MainActor in release() }
             }
@@ -2040,14 +2890,16 @@ final class TabsModel {
             return
         }
         // Don't flash the gateway card before it selects its saved tab.
-        if isAwaitingHerdrRestoreReveal(for: target) {
-            scheduleHerdrRevealFailOpen(generation: generation, targetID: target.id)
+        if isAwaitingGatewayReveal(for: target) {
+            scheduleGatewayReveal(targetID: target.id)
             return
         }
+        gatewayRevealTask?.cancel()
+        gatewayRevealTask = nil
         if displayedTabID == target.id {
             // Settled, unless a placeholder just received its first panes.
             let isFirstContent = !target.splitTree.isEmpty
-                && target.splitTree.terminalLeaves.allSatisfy { !$0.hasRenderedFirstFrame }
+                && target.splitTree.shownTerminalLeaves.allSatisfy { !$0.hasRenderedFirstFrame }
             if !isFirstContent { return }
             displayedTabID = nil
         }
@@ -2056,9 +2908,17 @@ final class TabsModel {
             displayedTabID = nil
         }
 
-        let pending = target.splitTree.terminalLeaves.filter { !$0.hasRenderedFirstFrame }
+        // Minimized panes have no surface until shown; they never draw here.
+        let pending = target.splitTree.shownTerminalLeaves.filter { !$0.hasRenderedFirstFrame }
         if pending.isEmpty {
             displayedTabID = target.id
+            return
+        }
+
+        // During rapid key-repeat scrubbing, skip registering first-frame
+        // waiters or 600ms timeout tasks on cold intermediate tabs we're flying
+        // past; `flushRapidTabSwitchIfNeeded()` reveals the landed tab cleanly.
+        if isRapidTabSwitching {
             return
         }
 
@@ -2069,7 +2929,7 @@ final class TabsModel {
                 guard let self, self.displayRevealGeneration == generation else { return }
                 guard self.displayedTabID != targetID else { return }
                 guard let target = self.tab(withID: targetID) else { return }
-                guard target.splitTree.terminalLeaves.allSatisfy({ $0.hasRenderedFirstFrame }) else { return }
+                guard target.splitTree.shownTerminalLeaves.allSatisfy({ $0.hasRenderedFirstFrame }) else { return }
                 self.displayedTabID = targetID
             }
         }
@@ -2081,7 +2941,7 @@ final class TabsModel {
             Ghostty.logger.warning("Tab reveal timed out waiting for first frame; revealing anyway")
             self.displayedTabID = targetID
             guard let target = self.tab(withID: targetID) else { return }
-            for view in target.splitTree.terminalLeaves where view.isTmuxPane && !view.hasRenderedFirstFrame {
+            for view in target.splitTree.terminalLeaves where (view.isTmuxPane || view.isHerdrPane) && !view.hasRenderedFirstFrame {
                 _ = view.reassertVisibleIfNeeded(
                     shouldFocus: view === target.focusedPane,
                     reason: "tab-reveal-fail-open"

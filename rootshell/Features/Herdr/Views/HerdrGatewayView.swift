@@ -38,11 +38,12 @@ struct HerdrGatewayView: View {
             // Pane sizing settles over several passes on restore; the layout
             // switches below must snap, not animate.
             .transaction { $0.animation = nil }
-            // Matches the terminal fill so a backdrop or the desktop shows through.
-            .background((theme.themeColors?.background ?? Color(uiColor: .systemBackground))
-                .opacity(TransparencyManager.shared.effectiveBackgroundOpacity))
+            // Matches the surface's own fill so a backdrop, the desktop or the
+            // Text Above Effect underlay shows through.
+            .background((theme.translucentBackground ?? theme.themeColors?.background ?? Color(uiColor: .systemBackground))
+                .opacity(TransparencyManager.shared.terminalSurfaceOpacity))
             .environment(\.sheetThemeColors, theme.themeColors)
-            .tint(theme.accentColor)
+            .themeTint(theme.accentColor)
             .environment(\.colorScheme, theme.colorScheme ?? systemColorScheme)
             .sheet(isPresented: $showsInstallInstructions) {
                 HerdrInstallInstructionsView(isFallbackForced: isFallbackForced, typeIntoShell: typeIntoShell)
@@ -146,7 +147,7 @@ struct HerdrGatewayView: View {
         Button(action: newTab) {
             Label("New herdr Tab", systemImage: "plus.rectangle.on.rectangle")
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(.readableProminent)
         .disabled(!isActive || isCreating)
         Button("Workspaces", systemImage: "square.grid.2x2", action: workspaces)
             .buttonStyle(.bordered)
@@ -254,7 +255,7 @@ struct HerdrInstallInstructionsView: View {
             .toolbarBackground(.visible, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.close("Done") { dismiss() }
                 }
             }
         }

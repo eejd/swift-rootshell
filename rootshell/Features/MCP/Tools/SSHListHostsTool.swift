@@ -31,7 +31,7 @@ struct SSHListHostsTool: MCPTool {
     @MainActor
     func execute(params: MCPToolCallParams, session: MCPSession) async throws -> MCPToolResult {
         let filter = params.stringArg("filter") ?? ""
-        let limit = params.intArg("limit") ?? 20
+        let limit = max(params.intArg("limit") ?? 20, 0) // prefix(_:) traps on negatives
 
         // Get history entries
         let historyManager = SSHConnectionHistoryManager.shared
@@ -80,6 +80,9 @@ struct SSHListHostsTool: MCPTool {
                 host["jumpHost"] = entry.jumpHost
                 host["jumpPort"] = entry.jumpPort ?? 22
                 host["jumpUsername"] = entry.jumpUsername
+                if let extra = entry.extraJumpHops, !extra.isEmpty {
+                    host["extraJumpHosts"] = extra.map { ["host": $0.host, "port": $0.port, "username": $0.username] as [String: Any] }
+                }
             }
 
             // Include HSS shorthand if present

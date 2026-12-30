@@ -242,6 +242,10 @@ extension LocalShellSession {
             ios_setenv("SSL_CERT_FILE", cacertPath, 1)
         }
 
+        #if ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+        ios_setenv("ROOTSHELL_DEVTOOLS", "1", 1)
+        ios_setenv("ROOTSHELL_LSP_TMP", URL.documentsDirectory.path, 1)
+        #endif
         // Set VIMRUNTIME for vim syntax highlighting and runtime files
         if let vimRuntimePath = Bundle.main.path(forResource: "VimRuntime", ofType: "bundle") {
             ios_setenv("VIMRUNTIME", "\(vimRuntimePath)/Contents/Resources/vim", 1)
@@ -255,31 +259,18 @@ extension LocalShellSession {
         // Set ios_system's mini root FIRST — ios_setMiniRoot resets the session's
         // currentDir to the mini root path, so it must be called before ios_setDirectoryURL.
         ios_setMiniRoot(documentsPath)
-
-        // Set current working directory via ios_setDirectoryURL (updates both the OS CWD
-        // and the per-session currentDir in ios_system's sessionParameters struct).
-        let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        var initialCwd = documentsPath
-        if let savedCwd = currentWorkingDirectory {
-            if FileManager.default.fileExists(atPath: savedCwd) {
-                ios_setDirectoryURL(URL(fileURLWithPath: savedCwd))
-                initialCwd = savedCwd
-            } else if let resolved = Self.resolveContainerPath(savedCwd, currentDocumentsPath: documentsPath),
-                      FileManager.default.fileExists(atPath: resolved) {
-                // Container UUID changed between launches — rewrite path prefix
-                ios_setDirectoryURL(URL(fileURLWithPath: resolved))
-                initialCwd = resolved
-                currentWorkingDirectory = resolved
-            } else {
-                ios_setDirectoryURL(documentsURL)
-            }
-        } else {
-            ios_setDirectoryURL(documentsURL)
-        }
-        ios_setenv("PWD", initialCwd, 1)
-
-        // Configure bookmarked external locations for shell access
         BookmarkedLocationsManager.shared.configureIOSSystem()
+
+        // Restore the session directory after registering bookmarked locations.
+        if let savedCwd = currentWorkingDirectory {
+            let path = FileManager.default.fileExists(atPath: savedCwd)
+                ? savedCwd
+                : Self.resolveContainerPath(savedCwd, currentDocumentsPath: documentsPath)
+            if let path { ios_setDirectoryURL(URL(fileURLWithPath: path)) }
+        }
+        let initialCwd = (ios_getLogicalPWD(sessionPtr) as String?) ?? documentsPath
+        currentWorkingDirectory = initialCwd
+        ios_setenv("PWD", initialCwd, 1)
 
         // Set initial window size
         let size = pty.windowSize
@@ -289,45 +280,66 @@ extension LocalShellSession {
         ios_setenv("COLUMNS", String(size.cols), 1)
         ios_setenv("LINES", String(size.rows), 1)
 
-        // ios_system resolves bundled commands from its command dictionary;
-        // PATH is only needed to find user-installed scripts and tools.
-        var paths = [
-            documentsPath,
-            "\(documentsPath)/bin"
-        ]
-        // The simulator can read the Mac's /usr/bin/cd (a #!/bin/sh script).
-        // ios_system gives PATH scripts precedence over its builtins and tries
-        // to launch that script with dash, which we don't bundle. Keep host
-        // tools out of the simulator's PATH so cd and other builtins resolve
-        // exactly as they do on a device.
+        // Search the dedicated tools directory, never the Documents root.
+        var paths = ["\(documentsPath)/bin"]
         #if !targetEnvironment(simulator)
-        paths += [
-            "/usr/bin",
-            "/bin",
-            "/usr/local/bin"
-        ]
+        paths += ["/usr/bin", "/bin", "/usr/local/bin"]
         #endif
         ios_setenv("PATH", paths.joined(separator: ":"), 1)
     }
 
+    nonisolated private func waitForExternalCommand(_ command: String, options: inout ios_async_options_t) -> Int32 {
+        let cmdHandle = ios_system_async(command, &options)
+
+        // Store command handle and PID for interruption support
+        pidLock.withLock {
+            currentCommand = cmdHandle
+            if let handle = cmdHandle {
+                currentPid = ios_command_get_pid(handle)
+            }
+        }
+
+        // Wait for command to complete (blocks commandQueue but allows stdin forwarding on other threads)
+        var result: Int32 = -1
+        if let handle = cmdHandle {
+            result = ios_command_wait(handle)
+
+            // Clear command handle BEFORE releasing to prevent force-kill timer
+            // from reading a stale (freed) pointer
+            pidLock.withLock {
+                currentCommand = nil
+                currentPid = nil
+                forceKillScheduled = false
+            }
+
+            ios_command_release(handle)
+        }
+        return result
+    }
+
     /// Execute a command using ios_system
-    nonisolated func runExternalCommand(_ command: String) {
+    nonisolated func runExternalCommand(_ command: String, editorArguments: [String]? = nil) {
         // A command queued behind teardown must not launch on the dead session
         guard !hasStopped else { return }
 
-        // Reset interactive state for new command
-        // This will be set to true if the command outputs cursor control sequences
+        // Names the command for the pane's logo and Running card; the clear
+        // goes out after its output, just before the prompt.
+        if let report = ShellProgramReportEncoder.commandStarted(commandLine: command) {
+            Task { @MainActor [weak self] in self?.onOutput?(report) }
+        }
+
+        // Neovim queries Ghostty before its first frame. Route replies immediately.
         interactiveLock.withLock {
-            isCurrentCommandInteractive = false
+            isCurrentCommandInteractive = editorArguments != nil
         }
 
         // Reset full-screen command state for new command
         let wasFullScreen = fullScreenLock.withLock {
             let old = isFullScreenCommand
-            isFullScreenCommand = false
+            isFullScreenCommand = editorArguments != nil
             return old
         }
-        if wasFullScreen {
+        if wasFullScreen != (editorArguments != nil) {
             Task { @MainActor [weak self] in
                 self?.notifyLocalTaskStateIfNeeded()
             }
@@ -335,7 +347,10 @@ extension LocalShellSession {
 
         // Reset output normalization for new command
         outputNormalizationLock.withLock {
-            shouldNormalizeOutput = true
+            // Normalize CLI output until the TUI emits its first control
+            // sequence. Binary API output must remain byte-for-byte intact.
+            shouldNormalizeOutput = editorArguments?.contains("--api-info") != true
+                && editorArguments?.contains("--embed") != true
         }
 
         // Create pipes for capturing output
@@ -358,6 +373,7 @@ extension LocalShellSession {
         // arm cooked-mode so the terminal echoes typed chars and commits lines.
         let cooked = shouldUseCookedStdin(command)
         stdinLock.withLock {
+            editorOwnsStdin = editorArguments != nil
             commandStdinWriteFd = stdinPipe[1]
             inputMode = .commandStdin
             cookedStdinActive = cooked
@@ -434,7 +450,11 @@ extension LocalShellSession {
         let batcher = outputBatcher
 
         // Start DispatchSource-based monitoring for stdout and stderr
-        let stdoutSource = makePipeReadSource(fd: stdoutReadFd, name: "stdout", group: monitorGroup, batcher: batcher)
+        // less expects the terminal driver to turn LF into CRLF, even after
+        // it emits cursor controls. These pipes have no terminal driver.
+        let gitPager = command.hasSuffix(" | git-pager") || command.hasPrefix("git-pager ")
+        let stdoutSource = makePipeReadSource(fd: stdoutReadFd, name: "stdout", group: monitorGroup,
+                                              batcher: batcher, normalizeScreenLines: gitPager)
         let stderrSource = makePipeReadSource(fd: stderrReadFd, name: "stderr", group: monitorGroup, batcher: batcher)
 
         // IMPORTANT: Switch session context BEFORE setting streams
@@ -450,7 +470,7 @@ extension LocalShellSession {
             ios_unsetenv("ROOTSHELL_USERNAME")
         }
         #if !CHINA_BUILD
-        Self.refreshTailnetProxyEnvironment()
+        refreshTailnetProxyEnvironment()
         #endif
 
         // Redirect ios_system I/O to pipes. stdout and stderr get distinct
@@ -481,32 +501,19 @@ extension LocalShellSession {
         }
 
         // Execute command asynchronously
-        let cmdHandle = ios_system_async(command, &options)
-
-        // Store command handle and PID for interruption support
-        pidLock.withLock {
-            currentCommand = cmdHandle
-            if let handle = cmdHandle {
-                currentPid = ios_command_get_pid(handle)
-            }
+        nativeCommands.begin()
+        defer { nativeCommands.end(session: sessionPtr) }
+        let exitCode: Int32
+        #if os(iOS)
+        if let editorArguments {
+            exitCode = NeovimCommand.run(editorArguments, key: sessionPtr, input: stdinFile,
+                                         output: stdoutFile, error: stderrFile)
+        } else {
+            exitCode = waitForExternalCommand(command, options: &options)
         }
-
-        // Wait for command to complete (blocks commandQueue but allows stdin forwarding on other threads)
-        var result: Int32 = -1
-        if let handle = cmdHandle {
-            result = ios_command_wait(handle)
-
-            // Clear command handle BEFORE releasing to prevent force-kill timer
-            // from reading a stale (freed) pointer
-            pidLock.withLock {
-                currentCommand = nil
-                currentPid = nil
-                forceKillScheduled = false
-            }
-
-            ios_command_release(handle)
-        }
-        let exitCode = result
+        #else
+        exitCode = waitForExternalCommand(command, options: &options)
+        #endif
 
         Task { @MainActor in
             Self.logger.debug("Command completed with exit code: \(exitCode)")
@@ -516,6 +523,7 @@ extension LocalShellSession {
         let stdinWriteFd = stdinLock.withLock {
             let fd = commandStdinWriteFd
             commandStdinWriteFd = -1
+            editorOwnsStdin = false
             inputMode = .lineEditor
             cookedStdinActive = false
             cookedLineBuffer.removeAll(keepingCapacity: true)
@@ -594,6 +602,7 @@ extension LocalShellSession {
                 session.sharedShellEnvironment.setLastExitCode(exitCode)
                 // Invalidate prompt cache - directory may have changed (cd command)
                 session.promptCache.invalidate()
+                session.onOutput?(ShellProgramReportEncoder.commandEnded)
                 session.displayPrompt(ensureAtLineStart: wasFullScreenAtEnd)
 
                 // Replay type-ahead buffer through line editor
@@ -617,7 +626,9 @@ extension LocalShellSession {
         fd: Int32,
         name: String,
         group: DispatchGroup,
-        batcher: OutputBatcher
+        batcher: OutputBatcher,
+        normalizeScreenLines: Bool = false,
+        rawOutput: (@Sendable (Data) -> Void)? = nil
     ) -> DispatchSourceRead {
         group.enter()
         let readQueue = DispatchQueue(label: "com.rootshell.localshell.read.\(name)", qos: .userInitiated)
@@ -640,8 +651,12 @@ extension LocalShellSession {
                 let bytesRead = read(fd, buffer, bufferSize)
 
                 if bytesRead > 0 {
-                    guard let self else { continue }
                     let chunk = Data(bytes: buffer, count: bytesRead)
+                    if let rawOutput {
+                        rawOutput(chunk)
+                        continue
+                    }
+                    guard let self else { continue }
 
                     var normalizeOutput = self.outputNormalizationLock.withLock { self.shouldNormalizeOutput }
 
@@ -683,7 +698,7 @@ extension LocalShellSession {
                         }
                     }
 
-                    let outputData = normalizeOutput
+                    let outputData = normalizeOutput || normalizeScreenLines
                     ? self.normalizePipeOutput(chunk, previousEndedWithCR: &previousEndedWithCR)
                     : chunk
 
@@ -724,10 +739,15 @@ extension LocalShellSession {
             defer { drainBuf.deallocate() }
             while true {
                 let n = read(fd, drainBuf, 4096)
-                if n > 0, let self {
+                if n > 0 {
                     let chunk = Data(bytes: drainBuf, count: n)
+                    if let rawOutput {
+                        rawOutput(chunk)
+                        continue
+                    }
+                    guard let self else { continue }
                     let normalizeOutput = self.outputNormalizationLock.withLock { self.shouldNormalizeOutput }
-                    let outputData = normalizeOutput
+                    let outputData = normalizeOutput || normalizeScreenLines
                         ? self.normalizePipeOutput(chunk, previousEndedWithCR: &previousEndedWithCR)
                         : chunk
                     batcher.enqueue(outputData)
@@ -779,6 +799,13 @@ extension LocalShellSession {
             .replacingOccurrences(of: "\n", with: "\r\n")  // Convert all \n to \r\n
     }
 
+    /// Like `normalizeLineEndings` but keeps a lone `\r`, so progress lines redraw in place.
+    func normalizeNewlinesKeepingCR(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\n", with: "\r\n")
+    }
+
     // MARK: - bat Theme Palette
 
     /// Push the current terminal palette into bat's global theme override.
@@ -801,18 +828,20 @@ extension LocalShellSession {
 
 #if !CHINA_BUILD
 extension LocalShellSession {
-    /// Values this app last set, so a value the user exported is left alone.
-    private nonisolated static let tailnetProxyOwned = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    /// Refresh the selected session's proxy before running a command.
+    nonisolated func refreshTailnetProxyEnvironment() {
+        Self.refreshTailnetProxyEnvironment(owned: tailnetProxyOwned)
+    }
 
-    /// Points curl at in-app Tailscale's loopback proxy (ALL_PROXY), or clears
-    /// it. The environment is process-wide; this runs before each command.
-    nonisolated static func refreshTailnetProxyEnvironment() {
-        let wanted = TailnetRouting.shared.state.shellProxyEnvironment ?? [:]
-        tailnetProxyOwned.withLock { owned in
+    nonisolated static func refreshTailnetProxyEnvironment(owned: OSAllocatedUnfairLock<[String: String]>) {
+        TailnetGo.prepareShellProxy()
+        owned.withLock { owned in
+            // Another pane may have replaced the listener while we waited.
+            let wanted = TailnetRouting.shared.state.shellProxy.environment
             for name in ["ALL_PROXY", "NO_PROXY"] {
                 let current = ios_getenv(name).map { String(cString: $0) }
                 guard current == nil || current == owned[name] else { continue }
-                if let value = wanted[name] {
+                if let value = wanted?[name] {
                     if current != value { ios_setenv(name, value, 1) }
                     owned[name] = value
                 } else if owned[name] != nil {

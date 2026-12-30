@@ -10,6 +10,47 @@ struct SplitTree<ViewType: UIView & Identifiable> {
     /// size of the view area where the splits are shown.
     let zoomed: Node?
 
+    /// Panes that float over the layout, back to front: a Rex window's, a
+    /// tmux 3.8 window's, or a local tab's. Every edit of the layout
+    /// below keeps them.
+    var floating: [Floating] = []
+
+    /// Floating groups minimized out of sight, back to front, by id and
+    /// title. They keep running; the window lists them to bring back.
+    var minimized: [Minimized] = []
+
+    struct Minimized: Equatable {
+        let id: String
+        let title: String
+        /// Its pane's logo, as the pane's tab would show it.
+        var mark: BrandMark? = nil
+        /// A local group keeps its panes here while hidden; a server's
+        /// group runs on the server instead.
+        var layer: Floating? = nil
+    }
+
+    /// A group of panes floating over the layout at a place of its own.
+    struct Floating: Equatable {
+        let id: String
+        /// x, y, width and height as fractions of the layout's area.
+        var frame: CGRect
+        var node: Node
+
+        /// The group without `target`; nil when nothing of it is left.
+        func removing(_ target: Node) -> Floating? {
+            guard node != target, let rest = node.remove(target) else { return nil }
+            var layer = self
+            layer.node = rest
+            return layer
+        }
+        /// A zoomed pane over the whole area: no card, nothing to drag.
+        var fillsWindow = false
+        /// What the card is called when none of its panes has a title.
+        var title = ""
+        /// Original display width divided by height, until manually placed.
+        var simulatorAspect: Double? = nil
+    }
+
     /// A single node in the tree is either a leaf node (a view) or a split (has a
     /// left/right or top/bottom).
     indirect enum Node: Equatable {
@@ -102,20 +143,36 @@ struct SplitTree<ViewType: UIView & Identifiable> {
 // MARK: - SplitTree Basic Operations
 
 extension SplitTree {
+    /// Nothing to show: a window whose panes are all minimized still shows
+    /// them waiting to come back.
     var isEmpty: Bool {
-        root == nil
+        root == nil && floating.isEmpty && minimized.isEmpty
     }
 
     var isSplit: Bool {
         if case .split = root { return true } else { return false }
     }
 
+    /// Panes the window holds: its leaves, and at least one per server
+    /// group minimized out of the tree.
+    var paneCount: Int { count + minimized.filter { $0.layer == nil }.count }
+
+    /// Local groups minimized with their panes.
+    var hiddenLayers: [Floating] { minimized.compactMap(\.layer) }
+
+    /// The panes on screen in keyboard order: the layout's, then each
+    /// floating group's by id, so raising a card never reorders them.
+    var shownLeaves: [ViewType] {
+        let groups = floating.sorted { $0.id.compare($1.id, options: .numeric) == .orderedAscending }
+        return (root?.leaves() ?? []) + groups.flatMap { $0.node.leaves() }
+    }
+
     init() {
-        self.init(root: nil, zoomed: nil)
+        self.init(root: nil, zoomed: nil, floating: [])
     }
 
     init(view: ViewType) {
-        self.init(root: .leaf(view: view), zoomed: nil)
+        self.init(root: .leaf(view: view), zoomed: nil, floating: [])
     }
 
     /// Checks if the tree contains the specified node.
@@ -126,16 +183,49 @@ extension SplitTree {
 
     /// Checks if the tree contains the specified view instance.
     func contains(_ view: ViewType) -> Bool {
-        guard let root else { return false }
-        return root.contains(view)
+        if root?.contains(view) == true { return true }
+        return floating.contains { $0.node.contains(view) } || hiddenLayers.contains { $0.node.contains(view) }
+    }
+
+    /// The floating group holding `view`, if it floats.
+    func floatingLayer(containing view: ViewType) -> Floating? {
+        floating.first { $0.node.contains(view) }
+    }
+
+    /// The pane a swipe leaves from: the focused one, unless a zoom hides it.
+    /// Then it is the pane the zoom shows. Floating groups in front of the
+    /// zoom are not hidden.
+    func swipeSource(focused: ViewType?) -> ViewType? {
+        let full = floating.lastIndex(where: \.fillsWindow)
+        let inFront = floating[(full.map { $0 + 1 } ?? 0)...]
+        if let focused, inFront.contains(where: { $0.node.contains(focused) }) { return focused }
+        guard let shown = full.map({ floating[$0].node }) ?? zoomed else { return focused }
+        if let focused, shown.contains(focused) { return focused }
+        return shown.leftmostLeaf()
+    }
+
+    /// The node holding `view`, wherever it is: the layout, a floating
+    /// group, or a minimized local group.
+    func node(view: ViewType) -> Node? {
+        if let node = root?.node(view: view) { return node }
+        return (floating + hiddenLayers).lazy.compactMap { $0.node.node(view: view) }.first
     }
 
     /// Insert a new view at the given view point by creating a split in the given direction.
+    /// A pane in a local floating group splits inside its card; a server's
+    /// group changes only through its server.
     func insert(view: ViewType, at: ViewType, direction: NewDirection) throws -> Self {
+        if let index = floating.firstIndex(where: { $0.node.contains(at) }) {
+            guard LocalFloatingPanes.isLocalLayer(floating[index].id) else { throw SplitError.viewNotFound }
+            var tree = self
+            tree.floating[index].node = try floating[index].node.insert(view: view, at: at, direction: direction)
+            return tree
+        }
         guard let root else { throw SplitError.viewNotFound }
         return .init(
             root: try root.insert(view: view, at: at, direction: direction),
-            zoomed: nil)
+            zoomed: nil,
+            floating: floating, minimized: minimized)
     }
 
     /// Relocate a live leaf without ever publishing a tree missing that leaf.
@@ -148,47 +238,99 @@ extension SplitTree {
         return try remove(source).insert(view: view, at: destination, direction: direction)
     }
 
+    /// Replace both leaves by their original paths. Resolving the second
+    /// path after the first replacement could match the newly inserted leaf.
+    func swapping(_ first: ViewType, with second: ViewType) throws -> Self {
+        guard first !== second, zoomed == nil, let root,
+              let a = root.path(to: .leaf(view: first)), let b = root.path(to: .leaf(view: second))
+        else { throw SplitError.invalidMove }
+        let exchanged = try root.replaceNode(at: a, with: .leaf(view: second))
+            .replaceNode(at: b, with: .leaf(view: first))
+        return .init(root: exchanged, zoomed: nil, floating: floating, minimized: minimized)
+    }
+
     /// Find a node containing a view with the specified ID.
     func find(id: ViewType.ID) -> Node? {
-        guard let root else { return nil }
-        return root.find(id: id)
+        if let found = root?.find(id: id) { return found }
+        return (floating + hiddenLayers).lazy.compactMap { $0.node.find(id: id) }.first
     }
 
     /// Remove a node from the tree.
     func remove(_ target: Node) -> Self {
+        if let index = minimized.firstIndex(where: { $0.layer?.node.path(to: target) != nil }) {
+            var tree = self
+            if let rest = minimized[index].layer?.removing(target) {
+                tree.minimized[index].layer = rest
+            } else {
+                tree.minimized.remove(at: index)
+            }
+            return tree
+        }
+        if let index = floating.firstIndex(where: { $0.node.path(to: target) != nil }) {
+            var tree = self
+            if let rest = floating[index].removing(target) {
+                tree.floating[index] = rest
+            } else {
+                tree.floating.remove(at: index)
+            }
+            return tree
+        }
+
         guard let root else { return self }
 
         if root == target {
-            return .init(root: nil, zoomed: nil)
+            return .init(root: nil, zoomed: nil, floating: floating, minimized: minimized)
         }
 
         let newRoot = root.remove(target)
         let newZoomed = (zoomed == target) ? nil : zoomed
 
-        return .init(root: newRoot, zoomed: newZoomed)
+        return .init(root: newRoot, zoomed: newZoomed, floating: floating, minimized: minimized)
     }
 
-    /// Replace a node in the tree with a new node.
-    func replace(node: Node, with newNode: Node) throws -> Self {
-        guard let root else { throw SplitError.viewNotFound }
-
-        guard let path = root.path(to: node) else {
-            throw SplitError.viewNotFound
+    /// Find a live divider even if its ratio has changed since the last layout.
+    func divider(matching node: Node) -> Node? {
+        func find(in current: Node) -> Node? {
+            guard case .split(let split) = current else { return nil }
+            if current.structuralIdentity == node.structuralIdentity { return current }
+            return find(in: split.left) ?? find(in: split.right)
         }
 
-        let newRoot = try root.replaceNode(at: path, with: newNode)
-        let newZoomed = (zoomed == node) ? newNode : zoomed
+        if let root, let match = find(in: root) { return match }
+        for layer in floating where LocalFloatingPanes.isLocalLayer(layer.id) {
+            if let match = find(in: layer.node) { return match }
+        }
+        return nil
+    }
 
-        return .init(root: newRoot, zoomed: newZoomed)
+    /// Replace a node wherever it lives, preserving its group's geometry and order.
+    func replace(node: Node, with newNode: Node) throws -> Self {
+        if let root, let path = root.path(to: node) {
+            let newRoot = try root.replaceNode(at: path, with: newNode)
+            let newZoomed = (zoomed == node) ? newNode : zoomed
+            return .init(root: newRoot, zoomed: newZoomed, floating: floating, minimized: minimized)
+        }
+
+        var tree = self
+        for (index, layer) in floating.enumerated() where LocalFloatingPanes.isLocalLayer(layer.id) {
+            guard let path = layer.node.path(to: node) else { continue }
+            tree.floating[index].node = try layer.node.replaceNode(at: path, with: newNode)
+            return tree
+        }
+        for (index, entry) in minimized.enumerated() {
+            guard let layer = entry.layer, let path = layer.node.path(to: node) else { continue }
+            tree.minimized[index].layer?.node = try layer.node.replaceNode(at: path, with: newNode)
+            return tree
+        }
+        throw SplitError.viewNotFound
     }
 
     /// Find the next view to focus based on the current focused node and direction.
     func focusTarget(for direction: FocusDirection, from currentNode: Node) -> ViewType? {
-        guard let root else { return nil }
-
         switch direction {
         case .previous:
-            let allLeaves = root.leaves()
+            // The layout's panes, then each floating group's.
+            let allLeaves = shownLeaves
             let currentView = currentNode.leftmostLeaf()
             guard let currentIndex = allLeaves.firstIndex(where: { $0 === currentView }) else {
                 return nil
@@ -197,7 +339,7 @@ extension SplitTree {
             return allLeaves[index]
 
         case .next:
-            let allLeaves = root.leaves()
+            let allLeaves = shownLeaves
             let currentView = currentNode.rightmostLeaf()
             guard let currentIndex = allLeaves.firstIndex(where: { $0 === currentView }) else {
                 return nil
@@ -206,27 +348,14 @@ extension SplitTree {
             return allLeaves[index]
 
         case .spatial(let spatialDirection):
-            let spatial = root.spatial()
-            let nodes = spatial.slots(in: spatialDirection, from: currentNode)
-
-            if nodes.isEmpty {
-                return nil
+            // Directions follow the layout, or the card a floating pane is in;
+            // they never cross between the two.
+            let containers = (root.map { [$0] } ?? []) + floating.map(\.node)
+            for container in containers {
+                guard let path = container.path(to: currentNode) else { continue }
+                return container.neighbor(of: path, toward: spatialDirection)
             }
-
-            let bestNode = nodes.first(where: {
-                if case .leaf = $0.node { return true } else { return false }
-            }) ?? nodes[0]
-
-            switch bestNode.node {
-            case .leaf(let view):
-                return view
-
-            case .split:
-                return switch spatialDirection {
-                case .up, .left: bestNode.node.leftmostLeaf()
-                case .down, .right: bestNode.node.rightmostLeaf()
-                }
-            }
+            return nil
         }
     }
 
@@ -234,7 +363,7 @@ extension SplitTree {
     func equalize() -> Self {
         guard let root else { return self }
         let newRoot = root.equalize()
-        return .init(root: newRoot, zoomed: zoomed)
+        return .init(root: newRoot, zoomed: zoomed, floating: floating, minimized: minimized)
     }
 
     /// Resize a node in the tree by the given pixel amount.
@@ -275,21 +404,12 @@ extension SplitTree {
             throw SplitError.viewNotFound
         }
 
-        let pixelOffset = Double(pixels)
-        let newRatio: Double
+        let extent = split.direction == .horizontal ? splitSlot.bounds.width : splitSlot.bounds.height
+        guard pixels > 0, extent.isFinite, extent > 0 else { return self }
 
-        switch (split.direction, direction) {
-        case (.horizontal, .left):
-            newRatio = Swift.max(0.1, Swift.min(0.9, split.ratio - (pixelOffset / splitSlot.bounds.width)))
-        case (.horizontal, .right):
-            newRatio = Swift.max(0.1, Swift.min(0.9, split.ratio + (pixelOffset / splitSlot.bounds.width)))
-        case (.vertical, .up):
-            newRatio = Swift.max(0.1, Swift.min(0.9, split.ratio - (pixelOffset / splitSlot.bounds.height)))
-        case (.vertical, .down):
-            newRatio = Swift.max(0.1, Swift.min(0.9, split.ratio + (pixelOffset / splitSlot.bounds.height)))
-        default:
-            throw SplitError.viewNotFound
-        }
+        let offset = Double(pixels) / extent
+        let delta = direction == .left || direction == .up ? -offset : offset
+        let newRatio = Swift.max(0.1, Swift.min(0.9, split.ratio + delta))
 
         let newSplit = Node.Split(
             direction: split.direction,
@@ -299,15 +419,15 @@ extension SplitTree {
         )
 
         let newRoot = try root.replaceNode(at: splitPath, with: .split(newSplit))
-        return .init(root: newRoot, zoomed: nil)
+        return .init(root: newRoot, zoomed: nil, floating: floating, minimized: minimized)
     }
 
     /// Toggle the zoom state of a node.
     func toggleZoom(for node: Node) -> Self {
         if zoomed == node {
-            return .init(root: root, zoomed: nil)
+            return .init(root: root, zoomed: nil, floating: floating, minimized: minimized)
         } else {
-            return .init(root: root, zoomed: node)
+            return .init(root: root, zoomed: node, floating: floating, minimized: minimized)
         }
     }
 }
@@ -410,6 +530,10 @@ extension SplitTree.Node {
             throw SplitTree.SplitError.viewNotFound
         }
 
+        return try replaceNode(at: path, with: SplitTree.Node.leaf(view: at).splitting(with: view, direction: direction))
+    }
+
+    func splitting(with view: ViewType, direction: SplitTree.NewDirection) -> Self {
         let splitDirection: SplitTree.Direction
         let newViewOnLeft: Bool
 
@@ -429,15 +553,12 @@ extension SplitTree.Node {
         }
 
         let newNode: SplitTree.Node = .leaf(view: view)
-        let existingNode: SplitTree.Node = .leaf(view: at)
-        let newSplit: SplitTree.Node = .split(.init(
+        return .split(.init(
             direction: splitDirection,
             ratio: 0.5,
-            left: newViewOnLeft ? newNode : existingNode,
-            right: newViewOnLeft ? existingNode : newNode
+            left: newViewOnLeft ? newNode : self,
+            right: newViewOnLeft ? self : newNode
         ))
-
-        return try replaceNode(at: path, with: newSplit)
     }
 
     /// Replace a node at the given path.
@@ -702,50 +823,67 @@ extension SplitTree.Node {
     }
 }
 
-// MARK: - Spatial Helpers
+// MARK: - Directional Navigation
 
-extension SplitTree.Spatial {
-    /// Returns all slots in the specified direction relative to the reference node.
-    func slots(in direction: Direction, from referenceNode: SplitTree.Node) -> [Slot] {
-        guard let refSlot = slots.first(where: { $0.node == referenceNode }) else { return [] }
+extension SplitTree.Node {
+    /// An extent across the direction of travel, as fractions of a split's.
+    private struct Span {
+        var start = 0.0
+        var length = 1.0
 
-        func distance(from rect1: CGRect, to rect2: CGRect) -> Double {
-            let dx = rect2.minX - rect1.minX
-            let dy = rect2.minY - rect1.minY
-            return sqrt(dx * dx + dy * dy)
-        }
-
-        let result = switch direction {
-        case .left:
-            slots.filter {
-                $0.node != referenceNode && $0.bounds.maxX <= refSlot.bounds.minX
-            }.sorted {
-                distance(from: refSlot.bounds, to: $0.bounds) < distance(from: refSlot.bounds, to: $1.bounds)
-            }
-
-        case .right:
-            slots.filter {
-                $0.node != referenceNode && $0.bounds.minX >= refSlot.bounds.maxX
-            }.sorted {
-                distance(from: refSlot.bounds, to: $0.bounds) < distance(from: refSlot.bounds, to: $1.bounds)
-            }
-
-        case .up:
-            slots.filter {
-                $0.node != referenceNode && $0.bounds.maxY <= refSlot.bounds.minY
-            }.sorted {
-                distance(from: refSlot.bounds, to: $0.bounds) < distance(from: refSlot.bounds, to: $1.bounds)
-            }
-
-        case .down:
-            slots.filter {
-                $0.node != referenceNode && $0.bounds.minY >= refSlot.bounds.maxY
-            }.sorted {
-                distance(from: refSlot.bounds, to: $0.bounds) < distance(from: refSlot.bounds, to: $1.bounds)
+        func part(_ side: SplitTree.Path.Component, ratio: Double) -> Span {
+            switch side {
+            case .left: Span(start: start, length: length * ratio)
+            case .right: Span(start: start + length * ratio, length: length * (1 - ratio))
             }
         }
 
-        return result
+        func overlap(with other: Span) -> Double {
+            Swift.min(start + length, other.start + other.length) - Swift.max(start, other.start)
+        }
+    }
+
+    /// The pane next to the node at `path`: across the nearest split it can
+    /// leave in `direction`, the one sharing the most of its edge. The tree
+    /// says which panes touch, so no rounded edges are compared for that.
+    func neighbor(of path: SplitTree.Path, toward direction: SplitTree.Spatial.Direction) -> ViewType? {
+        let axis: SplitTree.Direction = direction == .left || direction == .right ? .horizontal : .vertical
+        let near: SplitTree.Path.Component = direction == .right || direction == .down ? .left : .right
+        var node = self
+        var span = Span()
+        var across: SplitTree.Node?
+        for side in path.path {
+            guard case .split(let split) = node else { return nil }
+            if split.direction != axis {
+                span = span.part(side, ratio: split.ratio)
+            } else if side == near {
+                across = near == .left ? split.right : split.left
+                span = Span()
+            }
+            node = side == .left ? split.left : split.right
+        }
+        var best: (view: ViewType, shared: Double)?
+        for (view, extent) in across?.leaves(along: axis, at: near, in: Span()) ?? [] {
+            let shared = extent.overlap(with: span)
+            // Equal shares can differ by rounding; the first of them, the
+            // top or left one, wins.
+            if shared > best.map({ $0.shared + 1e-9 }) ?? 0 { best = (view, shared) }
+        }
+        return best?.view
+    }
+
+    /// The panes along this node's `edge` side on `axis`, first to last.
+    private func leaves(along axis: SplitTree.Direction, at edge: SplitTree.Path.Component,
+                        in span: Span) -> [(ViewType, Span)] {
+        switch self {
+        case .leaf(let view):
+            return [(view, span)]
+        case .split(let split) where split.direction == axis:
+            return (edge == .left ? split.left : split.right).leaves(along: axis, at: edge, in: span)
+        case .split(let split):
+            return split.left.leaves(along: axis, at: edge, in: span.part(.left, ratio: split.ratio))
+                + split.right.leaves(along: axis, at: edge, in: span.part(.right, ratio: split.ratio))
+        }
     }
 }
 
@@ -753,7 +891,15 @@ extension SplitTree.Spatial {
 
 extension SplitTree: Sequence {
     func makeIterator() -> [ViewType].Iterator {
-        return root?.leaves().makeIterator() ?? [].makeIterator()
+        allLeaves.makeIterator()
+    }
+
+    /// The layout's leaves, then each floating group's, then the panes of
+    /// minimized local groups, which still run.
+    private var allLeaves: [ViewType] {
+        let tiled = root?.leaves() ?? []
+        guard !floating.isEmpty || !minimized.isEmpty else { return tiled }
+        return tiled + floating.flatMap { $0.node.leaves() } + hiddenLayers.flatMap { $0.node.leaves() }
     }
 }
 
@@ -762,12 +908,11 @@ extension SplitTree: Collection {
     typealias Element = ViewType
 
     var startIndex: Int { 0 }
-    var endIndex: Int { root?.leaves().count ?? 0 }
+    var endIndex: Int { allLeaves.count }
 
     subscript(position: Int) -> ViewType {
         precondition(position >= 0 && position < endIndex, "Index out of bounds")
-        let leaves = root?.leaves() ?? []
-        return leaves[position]
+        return allLeaves[position]
     }
 
     func index(after i: Int) -> Int {

@@ -151,7 +151,6 @@ final class MoshStateSync {
         self.lastRemoteSize = (width: initialWidth, height: initialHeight)
         self.connectingNotification = "No packets from server on UDP port \(transport.port)."
 
-        // Match reference client defaults
         sender.setMinimumTransmitGap(ProtocolTiming.defaultMinimumTransmitGapMs)
 
         // Set up transport delegate synchronously to avoid race conditions
@@ -181,7 +180,6 @@ final class MoshStateSync {
         // Without this, our first packet would have ackNum=0, confusing the server
         sender.updatePeerStateVersion(resumeState.lastReceivedStateNum)
 
-        // Match reference client defaults
         sender.setMinimumTransmitGap(ProtocolTiming.defaultMinimumTransmitGapMs)
 
         // On resume, suppress send loop repaints until we receive actual server data.
@@ -205,9 +203,9 @@ final class MoshStateSync {
         )
     }
 
-    /// Returns true when the roam banner should be visible
-    func isNetworkBannerVisible() -> Bool {
-        overlays.getNotificationEngine().isBannerVisible()
+    /// Whether the server has been silent long enough to act on it.
+    func isContactLost() -> Bool {
+        overlays.getNotificationEngine().isContactLost()
     }
 
     /// Returns the current banner state for SwiftUI overlay, or nil if banner should not be visible
@@ -374,7 +372,7 @@ final class MoshStateSync {
 
         let isPaste = data.count > 100
         if isPaste {
-            prediction.reset()
+            prediction.noteUnmodeledInput()
         }
 
         for byte in data {
@@ -403,7 +401,8 @@ final class MoshStateSync {
     func sendResize(width: UInt32, height: UInt32, requestRepaint: Bool = true, wakeSender: Bool = true) async throws {
         guard isRunning, !sender.getShutdownInProgress() else { return }
 
-        sender.getCurrentState().append(resize: Int(width), height: Int(height))
+        let size = HostMessage.clampedResize(width: width, height: height)
+        sender.getCurrentState().append(resize: Int(size.width), height: Int(size.height))
         overlays.getPredictionEngine().reset()
         if requestRepaint {
             repaintRequested = true
@@ -498,6 +497,7 @@ final class MoshStateSync {
             delegate?.stateSync(self, didReceiveResize: UInt32(lastRemoteSize.width), height: UInt32(lastRemoteSize.height))
         }
 
+        overlays.getPredictionEngine().setUnderline(SettingsStore.shared.value(Settings.Connections.typingPredictionUnderline))
         overlays.apply(remoteFb)
         let diff = display.renderDelta(initialized: !repaintRequested, last: localFramebuffer, f: remoteFb)
         emitOutput(diff)
@@ -688,7 +688,7 @@ final class MoshStateSync {
     /// Whether a hole-punch is currently in-flight (delegate approved and awaiting response)
     private var holePunchInFlight = false
 
-    /// Timeout threshold for triggering mid-session hole-punch (faster than serverLate's 6.5s)
+    /// Timeout threshold for triggering mid-session hole-punch (faster than isContactLost's 6.5s)
     private static let midSessionPunchThreshold: UInt64 = 2000  // 2 seconds
 
     /// Last time we attempted a hole-punch request (initial or mid-session)
@@ -717,8 +717,8 @@ final class MoshStateSync {
 
                 if canPunch {
                     lastPunchTime = now
-                    // Only attempt when the banner is visible
-                    if overlays.getNotificationEngine().isBannerVisible(),
+                    // Only attempt once contact counts as lost
+                    if overlays.getNotificationEngine().isContactLost(),
                        delegate?.stateSyncNeedsHolePunch(self) == true {
                         holePunchInFlight = true
                         overlays.getNotificationEngine().setHolePunchInProgress(true)
@@ -733,7 +733,7 @@ final class MoshStateSync {
             let serverUnresponsive = timeSinceLastResponse > Self.midSessionPunchThreshold
             let canPunch = (now - lastPunchTime) > Self.punchInterval
 
-            if serverUnresponsive && canPunch && overlays.getNotificationEngine().isBannerVisible() {
+            if serverUnresponsive && canPunch && overlays.getNotificationEngine().isContactLost() {
                 lastPunchTime = now
 
                 // Ask delegate if hole-punch should be attempted
@@ -803,6 +803,7 @@ final class MoshStateSync {
             overlays.getNotificationEngine().serverHeard(receiver.getLatestRemoteTimestamp())
             overlays.getNotificationEngine().serverAcked(sender.getSentStateAckedTimestamp())
             overlays.getPredictionEngine().setLocalFrameAcked(sender.getSentStateAcked())
+            overlays.getPredictionEngine().setLocalFrameReceived(sender.getHighestPeerAcknowledgment())
             // Update sendInterval cache IMMEDIATELY from RTT (not async)
             // This ensures prediction engine sees current value, not stale cache
             sender.updateTransmitInterval(fromRTT: estimatedRTT)

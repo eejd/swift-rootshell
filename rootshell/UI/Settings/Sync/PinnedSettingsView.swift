@@ -68,6 +68,7 @@ struct PinnedSettingsView: View {
                     ForEach(file) { def in
                         NavigationLink {
                             ConfigFileSettingsView()
+                                .settingsCloseItem()
                         } label: {
                             HStack(spacing: 12) {
                                 SettingsIcon(systemName: "doc.text")
@@ -130,7 +131,7 @@ struct PinnedSettingsView: View {
         .toolbar {
             if !pinnedByGroup.isEmpty {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Menu {
+                    MenuWithIcons {
                         Button {
                             for def in coordinator.pinnedDefinitions() where coordinator.pinState(for: def.name) != .configFile {
                                 coordinator.setPinned(def.name, false, resolution: .adoptCloud)

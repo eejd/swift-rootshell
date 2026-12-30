@@ -1,24 +1,155 @@
 import Foundation
 import CoreGraphics
 
+/// Shared drawer gesture geometry for both keyboard implementations.
+nonisolated struct KeyboardToolbarDrawerDrag {
+    let initialCount: Int
+    let origin: CGPoint
+    let buttonFrame: CGRect
+    let rowHeight: CGFloat
+    private(set) var isDragging = false
+    private(set) var isQuickSelection = false
+
+    mutating func update(at location: CGPoint) -> Int? {
+        if abs(location.x - origin.x) >= buttonFrame.width { isQuickSelection = true }
+        guard isDragging || isQuickSelection || location.y < buttonFrame.minY
+            || location.y > buttonFrame.maxY else { return nil }
+        isDragging = true
+        let height = max(rowHeight, 1)
+        if location.y < buttonFrame.minY {
+            return initialCount + Int(ceil((buttonFrame.minY - location.y) / height))
+        }
+        if location.y > buttonFrame.maxY {
+            return max(0, initialCount - Int(ceil((location.y - buttonFrame.maxY) / height)))
+        }
+        return initialCount
+    }
+}
+
 /// One partition for the system toolbar and the touch keyboard. Runtime buttons
 /// reserve main-row slots without changing the user's saved configuration.
 nonisolated enum KeyboardToolbarOverflow {
-    static func layout<Slot: Equatable>(main: [Slot], drawers: [[Slot]], capacity: Int,
+    /// The main row's capacity under a minimum key width. `usual` is what
+    /// fits at the toolbar's own key width and `widened` at the minimum. The
+    /// minimum gives way to the pinned keys: they, the drawer toggle and one
+    /// key between them keep their room whenever the row has it.
+    static func capacity(usual: Int, widened: Int, pinned: Int, reservedSlots: Int = 0,
+                         drawerToggle: Bool, scrolls: Bool = false) -> Int {
+        let needed = pinned + max(0, reservedSlots) + (drawerToggle ? 1 : 0)
+            + (scrolls ? scrollingMiddleSlots : 1)
+        return max(1, min(usual, max(widened, needed)))
+    }
+
+    /// The fewest keys a scrolling middle shows. With two on screen there is
+    /// always one a drag can start on, whatever the other does with drags.
+    static let scrollingMiddleSlots = 2
+
+    /// Keys `keyWidth` wide, `spacing` apart, that a row `width` wide holds.
+    static func keysFitting(width: CGFloat, keyWidth: CGFloat, spacing: CGFloat) -> Int {
+        let step = keyWidth + spacing
+        guard step > 0 else { return 0 }
+        return max(1, Int((width + spacing) / step))
+    }
+
+    /// The narrowest row that draws `keys` keys at `keyWidth` and that
+    /// `keysFitting` counts in full at `countedKeyWidth`.
+    static func fittedWidth(keys: Int, keyWidth: CGFloat, countedKeyWidth: CGFloat, spacing: CGFloat) -> CGFloat {
+        guard keys > 0 else { return 0 }
+        let count = CGFloat(keys)
+        let drawn = count * keyWidth + (count - 1) * spacing
+        let counted = count * (countedKeyWidth + spacing) - spacing
+        // A hair over, so the count's floor never lands just short of the last key.
+        return max(drawn, counted) + 0.5
+    }
+
+    /// `leading` and `trailing` are pinned: they take their slots first and
+    /// `main` fills what is left. Pinned keys give way only once `main` is
+    /// empty, from the end nearest the middle.
+    static func layout<Slot: Equatable>(leading: [Slot] = [], main: [Slot], trailing: [Slot] = [],
+                                       drawers: [[Slot]], capacity: Int,
                                        reservedSlots: Int = 0, drawerToggle: Slot,
                                        keepsDrawerToggleVisible: Bool) -> (main: [Slot], drawers: [[Slot]]) {
         let available = max(1, capacity - max(0, reservedSlots))
-        var visible = Array(main.prefix(available))
-        var overflow = Array(main.dropFirst(available))
+        var lead = Array(leading.prefix(available))
+        var trail = Array(trailing.suffix(available - lead.count))
+        var leadOverflow = Array(leading.dropFirst(lead.count))
+        var trailOverflow = Array(trailing.dropLast(trail.count))
+        let room = available - lead.count - trail.count
+        var visible = Array(main.prefix(room))
+        var overflow = Array(main.dropFirst(room))
         var rows = drawers.isEmpty ? [[]] : drawers
-        let hasContent = (overflow + rows.flatMap { $0 }).contains { $0 != drawerToggle }
-        if hasContent, keepsDrawerToggleVisible, !visible.contains(drawerToggle) {
-            if visible.count == available { overflow.insert(visible.removeLast(), at: 0) }
+        let hasContent = (leadOverflow + overflow + trailOverflow + rows.flatMap { $0 }).contains { $0 != drawerToggle }
+        if hasContent, keepsDrawerToggleVisible, !(lead + visible + trail).contains(drawerToggle) {
+            if lead.count + visible.count + trail.count == available {
+                if !visible.isEmpty {
+                    overflow.insert(visible.removeLast(), at: 0)
+                } else if !trail.isEmpty {
+                    trailOverflow.append(trail.removeFirst())
+                } else if !lead.isEmpty {
+                    leadOverflow.insert(lead.removeLast(), at: 0)
+                }
+            }
             visible.append(drawerToggle)
         }
-        rows[0] = overflow + rows[0]
+        rows[0] = leadOverflow + overflow + trailOverflow + rows[0]
         rows = rows.map { $0.filter { $0 != drawerToggle } }
-        return (visible, rows)
+        return (lead + visible + trail, rows)
+    }
+
+    /// A main row that scrolls: every key stays on the row, with `leading` and
+    /// `trailing` held still and the middle scrolling between them. The drawer
+    /// toggle never scrolls, so it stays reachable. nil when the row fits, or
+    /// when the pinned keys leave too little to scroll in; `layout` handles
+    /// those, and its overflow keeps every key reachable in the drawer.
+    static func scrollingLayout<Slot: Equatable>(
+        leading: [Slot] = [], main: [Slot], trailing: [Slot] = [], drawers: [[Slot]], capacity: Int,
+        reservedSlots: Int = 0, drawerToggle: Slot, keepsDrawerToggleVisible: Bool
+    ) -> (leading: [Slot], middle: [Slot], trailing: [Slot], drawers: [[Slot]])? {
+        let available = max(1, capacity - max(0, reservedSlots))
+        guard leading.count + main.count + trailing.count > available else { return nil }
+        let rows = (drawers.isEmpty ? [[]] : drawers).map { $0.filter { $0 != drawerToggle } }
+        var middle = main
+        var trailing = trailing
+        if !leading.contains(drawerToggle), !trailing.contains(drawerToggle) {
+            let wasPlaced = middle.contains(drawerToggle)
+            middle.removeAll { $0 == drawerToggle }
+            if wasPlaced || (keepsDrawerToggleVisible && rows.contains { !$0.isEmpty }) {
+                trailing.append(drawerToggle)
+            }
+        }
+        let middleSlots = available - leading.count - trailing.count
+        guard !middle.isEmpty, middleSlots >= min(scrollingMiddleSlots, middle.count) else { return nil }
+        return (leading, middle, trailing, rows)
+    }
+}
+
+/// A toolbar row inside a remote screen's bar, with the bar's own buttons over
+/// its trailing end. Floating, the bar fits its keys; docked, or floating with
+/// too little room, keys and buttons share the width there is.
+nonisolated struct ToolbarHostBarGeometry: Equatable {
+    /// Keys the row draws.
+    var keyCount = 0
+    var edgePadding: CGFloat = 0
+    /// The row's width, edge padding in and the bar's buttons out, that keeps every key on it.
+    var fittedRowWidth: CGFloat = 0
+    /// A button's width while the bar fits its keys.
+    var slotWidth: CGFloat = 46
+    /// The narrowest a shared slot gets.
+    var minimumSlotWidth: CGFloat = 30
+
+    func slotWidth(availableWidth: CGFloat, buttons: Int, docked: Bool) -> CGFloat {
+        if !docked, fittedWidth(buttons: buttons) <= availableWidth { return slotWidth }
+        let slots = CGFloat(max(1, keyCount + buttons))
+        let shared = max(minimumSlotWidth, (availableWidth - edgePadding * 2) / slots)
+        return docked ? shared : min(slotWidth, shared)
+    }
+
+    func barWidth(availableWidth: CGFloat, buttons: Int, docked: Bool) -> CGFloat {
+        docked ? availableWidth : min(availableWidth, fittedWidth(buttons: buttons))
+    }
+
+    private func fittedWidth(buttons: Int) -> CGFloat {
+        fittedRowWidth + slotWidth * CGFloat(buttons)
     }
 }
 
@@ -92,6 +223,11 @@ nonisolated enum TerminalTouchKeyboardModel {
 
         var usesBottomSafeArea: Bool { self != .extraLarge }
 
+        /// The front display keeps its own height once set; until then it follows the inner one.
+        static func resolved(inner: Self, front: Self?, isFrontDisplay: Bool) -> Self {
+            isFrontDisplay ? front ?? inner : inner
+        }
+
         /// Positive steps shrink the keyboard. Clamps at both ends.
         func stepped(by offset: Int) -> Self {
             let all = Self.allCases
@@ -145,6 +281,11 @@ nonisolated enum TerminalTouchKeyboardModel {
         value.isFinite ? min(1, max(0, value)) : 0.25
     }
 
+    static let neonBrightnessRange = 0.2...1.0
+    static func neonBrightness(_ value: Double) -> Double {
+        value.isFinite ? min(neonBrightnessRange.upperBound, max(neonBrightnessRange.lowerBound, value)) : 1
+    }
+
     enum Modifier: Int, CaseIterable, Sendable {
         // Matches KeyModifiers without importing UIKit into the model.
         case control = 1, alt = 2, command = 4, shift = 8
@@ -159,6 +300,8 @@ nonisolated enum TerminalTouchKeyboardModel {
 
         var rawValue: Int { oneShot.union(locked).union(held).reduce(0) { $0 | $1.rawValue } }
         func isActive(_ modifier: Modifier) -> Bool { rawValue & modifier.rawValue != 0 }
+        /// A finger is down on a modifier.
+        var isHolding: Bool { !held.isEmpty }
 
         mutating func begin(_ modifier: Modifier) {
             held.insert(modifier)
@@ -183,6 +326,39 @@ nonisolated enum TerminalTouchKeyboardModel {
             }
         }
 
+        /// Toolbar modifier swipes lock once the finger rests this long on the last key.
+        static let sweepHold: TimeInterval = 0.2
+
+        /// Settles one touch that swept `modifiers` in order. Released quickly they
+        /// latch as one-shot, held they lock; either clears if the first was already on.
+        mutating func endSweep(_ modifiers: [Modifier], at time: TimeInterval, holding: Bool, cancelled: Bool = false) {
+            if modifiers.count == 1, !holding { return end(modifiers[0], at: time, cancelled: cancelled) }
+            held.subtract(modifiers)
+            defer { used.subtract(modifiers) }
+            guard !cancelled, let first = modifiers.first, used.isDisjoint(with: modifiers) else { return }
+            let clears = holding ? locked.contains(first) : oneShot.union(locked).contains(first)
+            for modifier in modifiers {
+                oneShot.remove(modifier)
+                locked.remove(modifier)
+                lastTap[modifier] = nil
+                guard !clears else { continue }
+                if holding { locked.insert(modifier) } else { oneShot.insert(modifier) }
+            }
+        }
+
+        /// The modifier a held sweep presses twice on its own: one already locked, held alone.
+        func heldSweepDoublePress(_ modifiers: [Modifier], holding: Bool) -> Modifier? {
+            guard holding, modifiers.count == 1, let first = modifiers.first,
+                  used.isDisjoint(with: modifiers), locked.contains(first) else { return nil }
+            return first
+        }
+
+        /// Whether a held sweep would lock, or nil once a key press made it a chord.
+        func heldSweepLocks(_ modifiers: [Modifier]) -> Bool? {
+            guard let first = modifiers.first, used.isDisjoint(with: modifiers) else { return nil }
+            return !locked.contains(first)
+        }
+
         mutating func consume(_ rawValue: Int? = nil) {
             let consumed = rawValue.map { value in Set(Modifier.allCases.filter { value & $0.rawValue != 0 }) }
                 ?? oneShot.union(held)
@@ -193,6 +369,57 @@ nonisolated enum TerminalTouchKeyboardModel {
 
         mutating func cancelHeld() { held.removeAll(); used.removeAll() }
         mutating func reset() { self = Self() }
+
+        /// A page change rebuilds the typing rows and leaves the toolbar as it
+        /// is. The touches on its modifiers stay down, `fixed` on its caps and
+        /// `scrolling` in its scrolling row, each with whether a key has made
+        /// it a chord. Every other hold ends unlatched: Shift on the typing
+        /// rows, whose key goes. Returns whether that ended the last hold.
+        mutating func keepToolbarHolds<Fixed: Equatable, Scrolling: Equatable>(
+            fixed: [ModifierSweep<Fixed>], scrolling: [ModifierSweep<Scrolling>]
+        ) -> Bool {
+            let wasHolding = isHolding
+            let kept = Set(fixed.flatMap(\.modifiers) + scrolling.flatMap(\.modifiers))
+            held.formIntersection(kept)
+            used.formIntersection(kept)
+            return wasHolding && !isHolding
+        }
+    }
+
+    /// One touch swiping across toolbar modifiers; `Key` identifies a keycap.
+    struct ModifierSweep<Key: Equatable> {
+        private(set) var keys: [Key]
+        private(set) var modifiers: [Modifier]
+        private var hovered: Key?
+        private var entered: TimeInterval
+        /// Set once the finger rests past `sweepHold`; keys joined later lock too.
+        private(set) var held = false
+
+        init(_ key: Key, modifier: Modifier, at time: TimeInterval) {
+            keys = [key]; modifiers = [modifier]; hovered = key; entered = time
+        }
+
+        /// Moves onto `key`, or off every modifier with nil. Entering any key,
+        /// even one crossed before, restarts the hold; returns whether it did.
+        mutating func hover(_ key: Key?, modifier: Modifier?, at time: TimeInterval) -> Bool {
+            defer { hovered = key }
+            guard let key, let modifier, key != hovered else { return false }
+            if !keys.contains(key) { keys.append(key); modifiers.append(modifier) }
+            entered = time
+            return true
+        }
+
+        /// Only time resting on a modifier counts; off every key the hold waits.
+        func holding(at time: TimeInterval) -> Bool {
+            held || (hovered != nil && time - entered >= Modifiers.sweepHold)
+        }
+
+        /// Records the hold when due; returns whether this call did.
+        mutating func commitHold(at time: TimeInterval) -> Bool {
+            guard !held, holding(at: time) else { return false }
+            held = true
+            return true
+        }
     }
 
     /// One store per window. Reference values let placement and keyboard-choice
@@ -233,6 +460,9 @@ nonisolated enum TerminalTouchKeyboardModel {
     struct PresentationState {
         var modifiers = Modifiers()
         var page = Page.letters
+        /// The layout the layout key chose here; nil shows the default one.
+        /// Settings holds the default and the enabled layouts, never this.
+        var layout: Layout?
         var preset = Preset.shell
         var toolPage = ToolPage.typing
         var toolbarDrawer = ToolbarDrawerState.closed
@@ -249,7 +479,7 @@ nonisolated enum TerminalTouchKeyboardModel {
     enum Page: CaseIterable { case letters, numbers, symbols }
     enum Action: Hashable {
         case text(String), key(String), modifier(Modifier)
-        case page, switchKeyboard, drawer, dismiss, joystick, compose, paste, tabs
+        case page, switchKeyboard, nextLayout, drawer, dismiss, joystick, compose, paste, tabs
         case toolbar(String), custom(UUID)
     }
 
@@ -259,12 +489,26 @@ nonisolated enum TerminalTouchKeyboardModel {
         var symbol: String? = nil
         var weight: Double = 1
         var accessibility: String? = nil
+        /// A toolbar key's glyph color, as hex. Part of the key, so a new
+        /// color rebuilds the caps like any other toolbar change.
+        var glyphColor: String? = nil
 
         var isText: Bool { if case .text = action { return true }; return false }
+        var returnsToLetters: Bool {
+            switch action {
+            case .text(" "), .text("'"), .key("\r"): true
+            default: false
+            }
+        }
         var letter: String? {
-            guard case .text(let text) = action, text.count == 1,
-                  text.first?.isASCII == true, text.first?.isLetter == true else { return nil }
+            guard case .text(let text) = action, text.count == 1, text.first?.isLetter == true else { return nil }
             return text.lowercased()
+        }
+        /// F and J carry the homing ridges, or the letters a layout puts in their place.
+        var isHomeKey: Bool {
+            guard case .text(let text) = action else { return false }
+            let key = PositionalKeyMap.latinKey(for: text) ?? text
+            return key == "f" || key == "j"
         }
     }
 
@@ -421,7 +665,8 @@ nonisolated enum TerminalTouchKeyboardModel {
     }
 
     struct PredictionSnapshot: Equatable {
-        let prefix: String
+        /// The word being typed, in the case it was typed: lowercasing is the layout's.
+        let token: String
         let revision: UInt64
     }
 
@@ -432,9 +677,11 @@ nonisolated enum TerminalTouchKeyboardModel {
 
         var snapshot: PredictionSnapshot? {
             let token = String(text.reversed().prefix { !$0.isWhitespace }.reversed())
-            guard (1...32).contains(token.count), token.allSatisfy({ $0.isASCII && $0.isLetter }),
-                  token.dropFirst().allSatisfy({ $0.isLowercase }) else { return nil }
-            return PredictionSnapshot(prefix: token.lowercased(), revision: revision)
+            // A plain word in any script; the layout decides whether it is one of its own.
+            // Not "all lowercase": the Ukrainian apostrophe is a letter without case.
+            guard (1...32).contains(token.count), token.allSatisfy(\.isLetter),
+                  !token.dropFirst().contains(where: \.isUppercase) else { return nil }
+            return PredictionSnapshot(token: token, revision: revision)
         }
 
         mutating func append(_ value: String) {
@@ -459,21 +706,35 @@ nonisolated enum TerminalTouchKeyboardModel {
         }
     }
 
+    /// A system dictionary Letter Prediction reads, as far as it was found to work.
+    struct PredictionDictionary: Equatable {
+        let language: String
+        /// False where the checker passes any string, so it cannot tell a finished word.
+        let spells: Bool
+    }
+
     struct LetterPrior {
         private var weights: [String: Double] = [:]
         var isEmpty: Bool { weights.isEmpty }
 
-        init(prefix: String, completions: [String], isCompleteWord: Bool = false) {
+        init(prefix: String, completions: [String], isCompleteWord: Bool = false, layout: Layout = .us) {
             if isCompleteWord { weights[" "] = 1 }
             var seen = Set<String>()
-            let matching = completions.map { $0.lowercased() }.filter {
-                $0.hasPrefix(prefix) && $0.count > prefix.count && $0.allSatisfy { $0.isASCII && $0.isLetter }
-                    && seen.insert($0).inserted
+            let matching = completions.compactMap(layout.predictionWord).filter {
+                $0.hasPrefix(prefix) && $0.count > prefix.count && seen.insert($0).inserted
             }.prefix(32)
             for (rank, word) in matching.enumerated() {
-                let letter = String(word[word.index(word.startIndex, offsetBy: prefix.count)])
-                weights[letter, default: 0] += 1 / Double(rank + 1)
+                // A letter held on another key is a touch on that key.
+                let key = layout.predictionKey(for: word[word.index(word.startIndex, offsetBy: prefix.count)])
+                weights[key, default: 0] += 1 / Double(rank + 1)
             }
+        }
+
+        /// One prefix read in several dictionaries: each ranks its own words,
+        /// and a word finished in any of them is finished.
+        init(merging priors: [LetterPrior]) {
+            for prior in priors { weights.merge(prior.weights, uniquingKeysWith: +) }
+            if let space = weights[" "] { weights[" "] = min(1, space) }
         }
 
         func weight(for letter: String) -> Double { 0.1 + (weights[letter] ?? 0) }
@@ -533,6 +794,66 @@ nonisolated enum TerminalTouchKeyboardModel {
     /// The vertical counterpart of `pageSwipe`: down shrinks (+1), up grows (-1).
     static func heightSwipe(translation: CGPoint, duration: TimeInterval) -> Int? {
         pageSwipe(translation: CGPoint(x: translation.y, y: translation.x), duration: duration).map { -$0 }
+    }
+
+    /// The arrow a joystick drag points at; nil inside the dead zone.
+    static func joystickArrow(dx: Double, dy: Double) -> String? {
+        guard hypot(dx, dy) >= 18 else { return nil }
+        return abs(dx) > abs(dy) ? (dx > 0 ? "\u{1b}[C" : "\u{1b}[D") : (dy > 0 ? "\u{1b}[B" : "\u{1b}[A")
+    }
+
+    static func cursorSpeed(_ value: Double) -> Double {
+        value.isFinite ? min(3, max(0.5, value)) : 1
+    }
+
+    /// Turns a Space-hold drag into arrow keys. Slow drags move one cell per
+    /// `step`; faster ones accelerate. Travel short of a step carries over,
+    /// and arrows on one axis discard drift on the other.
+    struct CursorDrag {
+        static let step = CGSize(width: 12, height: 18)
+        static let maxArrowsPerMove = 64
+
+        let speedScale: Double
+        private var last: CGPoint
+        private var lastTime: TimeInterval
+        private var speed: Double = 0
+        private var pending = CGVector.zero
+
+        init(at point: CGPoint, time: TimeInterval, speedScale: Double) {
+            last = point; lastTime = time; self.speedScale = speedScale
+        }
+
+        /// 1x up to 250 pt/s, rising to 4.5x by about 1800 pt/s.
+        static func gain(speed: Double) -> Double {
+            min(4.5, max(1, 1 + (speed - 250) / 450))
+        }
+
+        mutating func move(to point: CGPoint, at time: TimeInterval) -> (arrow: String, count: Int)? {
+            let dx = point.x - last.x, dy = point.y - last.y
+            let dt = max(time - lastTime, 1.0 / 240)
+            last = point; lastTime = time
+            // ~50 ms smoothing keeps one jittery sample from spiking the gain.
+            speed += (hypot(dx, dy) / dt - speed) * min(1, dt / 0.05)
+            let gain = Self.gain(speed: speed) * speedScale
+            // Reversing drops the carried remainder so the first arrow back is one step away.
+            if dx * pending.dx < 0 { pending.dx = 0 }
+            if dy * pending.dy < 0 { pending.dy = 0 }
+            pending.dx += dx * gain / Self.step.width
+            pending.dy += dy * gain / Self.step.height
+            let horizontal = abs(pending.dx) >= abs(pending.dy)
+            let value = horizontal ? pending.dx : pending.dy
+            // The tolerance keeps twelve 1/12 steps from summing just short of one.
+            let count = Int(abs(value) + 1e-9)
+            guard count > 0 else { return nil }
+            let taken = value < 0 ? -Double(count) : Double(count)
+            if horizontal {
+                pending.dx -= taken; pending.dy = 0
+            } else {
+                pending.dy -= taken; pending.dx = 0
+            }
+            let arrow = horizontal ? (value > 0 ? "\u{1b}[C" : "\u{1b}[D") : (value > 0 ? "\u{1b}[B" : "\u{1b}[A")
+            return (arrow, min(count, Self.maxArrowsPerMove))
+        }
     }
 
     /// A letter this recent means the user is mid-word (LatinIME's 350ms).
@@ -629,12 +950,40 @@ nonisolated enum TerminalTouchKeyboardModel {
         }
     }
 
+    /// Keys the keyboard's own toolbar row holds at a width. A wider
+    /// `minimumKeyWidth` than the row's own 40 points fits fewer.
+    static func toolbarCapacity(width: CGFloat, minimumKeyWidth: Double = 0) -> Int {
+        max(1, Int(max(0, width - 10) / max(40, minimumKeyWidth)))
+    }
+
+    /// The row's capacity for a layout: its minimum key width, less whatever
+    /// the pinned keys need back. A pinned drawer toggle counts as pinned.
+    static func toolbarCapacity(width: CGFloat, minimumKeyWidth: Double, pinned: Int, drawerToggle: Bool,
+                                scrolls: Bool = false) -> Int {
+        KeyboardToolbarOverflow.capacity(
+            usual: toolbarCapacity(width: width),
+            widened: toolbarCapacity(width: width, minimumKeyWidth: minimumKeyWidth),
+            pinned: pinned, drawerToggle: drawerToggle, scrolls: scrolls)
+    }
+
+    /// Where a scrolling row comes to rest: on a whole key, and a key onward
+    /// in the direction of a flick, so a short drag never springs back.
+    static func snappedScrollOffset(target: Double, velocity: Double, unit: Double, furthest: Double) -> Double {
+        guard unit > 0 else { return min(max(0, target), max(0, furthest)) }
+        let keys = target / unit
+        let whole = velocity > 0 ? (keys - 0.1).rounded(.up) : velocity < 0 ? (keys + 0.1).rounded(.down) : keys.rounded()
+        return min(max(0, furthest), max(0, whole * unit))
+    }
+
     /// Keep configured rows intact. Main-row overflow joins the first drawer,
     /// including a button displaced to keep the drawer toggle reachable.
-    static func toolbarKeys(main: [Key], drawers: [[Key]], width: CGFloat,
+    static func toolbarKeys(leading: [Key] = [], main: [Key], trailing: [Key] = [], drawers: [[Key]], width: CGFloat,
+                            minimumKeyWidth: Double = 0,
                             drawerToggle: Key? = nil) -> (main: [Key], drawers: [[Key]]) {
-        KeyboardToolbarOverflow.layout(main: main, drawers: drawers,
-            capacity: max(1, Int(max(0, width - 10) / 40)),
+        KeyboardToolbarOverflow.layout(leading: leading, main: main, trailing: trailing, drawers: drawers,
+            capacity: toolbarCapacity(width: width, minimumKeyWidth: minimumKeyWidth,
+                                      pinned: leading.count + trailing.count,
+                                      drawerToggle: drawerToggle.map { !(leading + trailing).contains($0) } ?? false),
             drawerToggle: drawerToggle ?? Key(title: "…", action: .drawer),
             keepsDrawerToggleVisible: drawerToggle != nil)
     }
@@ -668,14 +1017,20 @@ nonisolated enum TerminalTouchKeyboardModel {
 
     /// Paired neutral colors remain legible through keyboard-window trait changes.
     /// Both cap and ink must resolve from the same appearance, including Shift.
-    static func keyColors(dark: Bool, character: Bool, pressed: Bool, selected: Bool) -> (background: Double, ink: Double) {
+    static func keyColors(dark: Bool, pressed: Bool, selected: Bool) -> (background: Double, ink: Double) {
         if selected { return dark ? (0.96, 0.08) : (0.12, 1.0) }
-        // Native dark keyboards use the same muted fill for letters and utilities.
+        // Native keyboards use one fill for letters and utilities in both appearances.
         if dark { return (pressed ? 0.36 : 0.27, 1.0) }
-        return (pressed ? 0.75 : (character ? 1.0 : 0.79), 0.08)
+        return (pressed ? 0.75 : 1.0, 0.08)
     }
 
-    static func rows(page: Page) -> [[Key]] {
+    /// A detached card moves the Apple Keyboard key to its footer, as Apple's
+    /// floating keyboard does with its globe, so the row matches Apple's widths.
+    /// `layoutKey` adds the key that steps through the enabled layouts, beside
+    /// the page key, where Apple's keyboards have their globe. It is on every
+    /// page, so Space stays where it is, and takes its width from Space; on a
+    /// detached card it goes to the footer too.
+    static func rows(page: Page, floating: Bool = false, layout: Layout = .us, layoutKey: Bool = false) -> [[Key]] {
         func text(_ string: String) -> [Key] { string.map { Key(title: String($0), action: .text(String($0))) } }
         let shift = Key(title: "Shift", action: .modifier(.shift), symbol: "shift", weight: 1.5)
         let delete = Key(title: "Delete", action: .key("\u{7f}"), symbol: "delete.left", weight: 1.5)
@@ -684,9 +1039,13 @@ nonisolated enum TerminalTouchKeyboardModel {
         let third: [Key]
         switch page {
         case .letters:
-            first = text("qwertyuiop")
-            second = text("asdfghjkl")
-            third = [shift] + text("zxcvbnm") + [delete]
+            let letters = layout.letterRows
+            // Shift and Delete fill the third row out to the widest row.
+            let edge = (Double(letters.map(\.count).max() ?? 10) - Double(letters[2].count)) / 2
+            func edged(_ key: Key) -> Key { var key = key; key.weight = edge; return key }
+            first = text(letters[0])
+            second = text(letters[1])
+            third = [edged(shift)] + text(letters[2]) + [edged(delete)]
         case .numbers:
             first = text("1234567890")
             second = text("-/:;()$&@\"")
@@ -696,12 +1055,28 @@ nonisolated enum TerminalTouchKeyboardModel {
             second = text("_\\|~<>€£¥•")
             third = [Key(title: "123", action: .page, weight: 1.5)] + text(".,?!'`;") + [delete]
         }
+        let layoutKeyWidth = layoutKey && !floating ? layoutKeyWeight : 0
+        let layoutKeys = layoutKey
+            ? [Key(title: "Next Layout", action: .nextLayout, symbol: "globe", weight: layoutKeyWidth)] : []
         return [first, second, third, [
-            Key(title: page == .letters ? "123" : "ABC", action: .page, weight: 1.25),
-            Key(title: "Apple Keyboard", action: .switchKeyboard, symbol: "keyboard", weight: 1.15),
-            Key(title: "space", action: .text(" "), weight: 5.8, accessibility: "Space. Hold and drag to move the terminal cursor."),
-            Key(title: "return", action: .key("\r"), symbol: "return", weight: 1.8)
+            Key(title: page == .letters ? "123" : layout.lettersKeyTitle, action: .page, weight: floating ? 2.5 : 1.25)
+        ] + layoutKeys + [
+            Key(title: "Apple Keyboard", action: .switchKeyboard, symbol: "keyboard", weight: floating ? 0 : 1.15),
+            Key(title: "space", action: .text(" "), weight: (floating ? 5 : 5.8) - layoutKeyWidth, accessibility: "Space. Hold and drag to move the terminal cursor."),
+            Key(title: "return", action: .key("\r"), symbol: "return", weight: floating ? 2.5 : 1.8)
         ]]
+    }
+
+    /// With the keys on either side of it, this leaves a split bottom row no
+    /// wider than the US typing rows.
+    static let layoutKeyWeight = 1.1
+
+    /// Letter units across the widest of the three typing rows.
+    static func columns(_ rows: [[Key]]) -> Double { rows.prefix(3).map(weight).max() ?? 10 }
+
+    /// Centers a shorter typing row so every letter key keeps one width.
+    static func rowInset(weight: Double, columns: Double, width: Double) -> Double {
+        2 + max(0, columns - weight) / 2 * width / max(1, columns)
     }
 
     /// Full cells are hit targets; the visual caps are inset inside them.
@@ -714,13 +1089,180 @@ nonisolated enum TerminalTouchKeyboardModel {
         }
     }
 
+    /// The character preview over a phone's portrait keys; its legends are sized for this height.
+    static let phonePreviewSize = CGSize(width: 52, height: 55)
+
+    /// Wider keys (landscape, iPad, Duo's inner display) get a preview that
+    /// overhangs them as far as a phone's does, and a little more height.
+    static func previewSize(key: CGSize) -> CGSize {
+        let width = max(phonePreviewSize.width, (key.width + 12).rounded())
+        let rise = min(10, (width - phonePreviewSize.width) / 4)
+        return CGSize(width: width, height: max(phonePreviewSize.height, (key.height + rise).rounded()))
+    }
+
+    /// Space the toolbar leaves between a pinned section and the keys beside it.
+    static let toolbarSectionGap: Double = 14
+
+    /// `frames` with the pinned sections standing apart: the first `leading`
+    /// keys and the last `trailing` keys each keep a gap from the middle. Every
+    /// key still gets one unit per weight.
+    static func sectionedFrames(keys: [Key], leading: Int, trailing: Int, width: Double, y: Double,
+                                height: Double, inset: Double = 0) -> [CGRect] {
+        let leading = min(max(0, leading), keys.count)
+        let trailing = min(max(0, trailing), keys.count - leading)
+        let middle = keys.count - leading - trailing
+        let sections = [leading, middle, trailing].filter { $0 > 0 }.count
+        let gaps = Double(max(0, sections - 1)) * toolbarSectionGap
+        return frames(keys: keys, width: width - gaps, y: y, height: height, inset: inset).enumerated().map { index, frame in
+            // A key moves over by one gap for each section with keys before its own.
+            var sectionsBefore = 0
+            if index >= leading, leading > 0 { sectionsBefore += 1 }
+            if index >= leading + middle, middle > 0 { sectionsBefore += 1 }
+            return frame.offsetBy(dx: Double(sectionsBefore) * toolbarSectionGap, dy: 0)
+        }
+    }
+
+    static let fixedHeightMinimumRowHeight = 30.0
+
     /// UIKit can fix a docked keyboard's height (iPhone Duo's laptop pose).
     /// Rows grow to fill it up to a comfortable size; the remainder goes above
     /// the toolbar so the keys stay on the bottom edge.
     static func fixedHeightLayout(height: Double, chrome: Double, rowCount: Int) -> (rowHeight: Double, top: Double) {
         guard rowCount > 0 else { return (0, max(0, height - chrome)) }
-        let rowHeight = min(80, max(30, (height - chrome) / Double(rowCount)))
+        let rowHeight = min(80, max(fixedHeightMinimumRowHeight, (height - chrome) / Double(rowCount)))
         return (rowHeight, max(0, height - chrome - rowHeight * Double(rowCount)))
+    }
+
+    /// One typing row divided around the half-open Duo's vertical fold.
+    struct SplitRow: Equatable {
+        var left: [Key]
+        var right: [Key]
+    }
+
+    struct SplitMetrics: Equatable {
+        let unit: Double
+        let halfWidth: Double
+        let leftMinX: Double
+        let rightMinX: Double
+    }
+
+    private static func weight(_ keys: [Key]) -> Double { keys.reduce(0) { $0 + $1.weight } }
+
+    /// Mirrors the system's split keyboard: an odd run of text keys repeats its
+    /// middle key in both halves (G, V), and Space appears in each half, widened
+    /// to match the widest row.
+    static func splitRows(_ rows: [[Key]]) -> [SplitRow] {
+        let space = Action.text(" ")
+        let split = rows.map { row -> SplitRow in
+            if let index = row.firstIndex(where: { $0.action == space }) {
+                return SplitRow(left: Array(row[...index]), right: Array(row[index...]))
+            }
+            let leading = Array(row.prefix { !$0.isText })
+            let rest = row.dropFirst(leading.count)
+            let trailing = Array(rest.reversed().prefix { !$0.isText }.reversed())
+            let text = Array(rest.dropLast(trailing.count))
+            let half = text.count / 2
+            let left = text.count.isMultiple(of: 2) ? text[..<half] : text[...half]
+            return SplitRow(left: leading + left, right: Array(text[half...]) + trailing)
+        }
+        let widest = split.filter { !$0.left.contains { $0.action == space } }
+            .flatMap { [weight($0.left), weight($0.right)] }.max() ?? 0
+        func widened(_ keys: [Key]) -> [Key] {
+            guard let index = keys.firstIndex(where: { $0.action == space }) else { return keys }
+            var keys = keys
+            keys[index].weight = max(2, widest - (weight(keys) - keys[index].weight))
+            return keys
+        }
+        return split.map { SplitRow(left: widened($0.left), right: widened($0.right)) }
+    }
+
+    static let splitEdgeInset = 2.0
+    static let splitFoldClearance = 12.0
+
+    /// As the system keyboard does, each half is centered in its side of the
+    /// fold, or with `hugsEdges` (iPad) sits at the screen edge under a thumb.
+    /// One key unit is capped near the system's size. nil when either side is
+    /// too narrow for usable keys.
+    static func splitMetrics(_ rows: [SplitRow], width: Double, fold: ClosedRange<Double>,
+                             hugsEdges: Bool = false) -> SplitMetrics? {
+        let widest = rows.flatMap { [weight($0.left), weight($0.right)] }.max() ?? 0
+        let leftMax = fold.lowerBound - splitFoldClearance
+        let rightMin = fold.upperBound + splitFoldClearance
+        let side = min(leftMax - splitEdgeInset, width - splitEdgeInset - rightMin)
+        guard widest > 0, side / widest >= 30 else { return nil }
+        let unit = min(56, side / widest)
+        let half = unit * widest
+        if hugsEdges {
+            return SplitMetrics(unit: unit, halfWidth: half, leftMinX: splitEdgeInset,
+                                rightMinX: width - splitEdgeInset - half)
+        }
+        return SplitMetrics(unit: unit, halfWidth: half, leftMinX: (splitEdgeInset + leftMax - half) / 2,
+                            rightMinX: (rightMin + width - splitEdgeInset - half) / 2)
+    }
+
+    /// The system's landscape keyboard on the Duo's 951pt inner display spans
+    /// about 790pt, centered; docked rows stop there too.
+    static let maxDockedWidth = 790.0
+
+    /// Space left on each side of the docked rows on a wide Duo display.
+    static func dockedMargin(width: Double) -> Double { max(0, (width - maxDockedWidth) / 2) }
+
+    /// A row narrower than its half sits against the outer edge, or with
+    /// `towardFold` against the fold, giving the system's half-key stagger.
+    /// `outerInset` keeps the bottom row clear of the rounded screen corners.
+    static func splitFrames(_ row: SplitRow, metrics: SplitMetrics, width: Double, y: Double,
+                            height: Double, towardFold: Bool = false, outerInset: Double = 0) -> [CGRect] {
+        let edge = splitEdgeInset + outerInset
+        let leftMinX = max(metrics.leftMinX, edge)
+        let rightMaxX = min(metrics.rightMinX + metrics.halfWidth, width - edge)
+        func place(_ keys: [Key], minX: Double, maxX: Double, outerIsMin: Bool) -> [CGRect] {
+            let span = max(0, maxX - minX)
+            let used = min(span, metrics.unit * weight(keys))
+            let start = outerIsMin != towardFold ? minX : maxX - used
+            return frames(keys: keys, width: used, y: y, height: height).map { $0.offsetBy(dx: start, dy: 0) }
+        }
+        return place(row.left, minX: leftMinX, maxX: metrics.leftMinX + metrics.halfWidth, outerIsMin: true)
+            + place(row.right, minX: metrics.rightMinX, maxX: rightMaxX, outerIsMin: false)
+    }
+
+    /// Equal columns on both sides of the fold, each block hugging its outer edge.
+    struct SplitColumns: Equatable {
+        let unit: Double
+        let leftCount: Int
+        let rightStart: Double
+
+        var leftEnd: Double { Double(leftCount) * unit }
+
+        func x(column: Int) -> Double {
+            column < leftCount ? Double(column) * unit : rightStart + Double(column - leftCount) * unit
+        }
+
+        /// Sequential origins; anything that would reach the fold moves to the right-hand block.
+        func positions(widths: [Double]) -> [Double] {
+            var x = 0.0
+            return widths.map { width in
+                if x < rightStart, x + width > leftEnd + 0.001 { x = rightStart }
+                defer { x += width }
+                return x
+            }
+        }
+    }
+
+    /// Columns for `count` slots across `width`, shared out in proportion to
+    /// the room on each side of `fold` (same coordinates as `width`).
+    static func splitColumns(count: Int, width: Double, fold: ClosedRange<Double>) -> SplitColumns? {
+        let left = fold.lowerBound - splitFoldClearance
+        let right = width - fold.upperBound - splitFoldClearance
+        guard count > 0, left > 0, right > 0 else { return nil }
+        let leftCount = count == 1 ? 1 : min(count - 1, max(1, Int((Double(count) * left / (left + right)).rounded())))
+        let rightCount = count - leftCount
+        let unit = rightCount == 0 ? left / Double(leftCount) : min(left / Double(leftCount), right / Double(rightCount))
+        return SplitColumns(unit: unit, leftCount: leftCount, rightStart: width - Double(rightCount) * unit)
+    }
+
+    /// The width a split row loses to the fold and its clearance.
+    static func splitFoldBlock(_ fold: ClosedRange<Double>) -> Double {
+        fold.upperBound - fold.lowerBound + splitFoldClearance * 2
     }
 
     enum Placement: Equatable { case docked, floating }
@@ -743,22 +1285,36 @@ nonisolated enum TerminalTouchKeyboardModel {
                       y: available.minY + (available.height - size.height) * y, width: size.width, height: size.height)
     }
 
+    /// Grow drawers upward while keeping the typing area and bottom edge fixed.
+    /// Only move the bottom edge when the available region requires clamping.
+    static func resizedFloatingFrame(_ frame: CGRect, height: CGFloat, in available: CGRect) -> CGRect {
+        let size = floatingFrame(in: available, height: height, anchor: .zero).size
+        return CGRect(x: min(max(frame.minX, available.minX), available.maxX - size.width),
+                      y: min(max(frame.maxY - size.height, available.minY), available.maxY - size.height),
+                      width: size.width, height: size.height)
+    }
+
+    /// Moves a floating card off the Duo's fold, to the side holding most of it
+    /// when the card fits there. All rects share coordinates.
+    static func floatingFrame(_ frame: CGRect, avoiding fold: CGRect?, in available: CGRect) -> CGRect {
+        guard let fold, frame.intersects(fold) else { return frame }
+        var moved = frame
+        if fold.height > fold.width {
+            let fitsBefore = fold.minX - available.minX >= frame.width, fitsAfter = available.maxX - fold.maxX >= frame.width
+            if fitsBefore && (frame.midX < fold.midX || !fitsAfter) { moved.origin.x = fold.minX - frame.width }
+            else if fitsAfter { moved.origin.x = fold.maxX }
+        } else {
+            let fitsBefore = fold.minY - available.minY >= frame.height, fitsAfter = available.maxY - fold.maxY >= frame.height
+            if fitsBefore && (frame.midY < fold.midY || !fitsAfter) { moved.origin.y = fold.minY - frame.height }
+            else if fitsAfter { moved.origin.y = fold.maxY }
+        }
+        return moved
+    }
+
     static func floatingAnchor(for frame: CGRect, in available: CGRect) -> CGPoint {
         let travelX = available.width - frame.width, travelY = available.height - frame.height
         return CGPoint(x: travelX > 0 ? min(1, max(0, (frame.minX - available.minX) / travelX)) : 0.5,
                        y: travelY > 0 ? min(1, max(0, (frame.minY - available.minY) / travelY)) : 0.5)
-    }
-
-    static func shouldDockAfterDrag(_ frame: CGRect, in available: CGRect) -> Bool {
-        frame.maxY >= available.maxY - 18 && abs(frame.midX - available.midX) < available.width * 0.2
-    }
-
-    /// Preserve UIKit's card size while keeping a dragged native panel on screen.
-    static func clampedFloatingDragFrame(_ frame: CGRect, in available: CGRect) -> CGRect {
-        guard !available.isEmpty, !frame.isEmpty else { return frame }
-        return CGRect(x: min(max(frame.minX, available.minX), max(available.minX, available.maxX - frame.width)),
-                      y: min(max(frame.minY, available.minY), max(available.minY, available.maxY - frame.height)),
-                      width: frame.width, height: frame.height)
     }
 
     /// Detect an existing native floating input region.
@@ -812,11 +1368,6 @@ nonisolated enum TerminalTouchKeyboardModel {
             }
         }
     }
-
-    static let accents: [String: String] = [
-        "a": "àáâäæãåā", "e": "èéêëēėę", "i": "ìíîïīį", "o": "òóôöõøœō",
-        "u": "ùúûüū", "c": "çćč", "n": "ñń", "s": "ßśš", "y": "ÿý", "z": "žźż"
-    ]
 
     struct SuggestionContext: Equatable, Sendable {
         let document: String

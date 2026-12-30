@@ -19,6 +19,7 @@ extension MainView {
             controller: tabExpose,
             configuration: tabExposeConfiguration(),
             appearance: tabExposeAppearance(),
+            integratedTabJoin: integratedTabsJoinCards && showsHorizontalTabs ? integratedTabJoin : nil,
             width: width
         )
         // Above ordinary siblings in the content ZStack (SwiftUI-drawn fills
@@ -30,6 +31,19 @@ extension MainView {
             installTabExposeHooks()
             installTabHoverPreviewHooks()
         }
+    }
+
+    /// Text Above Effect: where the exposé backdrop goes, beneath the
+    /// background effect. Framed exactly like `tabExposeHost`.
+    @ViewBuilder
+    func tabExposeBackdropHost(width: CGFloat) -> some View {
+        TabExposeBackdropContainer(controller: tabExpose)
+            .frame(width: width)
+            #if !os(visionOS) && !targetEnvironment(macCatalyst)
+            .ignoresSafeArea(.container, edges: .bottom)
+            #endif
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
     }
 
     private func tabExposeConfiguration() -> TabExposeView.Configuration {
@@ -48,6 +62,20 @@ extension MainView {
         return config
     }
 
+    /// Text Above Effect: mirrors paint each pane's background, and the
+    /// preview's fill shows between them, in the tab's own theme.
+    func glyphOnlyMirrorBackgrounds() -> [UUID: UIColor] {
+        var colors: [UUID: UIColor] = [:]
+        for tab in terminals {
+            let themeName = ThemeOverrideManager.shared.resolveTheme(tabId: tab.id, windowId: windowId).themeName
+            if let hex = ThemeManager.shared.themeInfo(for: themeName)?.colors.background,
+               let color = UIColor(hex: hex) {
+                colors[tab.id] = color
+            }
+        }
+        return colors
+    }
+
     private func tabExposeAppearance() -> TabExposeView.Appearance {
         var appearance = TabExposeView.Appearance()
         let theme = resolvedTabBarTheme()
@@ -56,17 +84,26 @@ extension MainView {
         } else {
             appearance.backgroundColor = UIColor(theme.tabBarBackground)
         }
-        #if targetEnvironment(macCatalyst)
-        // Keep the window's transparency through the reveal.
-        appearance.backgroundOpacity = transparencyManager.backgroundOpacity
-        #endif
-        appearance.textColor = UIColor(theme.tabText)
+        // The backdrop stands in for the terminal's card: its fill, opacity,
+        // corners and rim.
+        appearance.backgroundOpacity = transparencyManager.effectiveBackgroundOpacity
+        if effectManager.isTextAboveEffectActive {
+            appearance.glyphOnlyMirrors = true
+            appearance.tabBackgroundColors = glyphOnlyMirrorBackgrounds()
+        }
+        appearance.cornerRadius = roundedPanes ? PaneCardStyle.cornerRadius : 0
+        appearance.rimPalette = roundedPanes ? theme.integratedEdgePalette : nil
+        let background = theme.improveContrast ? (theme.surface?.terminal ?? theme.baseColor) : nil
+        let textColor = background.map { ThemeContrast.ink(theme.tabText, on: $0) } ?? theme.tabText
+        appearance.textColor = UIColor(textColor)
+        appearance.captionInterfaceStyle = UIUserInterfaceStyle(theme.terminalSurfaceScheme)
         if let accent = sheetAccentColor {
             appearance.accentColor = UIColor(accent)
         }
         appearance.showsCaptions = TabExposeSettings.showsCaptions()
         let palette = TmuxTabBadgePalette(theme: theme)
-        let textColor = theme.tabText
+        let caption = background.map { ThemeContrast.ink(theme.tabText.opacity(0.85), on: $0) }
+            ?? textColor.opacity(0.85)
         let compact = workspaceSizeClass != .regular
         let attentionDots = SettingsStore.shared.get(Settings.CodingAgents.attentionBadges)
         appearance.captionProvider = { tab, index in
@@ -78,9 +115,11 @@ extension MainView {
                     keyboardShortcut: compact ? nil : keyboardShortcut(for: index),
                     titleFont: .system(size: compact ? 12 : 13, weight: .semibold),
                     shortcutFont: .system(size: compact ? 11 : 12, weight: .medium),
-                    textColor: textColor.opacity(0.85),
+                    textColor: caption,
+                    contrastBackground: background,
                     showsBadges: !compact,
-                    showsAttentionDot: attentionDots
+                    showsAttentionDot: attentionDots,
+                    logoSize: 13
                 )
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.horizontal, 4)
@@ -93,7 +132,8 @@ extension MainView {
                     keyboardShortcut: compact ? nil : keyboardShortcut(for: index),
                     titleFont: .system(size: compact ? 12 : 13, weight: .semibold),
                     shortcutFont: .system(size: compact ? 11 : 12, weight: .medium),
-                    textColor: textColor.opacity(0.85)
+                    textColor: caption,
+                    secondary: background.map { ThemeContrast.ink(caption.opacity(0.6), on: $0) } ?? caption.opacity(0.6)
                 )
                 .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.horizontal, 4)
@@ -247,13 +287,14 @@ private struct MuxTabCaption: View {
     let titleFont: Font
     let shortcutFont: Font
     let textColor: Color
+    let secondary: Color
 
     var body: some View {
         HStack(spacing: 5) {
             if let keyboardShortcut {
                 Text(keyboardShortcut)
                     .font(shortcutFont)
-                    .foregroundStyle(textColor.opacity(0.6))
+                    .foregroundStyle(secondary)
             }
             Text(tab.title)
                 .font(titleFont)
@@ -263,7 +304,7 @@ private struct MuxTabCaption: View {
             if let badge = tab.badge, !badge.isEmpty {
                 Text(badge)
                     .font(shortcutFont)
-                    .foregroundStyle(textColor.opacity(0.6))
+                    .foregroundStyle(secondary)
             }
         }
     }
@@ -272,17 +313,34 @@ private struct MuxTabCaption: View {
 /// Keeps the safe-area modifier behind a nominal view boundary. Inlining this
 /// extra generic layer into terminalContentZStack's already-large ViewBuilder
 /// can produce invalid AttributeGraph metadata on iOS during the first render.
+private struct TabExposeBackdropContainer: UIViewRepresentable {
+    let controller: TabExposeController
+
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        controller.backdropHost = view
+        return view
+    }
+
+    func updateUIView(_ view: UIView, context: Context) {
+        if controller.backdropHost !== view { controller.backdropHost = view }
+    }
+}
+
 private struct TabExposeSafeAreaHost: View {
     let controller: TabExposeController
     let configuration: TabExposeView.Configuration
     let appearance: TabExposeView.Appearance
+    let integratedTabJoin: IntegratedTabJoin?
     let width: CGFloat
 
     var body: some View {
         TabExposeHost(
             controller: controller,
             configuration: configuration,
-            appearance: appearance
+            appearance: appearance,
+            integratedTabJoin: integratedTabJoin
         )
         .frame(width: width)
         #if !os(visionOS) && !targetEnvironment(macCatalyst)

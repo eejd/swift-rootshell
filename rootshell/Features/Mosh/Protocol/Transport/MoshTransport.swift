@@ -126,7 +126,7 @@ final class MoshTransport {
     /// Bind retry task
     private var bindRetryTask: Task<Void, Never>?
 
-    /// Last time we received any UDP data (monotonic ms)
+    /// Last time we received an authenticated packet from the peer (monotonic ms)
     private var lastReceiveTime: UInt64 = 0
 
     /// Last known path satisfaction
@@ -460,11 +460,12 @@ final class MoshTransport {
             return
         }
         #endif
-        // Create endpoint
-        let endpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(host),
-            port: NWEndpoint.Port(rawValue: UInt16(port))!
-        )
+        // Resumed sessions bring their port from saved credentials, not the parser.
+        guard let endpointPort = UInt16(exactly: port).flatMap(NWEndpoint.Port.init(rawValue:)), port != 0 else {
+            setState(.failed(reason: "Invalid UDP port \(port)"))
+            return
+        }
+        let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(host), port: endpointPort)
 
         // Configure UDP connection
         let parameters = NWParameters.udp
@@ -693,8 +694,6 @@ final class MoshTransport {
     ///   - receiveTimestamp: The local timestamp captured at packet arrival (before async hops)
     ///   - receivedAtMs: Monotonic arrival time, so the echo can be corrected for hold time
     private func handleReceivedData(_ data: Data, receiveTimestamp: UInt16, receivedAtMs: UInt64) {
-        lastReceiveTime = ProtocolTiming.monotonicNowMs()
-
         // Silently drop packets that are too small to be valid mosh packets
         // This handles stray UDP packets, hole-punch packets, etc.
         guard data.count >= Self.minimumPacketSize else {
@@ -707,6 +706,7 @@ final class MoshTransport {
         do {
             // Decrypt packet
             let (plaintext, nonce, isInOrder) = try crypto.decrypt(data)
+            lastReceiveTime = ProtocolTiming.monotonicNowMs()
 
             // Need at least 4 bytes timestamps + 10 bytes fragment header = 14 bytes
             guard plaintext.count >= 14 else {
@@ -758,6 +758,9 @@ final class MoshTransport {
             // Deliver to delegate with RTT for immediate sendInterval update
             delegate?.transport(self, didReceivePacket: packet, estimatedRTT: estimatedRTT)
 
+        } catch MoshError.invalidNonceDirection, MoshError.nonceSequenceError, MoshError.decryptionFailed {
+            // Unauthenticated datagrams must not trigger session errors or network banners.
+            return
         } catch let error as MoshError {
             delegate?.transport(self, didEncounterError: error)
         } catch {

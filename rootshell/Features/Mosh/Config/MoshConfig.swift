@@ -13,6 +13,10 @@ import Foundation
 struct MoshConfig: Codable, Hashable, Sendable {
     // MARK: - Settings
 
+    static var preferredUDPPorts: MoshPortRange {
+        MoshPortRange(rawValue: SettingsStore.shared.value(Settings.Roam.moshUDPPorts)) ?? .standard
+    }
+
     /// Reads the current alt-screen preference, defaulting to true when the
     /// key has never been written. Used by `VTDisplayRenderer` at session
     /// open and close so a toggle in Roam settings takes effect on the next
@@ -46,8 +50,8 @@ struct MoshConfig: Codable, Hashable, Sendable {
     var udpPortMax: Int
 
     /// UDP port range for mosh-server
-    var udpPortRange: ClosedRange<Int> {
-        udpPortMin...udpPortMax
+    var udpPorts: MoshPortRange {
+        MoshPortRange(low: udpPortMin, high: udpPortMax) ?? .standard
     }
 
     // MARK: - Prediction Settings
@@ -99,8 +103,7 @@ struct MoshConfig: Codable, Hashable, Sendable {
     /// Creates a new Mosh configuration
     /// - Parameters:
     ///   - sshConfig: SSH configuration for server spawn
-    ///   - udpPortMin: Minimum UDP port (default: 60000)
-    ///   - udpPortMax: Maximum UDP port (default: 61000)
+    ///   - udpPorts: Server ports, defaulting to the Roam preference
     ///   - predictionMode: Prediction mode (default: Roam setting)
     ///   - predictOverwrite: Whether predictions overwrite existing cells (default: Roam setting)
     ///   - colors: Number of colors (default: 256)
@@ -109,8 +112,7 @@ struct MoshConfig: Codable, Hashable, Sendable {
     ///   - holePunchConfig: Hole-punch configuration (default: reads from UserDefaults)
     init(
         sshConfig: SSHConfig,
-        udpPortMin: Int = 60000,
-        udpPortMax: Int = 61000,
+        udpPorts: MoshPortRange = Self.preferredUDPPorts,
         predictionMode: PredictionMode? = nil,
         predictOverwrite: Bool? = nil,
         colors: Int = 256,
@@ -119,8 +121,8 @@ struct MoshConfig: Codable, Hashable, Sendable {
         holePunchConfig: HolePunchConfig? = nil
     ) {
         self.sshConfig = sshConfig
-        self.udpPortMin = udpPortMin
-        self.udpPortMax = udpPortMax
+        self.udpPortMin = udpPorts.ports.lowerBound
+        self.udpPortMax = udpPorts.ports.upperBound
         self.predictionMode = predictionMode ?? Self.defaultPredictionMode
         self.predictOverwrite = predictOverwrite ?? Self.defaultPredictOverwrite
         self.colors = colors
@@ -209,7 +211,7 @@ struct MoshConfig: Codable, Hashable, Sendable {
         cmd += " -s"
 
         // Port range
-        cmd += " -p \(udpPortMin):\(udpPortMax)"
+        cmd += " -p \(udpPorts.rawValue)"
 
         // Colors
         cmd += " -c \(colors)"
@@ -228,14 +230,9 @@ struct MoshConfig: Codable, Hashable, Sendable {
     /// The post-`--` command, with `TERM` forced when the user asked for a value
     /// mosh-server would not produce on its own.
     ///
-    /// mosh-server ignores both `export TERM=` in its own environment and
-    /// `-l TERM=`: after forking it unconditionally runs
-    /// `setenv("TERM", colors == 256 ? "xterm-256color" : "xterm", 1)` in the
-    /// child (mosh-server.cc). The only place left to set it is inside the
-    /// command mosh-server execs, so wrap that command when — and only when —
-    /// the resolved value differs from what mosh-server would pick anyway.
-    /// Leaving the default path unwrapped keeps the usual command line
-    /// byte-identical to before.
+    /// mosh-server resets TERM when starting the session, overriding both the
+    /// inherited environment and `-l TERM=`. Wrap the session command only
+    /// when the requested terminal type differs from the server default.
     private var moshSessionCommandWithTerm: String {
         let sessionCommand = sshConfig.effectiveMoshSessionCommand
         let desired = sshConfig.effectiveTerminalType

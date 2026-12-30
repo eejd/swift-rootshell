@@ -4,6 +4,46 @@ import SwiftUI
 import UIKit
 #endif
 
+struct ConnectionSectionRequest: Equatable {
+    enum Command: Equatable {
+        case previous, next, number(Int)
+    }
+
+    // Consecutive presses of the same shortcut must each trigger onChange.
+    private let id = UUID()
+    let command: Command
+
+    func destination<Section: Equatable>(in sections: [Section], current: Section) -> Section? {
+        switch command {
+        case .number(let number):
+            guard number > 0, number <= sections.count else { return nil }
+            return sections[number - 1]
+        case .previous:
+            guard let index = sections.firstIndex(of: current), index > 0 else { return sections.last }
+            return sections[index - 1]
+        case .next:
+            guard let index = sections.firstIndex(of: current), index + 1 < sections.count else { return sections.first }
+            return sections[index + 1]
+        }
+    }
+}
+
+enum ConnectionPanePlacement: Equatable {
+    case split(SplitTree<SplitPaneView>.NewDirection)
+    case floating
+}
+
+extension ConnectionPlacement {
+    var panePlacement: ConnectionPanePlacement? {
+        switch self {
+        case .newTab, .newWindow: return nil
+        case .splitRight: return .split(.right)
+        case .splitDown: return .split(.down)
+        case .floating: return .floating
+        }
+    }
+}
+
 /// View for creating a new SSH connection
 struct SSHConnectionView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -18,11 +58,19 @@ struct SSHConnectionView: View {
 
     // Quick connect field
     @State private var quickConnectText: String = ""
+    @ScaledMetric(relativeTo: .subheadline) private var quickConnectHeaderHeight: CGFloat = 20
+    /// Bumped by the Web chip's top-bar Open.
+    @State private var browserOpenRequest = 0
     @State private var isQuickConnectFocused: Bool = false
+    @State private var commandError: String?
+    @State private var importedSSHCommand: QuickConnectSSHCommand?
+    @State private var showSaveAndConnect = false
+    @State private var newProfileName = ""
     
     // Split option for how to open the connection
     // (internal: shared with the Screen Sharing form extension)
     @State var quickConnectProfile: ConnectionProfile?
+    @Environment(\.connectionPaneOptions) private var paneOptions
     @State var splitOption: SplitOption = .newTab
 
     // Files tab: where the file manager opens, and the location search
@@ -31,6 +79,7 @@ struct SSHConnectionView: View {
 
     // Kubernetes-specific state
     @State private var selectedCluster: KubernetesCluster?
+    @State private var showingKubeconfigImport = false
     @State private var nodes: [ClusterNodeInfo] = []
     @State private var selectedNode: ClusterNodeInfo?
     @State private var isLoadingNodes: Bool = false
@@ -48,7 +97,11 @@ struct SSHConnectionView: View {
     @State private var hostname: String = ""
     @State private var port: String = "22"
     @State private var username: String = ""
-    @State private var password: String = ""
+    @State private var passwordDraft = SSHPasswordDraft()
+    private var password: String {
+        get { passwordDraft.text }
+        nonmutating set { passwordDraft.text = newValue }
+    }
     @State private var savePassword: Bool = true  // Save password to Keychain
     
     @State private var authMethod: AuthType = .password
@@ -58,16 +111,8 @@ struct SSHConnectionView: View {
     @State private var isPortForwardingExpanded: Bool = false
     @State private var isTerminalOptionsExpanded: Bool = false
     
-    // Jump host fields
-    @State private var tsshRelay: TSSHRelaySettings?
-    @State private var useJumpHost: Bool = false
-    @State private var jumpHostname: String = ""
-    @State private var jumpPort: String = "22"
-    @State private var jumpUsername: String = ""
-    @State private var jumpPassword: String = ""
-    @State private var saveJumpPassword: Bool = true  // Save jump host password to Keychain
-    @State private var jumpAuthMethod: AuthType = .key
-    @State private var jumpSelectedKeyID: UUID?
+    // Jump hosts, in connection order
+    @State private var jumpHops: [JumpHostDraft] = []
     
     // Agent forwarding
     @State private var enableAgentForwarding: Bool = false
@@ -103,6 +148,12 @@ struct SSHConnectionView: View {
 
     // zmx auto-attach (mutually exclusive with the others via the picker)
     @State private var enableZmx: Bool = false
+    // herdr-core gateway (mutually exclusive with the others via the picker)
+    @State private var enableHerdrCore: Bool = false
+    // The host's Rex server (in the same picker)
+    @State private var enableRex: Bool = false
+    @State private var rexServerKind: RexServerKind = .rex
+    @State private var rexSessionJoinMode: RexSessionJoinMode = .server
 
     // Launch command
     @State private var launchCommand: String = ""
@@ -125,6 +176,10 @@ struct SSHConnectionView: View {
 
     // Screen Sharing (VNC) form fields (shared with the profile editor)
     @State var vncForm = VNCFormState()
+
+    // KVM over IP form fields, shown in the Screen Sharing tab
+    @State var kvmForm = KVMFormState()
+    @State var screenSharingKind: ScreenSharingKind = .vnc
 
     // Keeps the host/username/jump fields when switching between the SSH and
     // Screen Sharing tabs, which present separate field sets
@@ -165,8 +220,12 @@ struct SSHConnectionView: View {
     // Cached console-capable accounts (computed once on appear, invalidated on account changes)
     @State private var cachedConsoleCapableAccounts: [CloudAccount]? = nil
     
-    /// Optional initial configuration for retry scenarios
+    /// Deep links also prefill the form. Only a failed pane supplies a reason.
     let initialConfig: SSHConfig?
+    let retryFailure: SSHConnectionFailure?
+    let retryProfile: SSHRetryProfileUpdate?
+    @State private var saveToRetryProfile = false
+    let onRetryAutoStartEdit: (() -> Void)?
     
     /// Optional initial browse selection (from MainView CMD+B)
     let initialBrowseSelection: BrowseHostSelection?
@@ -183,6 +242,12 @@ struct SSHConnectionView: View {
     /// Callback when a Screen Sharing (VNC) connection is initiated
     var onVNCConnect: ((VNCConnectionConfig, SplitOption) -> Void)? = nil
 
+    /// Callback when a KVM over IP connection is initiated
+    var onKVMConnect: ((KVMConnectionConfig, SplitOption) -> Void)? = nil
+
+    /// Callback when a Rex server is chosen
+    var onRexConnect: ((RexEndpoint) -> Void)? = nil
+
     /// Callback when Kubernetes node shell connection is initiated
     var onKubernetesConnect: ((KubernetesNodeShellConfig, SplitOption) -> Void)? = nil
     
@@ -194,6 +259,7 @@ struct SSHConnectionView: View {
     
     /// Callback when a profile is selected for connection
     var onProfileConnect: ((ConnectionProfile, SplitOption) -> Void)? = nil
+    let allowsNewWindow: Bool
 
     /// Callback when a Files location is chosen; presentation is nil on iPhone (always a sheet)
     var onFileManagerOpen: ((FileEndpoint, PanelPresentation?) -> Void)? = nil
@@ -216,44 +282,62 @@ struct SSHConnectionView: View {
     /// Initial tab to show when the view appears (overrides persisted lastConnectionType)
     var initialTab: ConnectionSidebarTab? = nil
     
+    private let sectionRequest: ConnectionSectionRequest?
+
     /// Custom initializer with default values for optional callbacks
     init(
         initialConfig: SSHConfig? = nil,
+        retryFailure: SSHConnectionFailure? = nil,
+        retryProfile: SSHRetryProfileUpdate? = nil,
+        onRetryAutoStartEdit: (() -> Void)? = nil,
         initialBrowseSelection: BrowseHostSelection? = nil,
         onConnect: @escaping (SSHConfig?, SplitOption) -> Void,
         onMoshConnect: ((MoshConfig, SplitOption) -> Void)? = nil,
         onTrzszConnect: ((TrzszConfig, SplitOption) -> Void)? = nil,
         onVNCConnect: ((VNCConnectionConfig, SplitOption) -> Void)? = nil,
+        onKVMConnect: ((KVMConnectionConfig, SplitOption) -> Void)? = nil,
+        onRexConnect: ((RexEndpoint) -> Void)? = nil,
         onKubernetesConnect: ((KubernetesNodeShellConfig, SplitOption) -> Void)? = nil,
         onConsoleConnect: ((ConsoleConfig, SplitOption) -> Void)? = nil,
         onEC2ConsoleConnect: ((EC2ConsoleConfig, SplitOption) -> Void)? = nil,
         onProfileConnect: ((ConnectionProfile, SplitOption) -> Void)? = nil,
+        allowsNewWindow: Bool = false,
         onFileManagerOpen: ((FileEndpoint, PanelPresentation?) -> Void)? = nil,
         preventDismissal: Bool = false,
         onClose: (() -> Void)? = nil,
-        initialTab: ConnectionSidebarTab? = nil
+        initialTab: ConnectionSidebarTab? = nil,
+        sectionRequest: ConnectionSectionRequest? = nil
     ) {
         self.initialConfig = initialConfig
+        self.retryFailure = retryFailure
+        self.retryProfile = retryProfile
+        self.onRetryAutoStartEdit = onRetryAutoStartEdit
         self.initialBrowseSelection = initialBrowseSelection
         self.onConnect = onConnect
         self.onMoshConnect = onMoshConnect
         self.onTrzszConnect = onTrzszConnect
         self.onVNCConnect = onVNCConnect
+        self.onKVMConnect = onKVMConnect
+        self.onRexConnect = onRexConnect
         self.onKubernetesConnect = onKubernetesConnect
         self.onConsoleConnect = onConsoleConnect
         self.onEC2ConsoleConnect = onEC2ConsoleConnect
         self.onProfileConnect = onProfileConnect
+        self.allowsNewWindow = allowsNewWindow
         self.onFileManagerOpen = onFileManagerOpen
         self.preventDismissal = preventDismissal
         self.onClose = onClose
         self.initialTab = initialTab
+        self.sectionRequest = sectionRequest
         
         // Pre-initialize connectionType to match what onAppear would set.
         // This prevents .id(connectionType) from triggering a view recreation
         // during the sidebar's slide-in animation.
         let lastRaw = SettingsStore.shared.get(Settings.Connections.lastConnectionType) ?? "Profiles"
         let defaultType = ConnectionType(rawValue: lastRaw) ?? .profiles
-        if let initialTab {
+        if initialConfig != nil {
+            _connectionType = State(initialValue: .ssh)
+        } else if let initialTab {
             switch initialTab {
             case .lastUsed: _connectionType = State(initialValue: defaultType)
             case .ssh: _connectionType = State(initialValue: .ssh)
@@ -274,22 +358,26 @@ struct SSHConnectionView: View {
         case profiles = "Profiles"
         case ssh = "SSH"
         case vnc = "Screen Sharing"
+        case browser = "Web"
         case browse = "Browse"
         case local = "Local Shell"
         case kubernetes = "Kubernetes"
         case console = "Console"
         case files = "Files"
+        case rex = "Rex"
 
         var displayName: String {
             switch self {
             case .profiles: return String(localized: "Profiles")
             case .ssh: return String(localized: "SSH")
             case .vnc: return String(localized: "Screen Sharing")
+            case .browser: return String(localized: "Web", comment: "Connection panel chip: web browser pages")
             case .browse: return String(localized: "Browse")
             case .local: return String(localized: "Local Shell")
             case .kubernetes: return String(localized: "Kubernetes")
             case .console: return String(localized: "Console")
             case .files: return String(localized: "Files")
+            case .rex: return "rootplex & Rex"
             }
         }
 
@@ -298,11 +386,13 @@ struct SSHConnectionView: View {
             case .profiles: return "star.fill"
             case .ssh: return "terminal"
             case .vnc: return "display"
+            case .browser: return "safari"
             case .browse: return "list.bullet.rectangle"
             case .local: return "macwindow"
             case .kubernetes: return "helm"
             case .console: return "server.rack"
             case .files: return "folder"
+            case .rex: return "rectangle.split.2x1"
             }
         }
     }
@@ -320,11 +410,17 @@ struct SSHConnectionView: View {
 
         types.append(.vnc)
 
+        types.append(.browser)
+
         types.append(.files)
 
         types.append(.browse)
 
         types.append(.kubernetes)
+
+        if RexConnectView.isAvailable {
+            types.append(.rex)
+        }
         
         // Only show Console if there's at least one account with console capability
         if hasConsoleCapableAccounts {
@@ -378,35 +474,25 @@ struct SSHConnectionView: View {
     }
     
     private var navigationTitleForConnectionType: String {
-        if let _ = initialConfig {
+        if retryFailure != nil {
             return String(localized: "Retry SSH Connection")
         }
         switch connectionType {
         case .profiles: return String(localized: "Profiles")
         case .ssh: return String(localized: "SSH")
         case .vnc: return String(localized: "Screen Sharing")
+        case .browser: return String(localized: "Web", comment: "Connection panel chip: web browser pages")
         case .browse: return String(localized: "Browse")
         case .local: return String(localized: "Local Shell")
         case .kubernetes: return String(localized: "Kubernetes")
         case .console: return String(localized: "Console")
         case .files: return String(localized: "Files")
+        case .rex: return "rootplex & Rex"
         }
     }
 
-    enum SplitOption: String, CaseIterable {
-        case newTab = "New Tab"
-        case splitRight = "Split Right"
-        case splitDown = "Split Down"
-        
-        var displayName: String {
-            switch self {
-            case .newTab: return String(localized: "New Tab")
-            case .splitRight: return String(localized: "Split Right")
-            case .splitDown: return String(localized: "Split Down")
-            }
-        }
-    }
-    
+    typealias SplitOption = ConnectionPlacement
+
     enum AuthType: String, CaseIterable {
         case password = "Password"
         case key = "SSH Key"
@@ -423,17 +509,6 @@ struct SSHConnectionView: View {
         }
     }
     
-    enum InlineProfilesRoute: Hashable {
-        case folder(String)
-        
-        var folderPath: String {
-            switch self {
-            case .folder(let path):
-                return path
-            }
-        }
-    }
-    
     // Persist last selected connection type
     @Setting(Settings.Connections.lastConnectionType) private var lastConnectionTypeRaw
 
@@ -443,7 +518,9 @@ struct SSHConnectionView: View {
     
     // Internal (not private) so the +VNC extension file can switch forms.
     @State var connectionType: ConnectionType = .ssh
-    @State private var inlineProfilesPath: [InlineProfilesRoute] = []
+    @State private var inlineProfilesPath: [ProfileRoute] = []
+    @State private var sessionChoices: [ProfileSession] = []
+    @State private var sessionUnavailable = false
 #if targetEnvironment(macCatalyst)
     @State private var localShellsAvailable: Bool = HelperConnection.shared.localShellsKnownAvailable
 #endif
@@ -453,7 +530,29 @@ struct SSHConnectionView: View {
         NavigationStack(path: $inlineProfilesPath) {
             navigationStackContent
         }
+        .onChange(of: placementChoices) { _, choices in
+            if !choices.contains(splitOption) { splitOption = .newTab }
+        }
+        .onChange(of: sectionRequest) { _, request in
+            if retryFailure == nil, let type = request?.destination(in: visibleConnectionTypes, current: connectionType) {
+                selectConnectionType(type)
+            }
+        }
         .profileShortcutEditorHost()
+        .confirmationDialog("Switch to Session", isPresented: Binding(
+            get: { !sessionChoices.isEmpty },
+            set: { if !$0 { sessionChoices = [] } }
+        ), titleVisibility: .visible, presenting: sessionChoices) { choices in
+            ForEach(choices) { session in
+                Button(session.title) { switchToSession(session) }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
+        .alert("Session No Longer Open", isPresented: $sessionUnavailable) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("Select the profile to start a new connection.")
+        }
         .overlay {
             // Single Esc handler for the entire connection view.
             // Navigates back through profile folders first, then closes.
@@ -490,18 +589,27 @@ struct SSHConnectionView: View {
     }
     
     private var navigationStackContent: some View {
-        connectionContent
+        // Read the sheet's own bar. Only icon items move into a side rail,
+        // and a title alone would keep the top bar; the selected chip names the form.
+        PanelSideRailReader { inRail in
+            connectionContent
+                .toolbar { connectionToolbar(inRail: inRail) }
+                .toolbar(removing: inRail ? .title : nil)
+        }
             .background(sheetThemeColors?.background ?? Color(.systemGroupedBackground))
-            .onChange(of: quickConnectText) { _, newValue in
-                updateFieldsFromQuickConnect(newValue)
-            }
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { connectionToolbar }
-            .onChange(of: useJumpHost) { _, enabled in
-                if enabled && jumpSelectedKeyID == nil {
-                    jumpSelectedKeyID = selectedKeyID
+            .onChange(of: [hostname, port, username]) { old, _ in
+                if let config = initialConfig, old == [config.host, String(config.port), config.username] {
+                    password = ""
                 }
-                if enabled {
+            }
+            .onChange(of: prefilledPasswordIsStale) { _, missing in
+                if missing {
+                    password = ""
+                }
+            }
+            .onChange(of: jumpHops.isEmpty) { _, isEmpty in
+                if !isEmpty {
                     isJumpHostExpanded = true
                 }
             }
@@ -562,45 +670,66 @@ struct SSHConnectionView: View {
     }
     
     @ToolbarContentBuilder
-    private var connectionToolbar: some ToolbarContent {
+    private func connectionToolbar(inRail: Bool) -> some ToolbarContent {
         if !preventDismissal {
             ToolbarItem(placement: .topBarLeading) {
-                Button(onClose != nil ? "Done" : "Cancel") {
-                    if let onClose {
-                        onClose()
+                let title: LocalizedStringKey = onClose != nil && retryFailure == nil ? "Done" : "Cancel"
+                let action = { if let onClose { onClose() } else { close() } }
+                Group {
+                    if inRail {
+                        Button(title, systemImage: "xmark", action: action)
                     } else {
-                        close()
+                        Button(title, action: action)
                     }
                 }
                 .disabled(isConnecting)
             }
         }
-        
-        ToolbarItem(placement: .principal) {
-            Text(navigationTitleForConnectionType)
-                .fontWeight(.semibold)
+
+        if !inRail {
+            ToolbarItem(placement: .principal) {
+                Text(navigationTitleForConnectionType)
+                    .fontWeight(.semibold)
+            }
         }
-        
+
         ToolbarItem(placement: .confirmationAction) {
-            if connectionType == .console || connectionType == .profiles || connectionType == .browse || connectionType == .files {
+            if connectionType == .console || connectionType == .profiles || connectionType == .browse || connectionType == .files
+                || connectionType == .rex {
                 EmptyView()
+            } else if connectionType == .browser {
+                let title = String(localized: "Open", comment: "Browser connect button")
+                if inRail {
+                    Button(title, systemImage: "checkmark") { browserOpenRequest += 1 }
+                        .buttonStyle(.borderedProminent)
+                } else {
+                    Button(title) { browserOpenRequest += 1 }
+                }
+            } else if inRail {
+                // A spinner is a custom view, which would bring the top bar back.
+                Button(confirmationTitle, systemImage: "checkmark") { connect() }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(!isFormValid || isConnecting)
             } else if isConnecting {
                 ProgressView()
             } else {
-                Button(connectionType == .local ? "Open" : "Connect") {
-                    connect()
-                }
-                .disabled(!isFormValid)
+                Button(confirmationTitle) { connect() }
+                    .disabled(!isFormValid)
             }
         }
+    }
+
+    private var confirmationTitle: LocalizedStringKey {
+        retryFailure != nil ? "Retry" : (connectionType == .local ? "Open" : "Connect")
     }
     
     @ViewBuilder
     private var connectionContent: some View {
         VStack(spacing: 0) {
-            connectionTypeSwitcher
-            
-            Divider()
+            if retryFailure == nil {
+                connectionTypeSwitcher
+                Divider()
+            }
             
             switch connectionType {
             case .ssh:
@@ -619,45 +748,66 @@ struct SSHConnectionView: View {
                 consoleConnectionView
             case .files:
                 filesConnectionContent
+            case .rex:
+                RexConnectView { endpoint in
+                    onRexConnect?(endpoint)
+                    close()
+                }
+            case .browser:
+                BrowserConnectView(openRequest: browserOpenRequest, openIn: $splitOption, choices: placementChoices) { config, placement in
+                    if placement == .newWindow {
+                        AppIntentCoordinator.shared.depositForNewWindow(.openConnection(.browser(config)))
+                        close()
+                        return
+                    }
+                    NotificationCenter.default.post(name: .openBrowserFromConnections, object: nil, userInfo: [
+                        BrowserPlacementRequest.userInfoKey: BrowserPlacementRequest(pane: nil, config: config, placement: paneOptions.resolve(placement.browserPlacement)),
+                    ])
+                    close()
+                }
             }
         }
     }
     
-    private var sshConnectionContent: some View {
-        VStack(spacing: 0) {
-            sshQuickConnectSection
-            compactOpenAsHeader
-            sshFormContent
-        }
+    // Resigning terminal focus can synchronously build this sheet on iPad.
+    // Give the form and advanced options separate body evaluations so their
+    // large SwiftUI temporaries don't share the navigation builders' stack.
+    private struct DeferredSSHContent<Content: View>: View {
+        let content: () -> Content
+
+        var body: some View { content() }
     }
-    
-    private var sshQuickConnectSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            quickConnectHeaderLine
-                .padding(.top, 8)
-                .padding(.horizontal, 16)
-            
-            QuickConnectField(
-                text: $quickConnectText,
+
+    @ViewBuilder
+    private var sshConnectionContent: some View {
+        if retryFailure != nil {
+            // A retry edits an existing SSH pane with a fixed placement.
+            DeferredSSHContent { sshFormContent }
+        } else {
+            QuickConnectPicker(
+                text: Binding(get: { quickConnectText }, set: updateFieldsFromQuickConnect),
                 isFocused: $isQuickConnectFocused,
-                placeholder: String(localized: "user@host, !alias, or VM name", comment: "Quick connect: placeholder text"),
                 suggestionProvider: suggestionProvider,
                 onCommit: handleQuickConnect,
-                onSuggestionAccepted: handleUnifiedSuggestionAccepted,
-                containerBackgroundColor: sheetThemeColors.map { UIColor($0.rowBackground) }
-            )
-            .frame(height: 44)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 8)
-            
-            Divider()
+                onOpenProfile: openQuickConnectProfile,
+                onSwitchSession: chooseSession,
+                onSuggestionAccepted: handleUnifiedSuggestionAccepted
+            ) {
+                quickConnectHeaderLine
+                    .padding(.top, 8)
+                    .padding(.horizontal, 16)
+            } content: {
+                VStack(spacing: 0) {
+                    compactOpenAsHeader
+                    DeferredSSHContent { sshFormContent }
+                }
+            }
         }
-        .background(sheetThemeColors?.background ?? Color(.systemGroupedBackground))
     }
-    
+
     private var sshFormContent: some View {
         Form {
-            if let errorMessage {
+            if let errorMessage = formError {
                 Section {
                     Group {
                         HStack(alignment: .top, spacing: 10) {
@@ -674,9 +824,23 @@ struct SSHConnectionView: View {
                 }
             }
             
+            if let retryProfile {
+                Section {
+                    Toggle(isOn: $saveToRetryProfile) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Save Settings to Profile")
+                            Text(retryProfile.name)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .themedRow()
+                }
+            }
+
             sshServerSection
             sshAuthenticationSection
-            sshAdvancedSection
+            DeferredSSHContent { sshAdvancedSection }
             
             if canSaveAsProfile {
                 Section {
@@ -711,14 +875,16 @@ struct SSHConnectionView: View {
     private var sshServerSection: some View {
         Section("Server") {
             Group {
-                // Screen Sharing has its own connection tab; the terminal
-                // protocols are the only valid choices here.
-                Picker("Protocol", selection: $connectionProtocol) {
-                    ForEach(ConnectionProtocol.allCases.filter { $0 != .vnc && $0 != .local }, id: \.self) { proto in
-                        Label(proto.displayName, systemImage: proto.iconName).tag(proto)
+                if retryFailure == nil {
+                    // Screen Sharing has its own connection tab; the terminal
+                    // protocols are the only valid choices here.
+                    Picker("Protocol", selection: $connectionProtocol) {
+                        ForEach(ConnectionProtocol.allCases.filter { $0 != .vnc && $0 != .kvm && $0 != .local && $0 != .browser }, id: \.self) { proto in
+                            Label(proto.displayName, systemImage: proto.iconName).tag(proto)
+                        }
                     }
+                    .pickerStyle(.menu)
                 }
-                .pickerStyle(.menu)
 
                 TextField("Hostname or IP", text: $hostname)
                     .autocapitalization(.none)
@@ -778,7 +944,7 @@ struct SSHConnectionView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                     } else {
-                        SecureField("Password", text: $password)
+                        SecureField("Password", text: $passwordDraft.text)
                         Toggle("Save Password", isOn: $savePassword)
                     }
                 } else if authMethod == .key {
@@ -789,6 +955,11 @@ struct SSHConnectionView: View {
                         )
                     } else {
                         sshKeyPicker(title: String(localized: "SSH Key"), selection: $selectedKeyID)
+                        if connectionProtocol == .ssh, let selectedKeyID, sshKeyManager.defaultKeyIDs.contains(where: { $0 != selectedKeyID }) {
+                            Text("If the server rejects this key, rootshell tries the remaining Default Keys in order.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
                     }
                 } else {
                     Text("No password or key required. Used for Tailscale SSH or other pre-authenticated connections.")
@@ -830,20 +1001,13 @@ struct SSHConnectionView: View {
     
     private var jumpHostDisclosure: some View {
         DisclosureGroup(isExpanded: $isJumpHostExpanded) {
-            JumpHostFormSection(
-                useJumpHost: $useJumpHost,
-                hostname: $jumpHostname,
-                port: $jumpPort,
-                username: $jumpUsername,
-                authMethod: $jumpAuthMethod,
-                password: $jumpPassword,
-                savePassword: $saveJumpPassword,
-                selectedKeyID: $jumpSelectedKeyID
+            JumpHostListSection(
+                hops: $jumpHops,
+                mode: .connection,
+                showsRelay: connectionProtocol == .trzsz,
+                targetName: hostname.trimmingCharacters(in: .whitespacesAndNewlines),
+                defaultDraft: makeDefaultJumpDraft
             )
-            if useJumpHost && connectionProtocol == .trzsz {
-                TSSHRelayForm(settings: $tsshRelay)
-                TSSHRelayAdvancedForm(settings: $tsshRelay)
-            }
         } label: {
             advancedSectionLabel(
                 title: String(localized: "Jump Host"),
@@ -886,25 +1050,7 @@ struct SSHConnectionView: View {
                     
                     if !agentForwardAllKeys {
                         ForEach(sshKeyManager.savedKeys) { key in
-                            Button(action: {
-                                if agentSelectedKeyIDs.contains(key.id) {
-                                    agentSelectedKeyIDs.remove(key.id)
-                                } else {
-                                    agentSelectedKeyIDs.insert(key.id)
-                                }
-                            }) {
-                                HStack {
-                                    Image(systemName: agentSelectedKeyIDs.contains(key.id) ? "checkmark.circle.fill" : "circle")
-                                        .foregroundColor(agentSelectedKeyIDs.contains(key.id) ? .accentColor : .secondary)
-                                    Text(key.name)
-                                    Spacer()
-                                    Text(key.keyType.shortName)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                            KeySelectionRow(key: key, selection: $agentSelectedKeyIDs)
                         }
                     }
                 }
@@ -919,46 +1065,6 @@ struct SSHConnectionView: View {
     }
 
     @StateObject private var gpgKeyManager = GPGKeyManager.shared
-
-    /// Shared row renderer for the GPG forwarding key picker. Used for
-    /// both SSH-keys-promoted-to-GPG and imported-GPG-keys; the badge
-    /// text + colour tells the user where the key came from.
-    private func gpgKeyPickerRow(
-        id: UUID,
-        name: String,
-        fingerprint: String,
-        badge: String,
-        badgeColor: Color
-    ) -> some View {
-        Button {
-            if gpgSelectedKeyIDs.contains(id) {
-                gpgSelectedKeyIDs.remove(id)
-            } else {
-                gpgSelectedKeyIDs.insert(id)
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: gpgSelectedKeyIDs.contains(id) ? "checkmark.circle.fill" : "circle")
-                    .foregroundColor(gpgSelectedKeyIDs.contains(id) ? .accentColor : .secondary)
-                Text(name)
-                Text(badge)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeColor.opacity(0.18))
-                    .foregroundColor(badgeColor)
-                    .clipShape(Capsule())
-                Spacer()
-                Text(fingerprint)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-    }
 
     private var gpgAgentForwardingDisclosure: some View {
         DisclosureGroup(isExpanded: $isGPGAgentForwardingExpanded) {
@@ -1036,26 +1142,14 @@ struct SSHConnectionView: View {
                         if !gpgEligibleSSHKeys.isEmpty {
                             Section {
                                 ForEach(gpgEligibleSSHKeys) { key in
-                                    gpgKeyPickerRow(
-                                        id: key.id,
-                                        name: key.name,
-                                        fingerprint: key.colonFormattedFingerprint,
-                                        badge: "SSH",
-                                        badgeColor: .blue
-                                    )
+                                    KeySelectionRow(key: key, selection: $gpgSelectedKeyIDs)
                                 }
                             }
                         }
                         if !gpgKeyManager.savedKeys.isEmpty {
                             Section {
                                 ForEach(gpgKeyManager.savedKeys) { key in
-                                    gpgKeyPickerRow(
-                                        id: key.id,
-                                        name: key.name,
-                                        fingerprint: key.shortPrimaryFingerprint,
-                                        badge: "GPG",
-                                        badgeColor: .purple
-                                    )
+                                    KeySelectionRow(gpgKey: key, selection: $gpgSelectedKeyIDs)
                                 }
                             }
                         }
@@ -1157,11 +1251,23 @@ struct SSHConnectionView: View {
         Binding(
             get: { TmuxLaunchSelection(tmuxEnabled: enableTmux, mode: effectiveTmuxAutoMode,
                                        herdrEnabled: enableHerdr, zmxEnabled: enableZmx,
-                                       herdrMode: effectiveHerdrAutoMode) },
+                                       herdrMode: effectiveHerdrAutoMode,
+                                       herdrCoreEnabled: enableHerdrCore && connectionProtocol != .mosh,
+                                       rexEnabled: enableRex && connectionProtocol != .mosh,
+                                       rexServerKind: rexServerKind) },
             set: { sel in
+                // Prefill writes the fields directly. Only the picker can turn
+                // a detached session's auto-start into an explicit selection.
+                if retryFailure != nil, initialConfig?.muxResumeTarget != nil {
+                    multiplexerSessionName = ""
+                    onRetryAutoStartEdit?()
+                }
                 enableTmux = sel.tmuxEnabled
                 enableHerdr = sel.herdrEnabled
                 enableZmx = sel.zmxEnabled
+                enableHerdrCore = sel.herdrCoreEnabled
+                enableRex = sel.rexEnabled
+                rexServerKind = sel == .rootplex ? .rootplex : .rex
                 if sel.tmuxEnabled { tmuxAutoMode = sel.mode }
                 if sel.herdrEnabled { herdrAutoMode = sel.herdrMode }
             }
@@ -1185,6 +1291,11 @@ struct SSHConnectionView: View {
                 if connectionProtocol != .mosh {
                     Text("herdr (control)").tag(TmuxLaunchSelection.herdrControl)
                 }
+                if connectionProtocol != .mosh {
+                    Text("herdr-core").tag(TmuxLaunchSelection.herdrCore)
+                    Text("rootplex").tag(TmuxLaunchSelection.rootplex)
+                    Text("Rex").tag(TmuxLaunchSelection.rex)
+                }
                 Text("zmx").tag(TmuxLaunchSelection.zmx)
             }
             .pickerStyle(.menu)
@@ -1199,6 +1310,12 @@ struct SSHConnectionView: View {
                     .foregroundColor(.secondary)
             } else if enableHerdr {
                 Text("Attach to or create herdr session \"\(multiplexerCaptionSessionName)\" on connect")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            } else if tmuxLaunchSelection.wrappedValue.rexEnabled {
+                RexSessionJoinPicker(mode: $rexSessionJoinMode, preferredName: multiplexerCaptionSessionName)
+            } else if tmuxLaunchSelection.wrappedValue == .herdrCore {
+                Text("List the terminals in herdr-core session \"\(multiplexerCaptionSessionName)\" on connect")
                     .font(.caption)
                     .foregroundColor(.secondary)
             } else if enableZmx {
@@ -1241,13 +1358,16 @@ struct SSHConnectionView: View {
     private var profilesConnectionContent: some View {
         VStack(spacing: 0) {
             compactOpenAsHeader
-            
-            InlineProfilesView(
+
+            ProfilesBrowser(
                 splitOption: $splitOption,
                 navigationPath: $inlineProfilesPath,
+                embedded: true,
                 onProfileSelected: { profile, selectedSplitOption in
                     onProfileConnect?(profile, selectedSplitOption)
                 },
+                onProfileNewWindow: allowsNewWindow ? { profile in onProfileConnect?(profile, .newWindow) } : nil,
+                onSwitchSession: chooseSession,
                 onCancel: {
                     if let onClose {
                         onClose()
@@ -1391,20 +1511,23 @@ struct SSHConnectionView: View {
         onFileManagerOpen?(location.endpoint, fileManagerIsSheetOnly ? nil : filePresentation)
     }
 
+    private var placementChoices: [ConnectionPlacement] {
+        paneOptions.choices(includingWindow: allowsNewWindow)
+    }
+
     // Shared with the Screen Sharing form (SSHConnectionView+VNC.swift).
     var compactOpenAsHeader: some View {
+        openAsHeader {
+            ConnectionPlacementPicker(selection: $splitOption, options: placementChoices)
+        }
+    }
+
+    private func openAsHeader<Content: View>(@ViewBuilder content: () -> Content) -> some View {
         VStack(spacing: 0) {
-            VStack(spacing: 0) {
-                Picker("Open As", selection: $splitOption) {
-                    ForEach(SplitOption.allCases, id: \.self) { option in
-                        Text(option.displayName).tag(option)
-                    }
-                }
-                .pickerStyle(.segmented)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
-            .background(sheetThemeColors?.background ?? Color(.systemGroupedBackground))
+            content()
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(sheetThemeColors?.background ?? Color(.systemGroupedBackground))
             
             Divider()
         }
@@ -1422,6 +1545,8 @@ struct SSHConnectionView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
             }
+            // Sits under the sheet's nav bar, whose top edge effect blurs the chips.
+            .modifier(ScrollEdgeEffectHiddenModifier())
             .onAppear {
                 proxy.scrollTo(connectionType, anchor: .center)
             }
@@ -1445,12 +1570,24 @@ struct SSHConnectionView: View {
     private func connectionTypeTabButton(for type: ConnectionType) -> some View {
         let isSelected = connectionType == type
 
+#if targetEnvironment(macCatalyst)
+        // On macOS 27 a Button in this strip stops receiving clicks on the
+        // chips before the selected glass capsule (#763). A tap gesture does not.
+        return connectionTypeTabLabel(for: type, isSelected: isSelected)
+            .contentShape(Capsule())
+            .onTapGesture {
+                selectConnectionType(type)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+#else
         return Button {
             selectConnectionType(type)
         } label: {
             connectionTypeTabLabel(for: type, isSelected: isSelected)
         }
         .buttonStyle(.plain)
+#endif
     }
 
     private func connectionTypeTabLabel(
@@ -1486,6 +1623,8 @@ struct SSHConnectionView: View {
         case .console: return UUID(uuidString: "8B4B6A50-9128-4D16-B90D-4A2E221AA006")!
         case .vnc: return UUID(uuidString: "8B4B6A50-9128-4D16-B90D-4A2E221AA007")!
         case .files: return UUID(uuidString: "8B4B6A50-9128-4D16-B90D-4A2E221AA008")!
+        case .rex: return UUID(uuidString: "8B4B6A50-9128-4D16-B90D-4A2E221AA009")!
+        case .browser: return UUID(uuidString: "8B4B6A50-9128-4D16-B90D-4A2E221AA00A")!
         }
     }
     
@@ -1494,18 +1633,39 @@ struct SSHConnectionView: View {
             if !isQuickConnectAtDefaultState {
                 Image(systemName: statusLineSymbolName)
                     .font(.caption)
-                    .foregroundStyle(isFormValid ? Color.secondary : Color.orange)
+                    .themedForeground(isFormValid ? Color.secondary : Color.orange)
             }
             
             Text(quickConnectHeaderText)
                 .font(isQuickConnectAtDefaultState ? .subheadline : .caption)
-                .foregroundStyle(.secondary)
+                .themedForeground(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
             
             Spacer(minLength: 0)
+            if canSaveAsProfile && onProfileConnect != nil {
+                Button("Save & Connect…") {
+                    isQuickConnectFocused = false
+                    newProfileName = connectionPreviewText
+                    showSaveAndConnect = true
+                }
+                .font(.subheadline)
+                .fixedSize()
+                .disabled(!isFormValid || isConnecting)
+                .alert("Save & Connect", isPresented: $showSaveAndConnect) {
+                    TextField("Profile Name", text: $newProfileName)
+                    Button("Cancel", role: .cancel) {}
+                    Button("Save & Connect") {
+                        connect(savingAs: newProfileName.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    .disabled(newProfileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                } message: {
+                    Text("Create a new profile for \(connectionPreviewText).")
+                }
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // The status text is smaller than the label; keep the field from shifting.
+        .frame(maxWidth: .infinity, minHeight: quickConnectHeaderHeight, alignment: .leading)
     }
     
     // Thin wrappers over the shared key sub-views (extracted alongside
@@ -1544,8 +1704,9 @@ struct SSHConnectionView: View {
     private var compactStatusText: String {
         var parts: [String] = []
         
+        // An address typed as-is is already in the field; leave room for the hint.
         let preview = connectionPreviewText
-        if preview != "user@host" {
+        if preview != "user@host", preview != quickConnectText.trimmingCharacters(in: .whitespacesAndNewlines) {
             parts.append(preview)
         }
         
@@ -1554,7 +1715,7 @@ struct SSHConnectionView: View {
             parts.append(supportingText)
         }
         
-        return parts.joined(separator: " • ")
+        return parts.isEmpty ? preview : parts.joined(separator: " • ")
     }
     
     private var quickConnectHeaderText: String {
@@ -1570,7 +1731,7 @@ struct SSHConnectionView: View {
     }
     
     private var statusLineSymbolName: String {
-        if let errorMessage, !errorMessage.isEmpty {
+        if let errorMessage = formError, !errorMessage.isEmpty {
             return "exclamationmark.triangle.fill"
         }
         
@@ -1579,7 +1740,7 @@ struct SSHConnectionView: View {
     
     private var connectionReadinessText: String {
         if isFormValid {
-            return useJumpHost ? "Ready to connect through a jump host." : "Ready to connect."
+            return jumpHops.isEmpty ? "Ready to connect." : "Ready to connect through a jump host."
         }
         
         if hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1605,13 +1766,21 @@ struct SSHConnectionView: View {
         return "Complete the remaining connection details."
     }
     
+    private var formError: String? {
+        if let commandError { return commandError }
+        if authMethod == .key, selectedKeyID == nil, importedSSHCommand?.identityFile != nil {
+            return String(localized: "No matching identity found. Select an SSH key to continue.")
+        }
+        return errorMessage
+    }
+
     private var compactReadinessText: String {
-        if let errorMessage, !errorMessage.isEmpty {
+        if let errorMessage = formError, !errorMessage.isEmpty {
             return errorMessage
         }
         
         if isFormValid {
-            return useJumpHost ? String(localized: "Ready via jump host") : String(localized: "Ready")
+            return jumpHops.isEmpty ? String(localized: "Ready") : String(localized: "Ready via jump host")
         }
         
         if hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -1638,17 +1807,18 @@ struct SSHConnectionView: View {
     }
     
     private var jumpHostSummaryText: String {
-        guard useJumpHost else { return String(localized: "Optional bastion or proxy host") }
-        
-        let host = jumpHostname.trimmingCharacters(in: .whitespacesAndNewlines)
-        let user = jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        if host.isEmpty || user.isEmpty {
-            return String(localized: "Jump host enabled")
-        }
-        
-        let portNumber = Int(jumpPort) ?? 22
-        return portNumber == 22 ? "\(user)@\(host)" : "\(user)@\(host):\(portNumber)"
+        guard !jumpHops.isEmpty else { return String(localized: "Optional bastion or proxy host") }
+        let chain = jumpHops.map(\.displayName).joined(separator: " → ")
+        return String(localized: "via \(chain)")
+    }
+
+    /// A new hop starts with the target's username and key.
+    private func makeDefaultJumpDraft() -> JumpHostDraft {
+        JumpHostDraft(
+            username: username.trimmingCharacters(in: .whitespacesAndNewlines),
+            authMethod: .key,
+            selectedKeyID: selectedKeyID ?? sshKeyManager.primaryDefaultKeyID
+        )
     }
     
     private var agentForwardingSummaryText: String {
@@ -1734,13 +1904,8 @@ struct SSHConnectionView: View {
         ConnectionEndpoint(
             host: hostname,
             username: username,
-            usesJumpHost: useJumpHost,
-            jumpHost: jumpHostname,
-            jumpPort: jumpPort,
-            jumpUsername: jumpUsername,
-            jumpAuthMethod: jumpAuthMethod,
-            jumpKeyID: jumpSelectedKeyID,
-            hasHostBoundSecret: !password.isEmpty || !jumpPassword.isEmpty
+            jumpHops: jumpHops,
+            hasHostBoundSecret: !password.isEmpty || jumpHops.contains { !$0.password.isEmpty }
         )
     }
 
@@ -1748,14 +1913,10 @@ struct SSHConnectionView: View {
         hostname = endpoint.host
         username = endpoint.username
 
-        useJumpHost = endpoint.usesJumpHost
-        guard endpoint.usesJumpHost else { return }
-        isJumpHostExpanded = true
-        jumpHostname = endpoint.jumpHost
-        jumpPort = endpoint.jumpPort
-        jumpUsername = endpoint.jumpUsername
-        jumpAuthMethod = endpoint.jumpAuthMethod
-        jumpSelectedKeyID = endpoint.jumpKeyID
+        jumpHops = endpoint.jumpHops
+        if !jumpHops.isEmpty {
+            isJumpHostExpanded = true
+        }
     }
 
     private func selectConnectionType(_ type: ConnectionType) {
@@ -1781,13 +1942,12 @@ struct SSHConnectionView: View {
         guard !hasInitialized else { return }
         hasInitialized = true
         
-        isQuickConnectFocused = true
+        isQuickConnectFocused = initialConfig == nil
         
         if let defaultKeyID = sshKeyManager.primaryDefaultKeyID,
            sshKeyManager.findKey(id: defaultKeyID) != nil {
             authMethod = .key
             selectedKeyID = defaultKeyID
-            jumpSelectedKeyID = defaultKeyID
         }
         
         if let config = initialConfig {
@@ -1796,15 +1956,13 @@ struct SSHConnectionView: View {
             username = config.username
             
             switch config.authMethod {
-            case .password:
-                authMethod = .password
-                password = ""
-            case .savedPassword:
+            case .password, .savedPassword:
                 authMethod = .password
                 password = ""
             case .key(let keyID):
                 authMethod = .key
-                selectedKeyID = keyID
+                let hint = config.keyResolutionHints?[keyID.uuidString]
+                selectedKeyID = sshKeyManager.resolveKey(id: keyID, hint: hint)?.id ?? keyID
             case .keyboardInteractive:
                 authMethod = .keyboardInteractive
             case .none:
@@ -1815,26 +1973,17 @@ struct SSHConnectionView: View {
                 authMethod = .none
             }
             
-            enableTmux = config.tmuxAutoEnable
-            tmuxAutoMode = config.tmuxAutoMode
-            enableHerdr = config.herdrAutoEnable
-            herdrAutoMode = config.herdrAutoMode
-            enableZmx = config.zmxAutoEnable
-            launchCommand = config.launchCommand ?? ""
-            launchCommandMode = config.launchCommandMode
-            restoreCarriedOverrides(terminalType: config.terminalType,
-                                    multiplexerSessionName: config.multiplexerSessionName,
-                                    host: config.host,
-                                    username: config.username,
-                                    port: config.port)
-            errorMessage = "Authentication failed. Please check your credentials."
+            restoreSSHOptions(from: config)
+            if let retryFailure {
+                errorMessage = "\(retryFailure.title). \(retryFailure.guidance)"
+            }
         }
-        
-        if let selection = initialBrowseSelection {
+
+        if retryFailure == nil, let selection = initialBrowseSelection {
             applyBrowseSelection(selection)
         }
     }
-    
+
     private func handleConnectionViewTask() async {
 #if targetEnvironment(macCatalyst)
         localShellsAvailable = await HelperConnection.shared.ensureLocalShellsAvailable()
@@ -1843,16 +1992,7 @@ struct SSHConnectionView: View {
         cachedConsoleCapableAccounts = computeConsoleCapableAccounts()
         
         if let config = initialConfig, authMethod == .password {
-            do {
-                let savedPassword = try await SSHPasswordManager.shared.loadPassword(
-                    host: config.host,
-                    port: config.port,
-                    username: config.username
-                )
-                password = savedPassword
-            } catch {
-                // No saved password or load failed - leave empty for user to enter
-            }
+            await prefillPassword(host: config.host, user: config.username, port: config.port)
         }
     }
     
@@ -1860,7 +2000,7 @@ struct SSHConnectionView: View {
     
     /// Whether the form has enough data to save as a profile (host and username minimum)
     private var canSaveAsProfile: Bool {
-        !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        commandError == nil && !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
     
@@ -1876,7 +2016,7 @@ struct SSHConnectionView: View {
         }
         
         // Console/Browse connections happen by tapping an instance directly (no Connect button)
-        if connectionType == .console || connectionType == .browse || connectionType == .files {
+        if connectionType == .console || connectionType == .browse || connectionType == .files || connectionType == .rex {
             return true
         }
 
@@ -1886,6 +2026,7 @@ struct SSHConnectionView: View {
         }
 
         // SSH target validation
+        guard commandError == nil else { return false }
         let basicValid = !hostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         isPortValid
@@ -1903,35 +2044,8 @@ struct SSHConnectionView: View {
             targetAuthValid = basicValid  // No additional auth validation needed
         }
         
-        // If using jump host, validate jump host fields too
-        if useJumpHost {
-            let jumpBasicValid = !jumpHostname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            !jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            isJumpPortValid
-            
-            let jumpAuthValid: Bool
-            switch jumpAuthMethod {
-            case .password:
-                jumpAuthValid = jumpBasicValid && !jumpPassword.isEmpty
-            case .key:
-                jumpAuthValid = jumpBasicValid && jumpSelectedKeyID != nil
-            case .keyboardInteractive:
-                jumpAuthValid = jumpBasicValid  // Server drives the prompts; no field required
-            case .none:
-                jumpAuthValid = jumpBasicValid  // No additional auth validation needed
-            }
-            
-            return targetAuthValid && jumpAuthValid
-        }
-        
-        return targetAuthValid
-    }
-    
-    private var isJumpPortValid: Bool {
-        if let portNum = Int(jumpPort), portNum > 0 && portNum <= 65535 {
-            return true
-        }
-        return false
+        // Every jump hop must build too
+        return targetAuthValid && jumpHops.allSatisfy { (try? $0.build(sshKeyManager: sshKeyManager)) != nil }
     }
     
     private var isPortValid: Bool {
@@ -1957,23 +2071,9 @@ struct SSHConnectionView: View {
             authType = .none
         }
         
-        let jumpAuthType: SSHAuthType?
-        if useJumpHost {
-            switch jumpAuthMethod {
-            case .password:
-                jumpAuthType = saveJumpPassword ? .savedPassword : .password
-            case .key:
-                let keyID = jumpSelectedKeyID ?? UUID()
-                let fingerprint = SSHKeyManager.shared.findKey(id: keyID)?.fingerprint
-                jumpAuthType = .key(keyID, fingerprint: fingerprint)
-            case .keyboardInteractive:
-                jumpAuthType = .keyboardInteractive
-            case .none:
-                jumpAuthType = SSHAuthType.none
-            }
-        } else {
-            jumpAuthType = nil
-        }
+        let firstHop = jumpHops.first
+        let jumpAuthType = firstHop?.historyAuthType
+        let relays = connectionProtocol == .trzsz
         
         let agentConfig: SSHAgentConfig? = enableAgentForwarding
         ? SSHAgentConfig(
@@ -2008,7 +2108,7 @@ struct SSHConnectionView: View {
         // Build key resolution hints for cross-device key matching
         var keyIDs: [UUID] = []
         if let keyID = authType.keyID { keyIDs.append(keyID) }
-        if let jumpKeyID = jumpAuthType?.keyID { keyIDs.append(jumpKeyID) }
+        keyIDs += jumpHops.compactMap { $0.historyAuthType.keyID }
         let hints = keyIDs.isEmpty ? nil : KeyResolutionHint.hintsDict(forKeyIDs: keyIDs)
 
         var entry = SSHConnectionHistoryEntry(
@@ -2017,9 +2117,9 @@ struct SSHConnectionView: View {
             port: Int(port) ?? 22,
             authType: authType,
             connectionProtocol: connectionProtocol,
-            jumpHost: useJumpHost ? jumpHostname.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
-            jumpPort: useJumpHost ? (Int(jumpPort) ?? 22) : nil,
-            jumpUsername: useJumpHost ? jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines) : nil,
+            jumpHost: firstHop?.trimmedHost,
+            jumpPort: firstHop.map { $0.portNumber ?? 22 },
+            jumpUsername: firstHop?.trimmedUsername,
             jumpAuthType: jumpAuthType,
             hssShorthand: currentHSSShorthand,
             agentConfig: agentConfig,
@@ -2043,13 +2143,20 @@ struct SSHConnectionView: View {
                 port: Int(port) ?? 22),
             keyResolutionHints: hints
         )
-        entry.tsshRelay = useJumpHost && connectionProtocol == .trzsz ? tsshRelay : nil
+        entry.tsshRelay = relays ? firstHop?.tsshRelay : nil
+        entry.herdrCoreAutoEnable = enableHerdrCore && connectionProtocol != .mosh ? true : nil
+        entry.rexAutoEnable = enableRex && connectionProtocol != .mosh ? true : nil
+        entry.rexServerKind = enableRex && connectionProtocol != .mosh ? rexServerKind : nil
+        entry.rexSessionJoinMode = entry.rexServerKind == nil ? nil : rexSessionJoinMode
+        let extraHops = jumpHops.dropFirst().map { $0.historyHop(relays: relays) }
+        entry.extraJumpHops = extraHops.isEmpty ? nil : extraHops
         return entry
     }
     
     // MARK: - Actions
     
-    private func connect() {
+    private func connect(savingAs profileName: String? = nil) {
+        guard !isConnecting, connectionType != .ssh || commandError == nil else { return }
         // Clear previous errors
         errorMessage = nil
         
@@ -2113,27 +2220,11 @@ struct SSHConnectionView: View {
             cachedIP = nil
         }
         
-        // Build jump host config if enabled (shared builder — same fields
-        // and validation messages as the extracted jump form section)
-        var jumpConfig: SSHConfig.JumpHostConfig?
+        // Build the jump chain; relays only apply to tssh
+        let jumpChain: [SSHConfig.JumpHostConfig]
         do {
-            jumpConfig = try JumpHostFormSection.buildJumpHostConfig(
-                useJumpHost: useJumpHost,
-                hostname: jumpHostname,
-                port: jumpPort,
-                username: jumpUsername,
-                authMethod: jumpAuthMethod,
-                password: jumpPassword,
-                selectedKeyID: jumpSelectedKeyID,
-                sshKeyManager: sshKeyManager
-            )
-            if connectionProtocol == .trzsz, let jump = jumpConfig {
-                var relay = tsshRelay
-                relay?.boundJump = TSSHRelayIdentity(host: jump.host, port: jump.port, username: jump.username)
-                try relay?.validate(host: jump.host, port: jump.port, username: jump.username,
-                    defaultPortMin: TrzszConfig.preferredUDPPortMin, defaultPortMax: TrzszConfig.preferredUDPPortMax)
-                jumpConfig?.tsshRelay = relay
-            }
+            jumpChain = try JumpHostDraft.buildChain(jumpHops, sshKeyManager: sshKeyManager,
+                                                     relays: connectionProtocol == .trzsz)
         } catch {
             errorMessage = (error as? JumpHostFormSection.BuildError)?.message ?? error.localizedDescription
             return
@@ -2185,6 +2276,10 @@ struct SSHConnectionView: View {
 
         switch authMethod {
         case .password:
+            guard !prefilledPasswordIsStale else {
+                password = ""
+                return
+            }
             resolvedAuthMethod = .password(password)
 
         case .key:
@@ -2215,7 +2310,7 @@ struct SSHConnectionView: View {
             username: trimmedUsername,
             authMethod: resolvedAuthMethod,
             cachedIP: cachedIP,
-            jumpHost: jumpConfig,
+            jumpHost: jumpChain.first,
             hssShorthand: currentHSSShorthand,
             cloudInstanceLabel: selectedCloudInstanceLabel,
             agentConfig: agentConfig,
@@ -2225,10 +2320,15 @@ struct SSHConnectionView: View {
             launchCommand: trimmedLaunchCommand.isEmpty ? nil : trimmedLaunchCommand,
             launchCommandMode: launchCommandMode
         )
+        config.jumpChain = jumpChain
         config.fallbackKeyIDs = fallbackKeyIDs
         config.herdrAutoEnable = enableHerdr
         config.herdrAutoMode = effectiveHerdrAutoMode
         config.zmxAutoEnable = enableZmx
+        config.herdrCoreAutoEnable = enableHerdrCore && connectionProtocol != .mosh
+        config.rexAutoEnable = enableRex && connectionProtocol != .mosh
+        config.rexServerKind = enableRex && connectionProtocol != .mosh ? rexServerKind : nil
+        config.rexSessionJoinMode = config.rexServerKind == nil ? nil : rexSessionJoinMode
 
         // Apply the GPG agent config after the SSHConfig is built —
         // the convenience initializers above don't carry it.
@@ -2252,39 +2352,53 @@ struct SSHConnectionView: View {
             return
         }
         
-        // Start connecting
+        // A profile must never point to a password we failed to save.
+        do {
+            var profileConfig = config
+            if saveToRetryProfile || profileName != nil {
+                profileConfig.keyResolutionHints = KeyResolutionHint.hints(for: config)
+            }
+            let submission = SSHProfileSubmission(
+                config: profileConfig, passwordDraft: passwordDraft, savePassword: savePassword,
+                hops: jumpHops.map { .init(originalIndex: $0.originalIndex, savePassword: $0.savePassword) }
+            )
+            try submission.save(to: retryProfile, saveToRetryProfile: &saveToRetryProfile,
+                                creatingProfile: profileName != nil) { value, host, port, username in
+                try SSHPasswordManager.shared.savePassword(value, host: host, port: port, username: username)
+            }
+            if let profileName, let onProfileConnect {
+                var profile = try ConnectionProfileManager.shared.createProfile(
+                    name: profileName, sshConfig: submission.config, connectionProtocol: connectionProtocol
+                )
+                // Keep one-time credentials only for this connection.
+                profile.sshConfig = config
+                isConnecting = true
+                onProfileConnect(profile, splitOption)
+                close()
+                return
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+            return
+        }
+
         isConnecting = true
-        
-        // Save passwords to Keychain if requested
-        if authMethod == .password && savePassword && !password.isEmpty {
-            // Don't block connection on password save failure
-            _ = try? SSHPasswordManager.shared.savePassword(
-                password,
-                host: trimmedHost,
-                port: portNum,
-                username: trimmedUsername
-            )
-        }
-        
-        // Save jump host password if requested
-        if useJumpHost && jumpAuthMethod == .password && saveJumpPassword && !jumpPassword.isEmpty,
-           let jumpPortNum = Int(jumpPort) {
-            let trimmedJumpHost = jumpHostname.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedJumpUsername = jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Don't block connection on password save failure
-            _ = try? SSHPasswordManager.shared.savePassword(
-                jumpPassword,
-                host: trimmedJumpHost,
-                port: jumpPortNum,
-                username: trimmedJumpUsername
-            )
-        }
-        
-        // Preserve the profile's theme and provenance when its populated form opens.
-        if var profile = quickConnectProfile,
-           profile.sshConfig.host == config.host,
-           profile.sshConfig.username == config.username,
+
+        // Transport overrides belong to the exact destination, even after a hop edit.
+        let destinationProfile: ConnectionProfile?
+        if let profile = quickConnectProfile,
            profile.connectionProtocol == connectionProtocol,
+           profile.sshConfig.host == config.host,
+           profile.sshConfig.port == config.port,
+           profile.sshConfig.username == config.username {
+            destinationProfile = profile
+        } else {
+            destinationProfile = nil
+        }
+
+        // Only the original route counts as a session of the saved profile.
+        if var profile = destinationProfile,
+           profile.sshConfig.reachesSameAccount(as: config),
            let onProfileConnect {
             profile.sshConfig = config
             onProfileConnect(profile, splitOption)
@@ -2292,14 +2406,22 @@ struct SSHConnectionView: View {
             return
         }
 
-        // Call the appropriate connection callback based on connection type
         if connectionProtocol == .mosh, let moshCallback = onMoshConnect {
-            // Create MoshConfig from SSHConfig
-            let moshConfig = MoshConfig(sshConfig: config)
+            let moshConfig = MoshConfig(
+                sshConfig: config,
+                udpPorts: destinationProfile?.moshUDPPorts ?? MoshConfig.preferredUDPPorts
+            )
             moshCallback(moshConfig, splitOption)
         } else if connectionProtocol == .trzsz, let trzszCallback = onTrzszConnect {
-            // Create TrzszConfig from SSHConfig
-            let trzszConfig = TrzszConfig(sshConfig: config, transportMode: .preferred)
+            let trzszConfig = TrzszConfig(
+                sshConfig: config,
+                transportMode: destinationProfile?.trzszTransportMode.resolved ?? .preferred,
+                udpPortMin: destinationProfile?.trzszPortMin ?? TrzszConfig.preferredUDPPortMin,
+                udpPortMax: destinationProfile?.trzszPortMax ?? TrzszConfig.preferredUDPPortMax,
+                serverPath: destinationProfile?.trzszServerPath,
+                mtu: destinationProfile?.trzszMTU ?? 0,
+                connectTimeoutSec: destinationProfile?.trzszConnectTimeoutSec
+            )
             trzszCallback(trzszConfig, splitOption)
         } else {
             // Standard SSH connection
@@ -2310,9 +2432,39 @@ struct SSHConnectionView: View {
         close()
     }
     
+    private func chooseSession(for profileID: UUID) {
+        let sessions = ProfileSession.open(for: profileID)
+        if sessions.isEmpty {
+            sessionUnavailable = true
+        } else if sessions.count == 1 {
+            switchToSession(sessions[0])
+        } else {
+            sessionChoices = sessions
+        }
+    }
+
+    private func switchToSession(_ session: ProfileSession) {
+        guard let current = ProfileSession.open(for: session.profileID).first(where: { $0.id == session.id }) else {
+            sessionUnavailable = true
+            return
+        }
+        isQuickConnectFocused = false
+        close()
+        PushNotificationRouter.navigate(to: current.target)
+    }
+
+    private func openQuickConnectProfile(_ profile: ConnectionProfile) {
+        guard !isConnecting, let onProfileConnect,
+              let current = ConnectionProfileManager.shared.profiles.first(where: { $0.id == profile.id }),
+              current.isAvailableOnCurrentPlatform else { return }
+        isConnecting = true
+        isQuickConnectFocused = false
+        onProfileConnect(current, splitOption)
+        close()
+    }
+
     private func handleQuickConnect() {
-        // Fields are already filled by real-time parsing from .onChange
-        // Just validate and connect
+        guard commandError == nil else { return }
 
         // vnc:// text already switched to the Screen Sharing form
         if connectionType == .vnc {
@@ -2335,7 +2487,7 @@ struct SSHConnectionView: View {
         }
         
         // Try to restore auth method from history if not already set by Tab completion
-        if authMethod == .password && password.isEmpty {
+        if importedSSHCommand == nil && quickConnectProfile == nil && authMethod == .password && password.isEmpty {
             // Look for matching entry to restore auth method
             let portNum = Int(port) ?? 22
             let matchingEntry = historyManager.entries.first {
@@ -2434,14 +2586,103 @@ struct SSHConnectionView: View {
         guard carriedOverrideEndpoint != endpoint else { return }
         terminalType = ""
         multiplexerSessionName = ""
+        if carriedOverrideEndpoint != nil { rexSessionJoinMode = .server }
         carriedOverrideEndpoint = nil
     }
 
+    private var prefilledPasswordIsStale: Bool {
+        guard passwordDraft.isPrefilled else { return false }
+        let current = Int(port).flatMap {
+            SSHPasswordManager.shared.findPassword(host: hostname, port: $0, username: username)
+        }
+        return passwordDraft.isStale(current: current)
+    }
+
+    private func prefillPassword(host: String, user: String, port: Int) async {
+        let manager = SSHPasswordManager.shared
+        guard canFillPassword(host: host, user: user, port: port),
+              let entry = manager.findPassword(host: host, port: port, username: user),
+              let value = try? await manager.loadPassword(connectionKey: entry.connectionKey),
+              !Task.isCancelled, canFillPassword(host: host, user: user, port: port) else { return }
+        let draft = SSHPasswordDraft(prefilling: value, entry: entry)
+        guard !draft.isStale(current: manager.findPassword(host: host, port: port, username: user)) else { return }
+        passwordDraft = draft
+    }
+
+    /// A password request can finish after a different suggestion or command
+    /// has replaced the endpoint, or after the user typed a password.
+    private func canFillPassword(host: String, user: String, port: Int) -> Bool {
+        importedSSHCommand == nil && authMethod == .password && password.isEmpty &&
+        currentEndpointIdentity == endpointIdentity(host: host, username: user, port: port)
+    }
+
+    /// A new command must never inherit credentials, startup commands or
+    /// forwarding permissions from a previous connection.
+    private func resetQuickConnectSettings() {
+        quickConnectProfile = nil
+        importedSSHCommand = nil
+        connectionProtocol = .ssh
+        currentHSSShorthand = nil
+        password = ""
+        selectedKeyID = sshKeyManager.primaryDefaultKeyID
+        authMethod = selectedKeyID == nil ? .password : .key
+        jumpHops = []
+        enableAgentForwarding = false
+        agentForwardAllKeys = true
+        agentSelectedKeyIDs = []
+        agentApprovalMode = .perRequest
+        enableGPGAgentForwarding = false
+        enableAskpass = false
+        portForwards = []
+        launchCommand = ""
+        enableTmux = false
+        enableHerdr = false
+        enableZmx = false
+        enableHerdrCore = false
+        enableRex = false
+        dropCarriedOverridesIfNotFor(nil)
+    }
+
+    private func applySSHCommand(_ command: QuickConnectSSHCommand) {
+        importedSSHCommand = command
+        hostname = command.destination.host
+        username = command.destination.username ?? UserPreferences.effectiveUsername
+        port = String(command.destination.portOrDefault)
+        if let identity = command.identityFile {
+            selectedKeyID = SSHCommandParser.findKeyByIdentityPath(identity, exactOnly: true)
+            authMethod = .key
+        }
+        let jumpKey = sshKeyManager.primaryDefaultKeyID
+        jumpHops = command.hops.map { hop in
+            JumpHostDraft(hostname: hop.host, port: String(hop.portOrDefault), username: hop.username ?? username,
+                          authMethod: jumpKey == nil ? .password : .key, selectedKeyID: jumpKey)
+        }
+        enableAgentForwarding = command.forwardAgent
+        portForwards = command.forwards
+    }
+
+    /// Apply edits before the next Tab or Return. A deferred text observer
+    /// could overwrite the settings just restored by a profile selection.
     private func updateFieldsFromQuickConnect(_ text: String) {
-        // Clear suggestion detail and cloud label when user types (unless Tab-completed)
-        // These will be set again if a suggestion is accepted
+        quickConnectText = text
         selectedSuggestionDetail = nil
         selectedCloudInstanceLabel = nil
+        commandError = nil
+        errorMessage = nil
+
+        do {
+            let command = try QuickConnectSSHCommand.parse(text)
+            if command != nil || importedSSHCommand != nil || quickConnectProfile != nil {
+                resetQuickConnectSettings()
+            }
+            if let command {
+                applySSHCommand(command)
+                return
+            }
+        } catch {
+            commandError = error.localizedDescription
+            return
+        }
 
         // vnc://host[:port] switches to the Screen Sharing form
         if let vncTarget = Self.parseVNCQuickConnect(text) {
@@ -2504,24 +2745,22 @@ struct SSHConnectionView: View {
 
         // Update jump host fields if present in quick connect
         if parsed.hasJumpHost {
-            useJumpHost = true
-            jumpHostname = parsed.jumpHost ?? ""
-            jumpUsername = parsed.jumpUsername ?? ""
-            if let parsedJumpPort = parsed.jumpPort {
-                jumpPort = "\(parsedJumpPort)"
-            } else {
-                jumpPort = "22"
-            }
+            // Quick connect names a single hop
+            var hop = jumpHops.first ?? JumpHostDraft()
+            hop.hostname = parsed.jumpHost ?? ""
+            hop.username = parsed.jumpUsername ?? ""
+            hop.port = parsed.jumpPort.map { "\($0)" } ?? "22"
             // Default jump host to same key auth as main connection
-            if authMethod == .key && jumpSelectedKeyID == nil {
-                jumpAuthMethod = .key
-                jumpSelectedKeyID = selectedKeyID
+            if authMethod == .key && hop.selectedKeyID == nil {
+                hop.authMethod = .key
+                hop.selectedKeyID = selectedKeyID
             }
+            jumpHops = [hop]
         } else if !text.lowercased().contains(" via ") {
             // Only reset jump host if user isn't typing "via" syntax
             // This prevents clearing fields while user types
-            if jumpHostname.isEmpty && jumpUsername.isEmpty {
-                useJumpHost = false
+            if jumpHops.count == 1, jumpHops[0].trimmedHost.isEmpty, jumpHops[0].trimmedUsername.isEmpty {
+                jumpHops = []
             }
         }
     }
@@ -2560,20 +2799,17 @@ struct SSHConnectionView: View {
             
             // Populate jump host if detected from ProxyCommand
             if resolution.hasJumpHost {
-                useJumpHost = true
-                jumpHostname = resolution.jumpHost ?? ""
-                jumpPort = "\(resolution.jumpPort)"
-                if let jUser = resolution.jumpUsername {
-                    jumpUsername = jUser
-                } else {
-                    // Default to current system user
-                    jumpUsername = UserPreferences.effectiveUsername
-                }
+                var hop = jumpHops.first ?? JumpHostDraft()
+                hop.hostname = resolution.jumpHost ?? ""
+                hop.port = "\(resolution.jumpPort)"
+                // Default to current system user
+                hop.username = resolution.jumpUsername ?? UserPreferences.effectiveUsername
                 // Default jump host to same key auth as main connection
                 if authMethod == .key {
-                    jumpAuthMethod = .key
-                    jumpSelectedKeyID = selectedKeyID
+                    hop.authMethod = .key
+                    hop.selectedKeyID = selectedKeyID
                 }
+                jumpHops = [hop]
             }
             
         } catch {
@@ -2619,74 +2855,21 @@ struct SSHConnectionView: View {
 
         // Always check for a saved password, regardless of recorded auth type
         if authMethod == .password {
-            Task {
-                do {
-                    let savedPassword = try await SSHPasswordManager.shared.loadPassword(
-                        host: entry.host,
-                        port: entry.port,
-                        username: entry.username
-                    )
-                    password = savedPassword
-                } catch {
-                    // No saved password or load failed - leave empty for user to enter
-                }
-            }
+            Task { await prefillPassword(host: entry.host, user: entry.username, port: entry.port) }
         }
         
         // Restore jump host settings if present
         if entry.hasJumpHost {
-            useJumpHost = true
-            jumpHostname = entry.jumpHost ?? ""
-            jumpPort = "\(entry.jumpPort ?? 22)"
-            jumpUsername = entry.jumpUsername ?? ""
-            
-            // Restore jump host auth method
-            tsshRelay = entry.tsshRelay
-            if let jumpAuth = entry.jumpAuthType {
-                switch jumpAuth {
-                case .password, .savedPassword:
-                    jumpAuthMethod = .password
-                    jumpPassword = "" // Will check for saved password below
-                case .key(_, _):
-                    // Use enhanced resolution with hints
-                    if let resolvedKey = ConnectionKeyResolver.resolveJumpHostFromHistory(
-                        jumpAuthType: jumpAuth,
-                        hints: entry.keyResolutionHints,
-                        connectionIdentity: entry.connectionIdentity
-                    ) {
-                        jumpAuthMethod = .key
-                        jumpSelectedKeyID = resolvedKey.id
-                    } else {
-                        jumpAuthMethod = .key
-                        jumpSelectedKeyID = nil
-                    }
-                case .keyboardInteractive:
-                    jumpAuthMethod = .keyboardInteractive
-                case .none:
-                    jumpAuthMethod = .none  // Tailscale/WireGuard pre-authenticated
-                case .unknown:
-                    jumpAuthMethod = .none  // Newer app's auth type; shown as None
-                }
+            var hops = JumpHostDraft.drafts(from: entry)
+            // The first hop honours this device's key override
+            if let jumpAuth = entry.jumpAuthType, case .key = jumpAuth, !hops.isEmpty {
+                hops[0].selectedKeyID = ConnectionKeyResolver.resolveJumpHostFromHistory(
+                    jumpAuthType: jumpAuth,
+                    hints: entry.keyResolutionHints,
+                    connectionIdentity: entry.connectionIdentity
+                )?.id
             }
-
-            // Always check for a saved jump host password
-            if jumpAuthMethod == .password {
-                let jumpHost = entry.jumpHost ?? ""
-                let jumpPortNum = entry.jumpPort ?? 22
-                let jumpUser = entry.jumpUsername ?? ""
-                Task {
-                    do {
-                        let savedPassword = try await SSHPasswordManager.shared.loadPassword(
-                            host: jumpHost,
-                            port: jumpPortNum,
-                            username: jumpUser
-                        )
-                        self.jumpPassword = savedPassword
-                    } catch {
-                        // No saved password or load failed - leave empty for user to enter
-                    }
-                }
-            }
+            jumpHops = hops
         }
         
         // Restore agent forwarding settings if present
@@ -2729,6 +2912,11 @@ struct SSHConnectionView: View {
         enableHerdr = entry.herdrAutoEnable ?? false
         herdrAutoMode = entry.herdrAutoMode ?? .regular
         enableZmx = entry.zmxAutoEnable ?? false
+        enableHerdrCore = entry.herdrCoreAutoEnable ?? false
+        enableRex = entry.rexAutoEnable ?? false
+        rexServerKind = entry.rexServerKind ?? .rex
+        let sameEndpoint = endpointIdentity(host: entry.host, username: entry.username, port: entry.port) == currentEndpointIdentity
+        rexSessionJoinMode = sameEndpoint ? entry.rexSessionJoinMode ?? .server : .server
 
         // Restore launch command if present
         launchCommand = entry.launchCommand ?? ""
@@ -2749,11 +2937,11 @@ struct SSHConnectionView: View {
         // Set protocol from profile
         connectionProtocol = profile.connectionProtocol
         
-        // Set basic connection fields
-        quickConnectText = config.port == 22
-        ? "\(config.username)@\(config.host)"
-        : "\(config.username)@\(config.host):\(config.port)"
-        
+        // Use the stored endpoint directly, including unbracketed IPv6 hosts.
+        hostname = config.host
+        username = config.username
+        port = String(config.port)
+
         // Set auth method
         switch config.authMethod {
         case .password, .savedPassword:
@@ -2776,70 +2964,18 @@ struct SSHConnectionView: View {
 
         // Always check for a saved password, regardless of recorded auth type
         if authMethod == .password {
-            let host = config.host
-            let port = config.port
-            let username = config.username
-            Task {
-                do {
-                    let savedPassword = try await SSHPasswordManager.shared.loadPassword(
-                        host: host,
-                        port: port,
-                        username: username
-                    )
-                    password = savedPassword
-                } catch {
-                    // No saved password or load failed - leave empty for user to enter
-                }
-            }
+            Task { await prefillPassword(host: config.host, user: config.username, port: config.port) }
         }
         
-        // Set jump host settings if present
-        tsshRelay = config.jumpHost?.tsshRelay
-        if let jumpConfig = config.jumpHost {
-            useJumpHost = true
-            jumpHostname = jumpConfig.host
-            jumpPort = "\(jumpConfig.port)"
-            jumpUsername = jumpConfig.username
-            
-            switch jumpConfig.authMethod {
-            case .password, .savedPassword:
-                jumpAuthMethod = .password
-                jumpPassword = "" // Will check for saved password below
-            case .key(let keyID):
-                if sshKeyManager.findKey(id: keyID) != nil {
-                    jumpAuthMethod = .key
-                    jumpSelectedKeyID = keyID
-                } else {
-                    jumpAuthMethod = .password
-                }
-            case .keyboardInteractive:
-                jumpAuthMethod = .keyboardInteractive
-            case .none:
-                jumpAuthMethod = .none  // Tailscale/WireGuard pre-authenticated
-            case .unknown:
-                jumpAuthMethod = .none  // Newer app's auth type; shown as None
-            }
+        restoreSSHOptions(from: config)
+    }
 
-            // Always check for a saved jump host password
-            if jumpAuthMethod == .password {
-                let jumpHost = jumpConfig.host
-                let jumpPortNum = jumpConfig.port
-                let jumpUser = jumpConfig.username
-                Task {
-                    do {
-                        let savedPassword = try await SSHPasswordManager.shared.loadPassword(
-                            host: jumpHost,
-                            port: jumpPortNum,
-                            username: jumpUser
-                        )
-                        self.jumpPassword = savedPassword
-                    } catch {
-                        // No saved password or load failed - leave empty for user to enter
-                    }
-                }
-            }
-        } else {
-            useJumpHost = false
+    private func restoreSSHOptions(from config: SSHConfig) {
+        // Saved hop passwords stay in the Keychain.
+        jumpHops = config.jumpChain.enumerated().map { index, hop in
+            var draft = JumpHostDraft(config: hop, hints: config.keyResolutionHints)
+            draft.originalIndex = index
+            return draft
         }
         
         // Set agent forwarding settings
@@ -2865,6 +3001,10 @@ struct SSHConnectionView: View {
         enableHerdr = config.herdrAutoEnable
         herdrAutoMode = config.herdrAutoMode
         enableZmx = config.zmxAutoEnable
+        enableHerdrCore = config.herdrCoreAutoEnable
+        enableRex = config.rexAutoEnable
+        rexServerKind = config.rexServerKind ?? .rex
+        rexSessionJoinMode = config.rexSessionJoinMode ?? .server
 
         // Set launch command
         launchCommand = config.launchCommand ?? ""
@@ -2879,113 +3019,50 @@ struct SSHConnectionView: View {
 
     }
     
-    /// Handle unified suggestion acceptance (history or cloud instance)
+    /// The field has already applied the completion text. Now restore the
+    /// details that are specific to the chosen suggestion.
     private func handleUnifiedSuggestionAccepted(_ suggestion: AnyQuickConnectSuggestion) {
-        quickConnectProfile = nil
-        // Defer setting suggestion detail and cloud label until after SwiftUI's update cycle
-        // processes the text change. This prevents updateFieldsFromQuickConnect (triggered by
-        // .onChange) from immediately clearing these values after we set them.
-        Task { @MainActor in
-            // Update detail text display
-            selectedSuggestionDetail = suggestion.detailText
-            
-            switch suggestion.sourceType {
-            case .history:
-                // Clear cloud instance label for history entries
-                selectedCloudInstanceLabel = nil
-                // Find the original history entry and restore auth settings
-                if let entry = historyManager.entries.first(where: { $0.id == suggestion.id }) {
-                    handleSuggestionAccepted(entry)
-                }
-                
-            case .cloudInstance:
-                // Store the cloud instance label for use in tab name
-                // displayString is the VM label (e.g., "gpu1")
+        selectedSuggestionDetail = suggestion.detailText
+        switch suggestion.sourceType {
+        case .profile:
+            guard let profile = ConnectionProfileManager.shared.profiles.first(where: { $0.id == suggestion.id }),
+                  profile.isAvailableOnCurrentPlatform else { return }
+            switch profile.connectionProtocol {
+            case .local, .browser: openQuickConnectProfile(profile)
+            case .vnc: applyVNCProfile(profile)
+            case .kvm: applyKVMProfile(profile)
+            case .ssh, .mosh, .trzsz: handleProfileAccepted(profile)
+            }
+        case .history:
+            if let entry = historyManager.entries.first(where: { $0.id == suggestion.id }) {
+                handleSuggestionAccepted(entry)
+            }
+        case .cloudInstance, .localNetwork:
+            let isCloud = suggestion.sourceType == .cloudInstance
+            if isCloud {
                 selectedCloudInstanceLabel = suggestion.displayString
-                
-                // Try to find a matching history entry for this cloud instance's host
-                // to restore saved auth settings (key, agent forwarding, jump host, etc.)
-                let parsed = QuickConnectParser.parse(suggestion.completionString)
-                if let host = parsed.host {
-                    // Look for history entries with the same host (IP address)
-                    // entries is sorted by lastUsed descending, so first match is most recent
-                    // Prefer entries with connectionProtocol set (newer format) over legacy nil entries
-                    let matchingEntries = historyManager.entries.filter { $0.host == host }
-                    let matchingEntry = matchingEntries.first(where: { $0.connectionProtocol != nil })
-                    ?? matchingEntries.first
-                    if let matchingEntry {
-                        handleSuggestionAccepted(matchingEntry)
-                        return
-                    }
-                }
-                
-                // No matching history - fall back to default key if available
-                if selectedKeyID != nil {
-                    authMethod = .key
-                }
-                
-            case .localNetwork:
-                // Clear cloud instance label for local network entries
-                selectedCloudInstanceLabel = nil
-
-                // Discovered Screen Sharing hosts complete to vnc:// — the
-                // text change already populated the VNC form; SSH history
-                // restoration doesn't apply.
-                if Self.parseVNCQuickConnect(suggestion.completionString) != nil {
-                    return
-                }
-
-                // Local network suggestions may have a matched history entry embedded
-                // Try to find matching history by hostname to restore auth settings
-                let parsed = QuickConnectParser.parse(suggestion.completionString)
-                if let host = parsed.host {
-                    // Look for history entries with the same host (hostname or IP)
-                    // entries is sorted by lastUsed descending, so first match is most recent
-                    // Prefer entries with connectionProtocol set (newer format) over legacy nil entries
-                    let hostLower = host.lowercased()
-                    let hostWithoutLocal = hostLower.replacingOccurrences(of: ".local", with: "")
-                    
-                    let matchingEntries = historyManager.entries.filter {
-                        $0.host.lowercased() == hostLower ||
-                        $0.host.lowercased() == hostWithoutLocal
-                    }
-                    let matchingEntry = matchingEntries.first(where: { $0.connectionProtocol != nil })
-                    ?? matchingEntries.first
-                    if let matchingEntry {
-                        handleSuggestionAccepted(matchingEntry)
-                        return
-                    }
-                }
-                
-                // No matching history - fall back to default key if available
-                if selectedKeyID != nil {
-                    authMethod = .key
-                }
-                
-            case .profile:
-                // Clear cloud instance label for profile entries
-                selectedCloudInstanceLabel = nil
-
-                // Find the profile and apply its config (VNC profiles switch
-                // to the Screen Sharing form instead of the SSH fields)
-                if let profile = ConnectionProfileManager.shared.profiles.first(where: { $0.id == suggestion.id }) {
-                    if profile.connectionProtocol == .local {
-                        guard profile.isAvailableOnCurrentPlatform else { return }
-                        onProfileConnect?(profile, splitOption)
-                        close()
-                    } else if profile.connectionProtocol == .vnc {
-                        applyVNCProfile(profile)
-                    } else {
-                        handleProfileAccepted(profile)
-                    }
-                }
+            } else if Self.parseVNCQuickConnect(suggestion.completionString) != nil {
+                return
+            }
+            guard let host = QuickConnectParser.parse(suggestion.completionString).host else { return }
+            let hostLower = host.lowercased()
+            let hostWithoutLocal = hostLower.replacingOccurrences(of: ".local", with: "")
+            let entries = historyManager.entries.filter {
+                guard $0.isSSHDestination else { return false }
+                if isCloud { return $0.host == host }
+                return $0.host.lowercased() == hostLower || $0.host.lowercased() == hostWithoutLocal
+            }
+            // History is newest first. Prefer entries with a recorded protocol.
+            if let entry = entries.first(where: { $0.connectionProtocol != nil }) ?? entries.first {
+                handleSuggestionAccepted(entry)
+            } else if selectedKeyID != nil {
+                authMethod = .key
             }
         }
     }
-    
+
     /// Apply selection from the host browse sheet
     private func applyBrowseSelection(_ selection: BrowseHostSelection) {
-        quickConnectProfile = nil
         // Discovered Screen Sharing hosts go straight to the VNC form; the
         // SSH auth/username restoration below doesn't apply to them.
         if selection.serviceKind == .vnc {
@@ -2995,17 +3072,6 @@ struct SSHConnectionView: View {
 
         // Switch to SSH mode to show the populated form
         connectionType = .ssh
-        
-        // Populate basic fields
-        hostname = selection.hostname
-        if let user = selection.username {
-            username = user
-        }
-        if let p = selection.port {
-            port = "\(p)"
-        } else {
-            port = "22"
-        }
         
         // Build and set quick connect string
         var quickConnect = ""
@@ -3017,36 +3083,14 @@ struct SSHConnectionView: View {
         if let p = selection.port, p != 22 {
             quickConnect += ":\(p)"
         }
-        quickConnectText = quickConnect
-        
-        // Clear HSS tracking since this is a direct selection
-        currentHSSShorthand = nil
-        
-        // Clear suggestion detail
-        selectedSuggestionDetail = nil
-
-        // Deferred until after SwiftUI's update cycle runs
-        // .onChange(of: quickConnectText) -> updateFieldsFromQuickConnect, which
-        // clears the label for the previous destination. Setting it
-        // synchronously means that clear lands last and wins, so a browse
-        // selection lost its cloud instance label. Same reasoning, and same
-        // shape, as handleUnifiedSuggestionAccepted. (The carried overrides
-        // don't depend on this ordering — dropCarriedOverridesIfNotFor keys off
-        // the destination identity.)
-        Task { @MainActor in
-            // Set cloud instance label for tab naming
-            selectedCloudInstanceLabel = selection.cloudInstanceLabel
-
-            // Handle auth restoration from history (this also restores the
-            // connection's TERM override)
-            if let entry = selection.historyEntry {
-                handleSuggestionAccepted(entry)
-            } else if let defaultKeyID = sshKeyManager.primaryDefaultKeyID,
-                      sshKeyManager.findKey(id: defaultKeyID) != nil {
-                // No history match - fall back to primary default key if available
-                authMethod = .key
-                selectedKeyID = defaultKeyID
-            }
+        updateFieldsFromQuickConnect(quickConnect)
+        selectedCloudInstanceLabel = selection.cloudInstanceLabel
+        if let entry = selection.historyEntry {
+            handleSuggestionAccepted(entry)
+        } else if let defaultKeyID = sshKeyManager.primaryDefaultKeyID,
+                  sshKeyManager.findKey(id: defaultKeyID) != nil {
+            authMethod = .key
+            selectedKeyID = defaultKeyID
         }
     }
     
@@ -3093,7 +3137,9 @@ extension SSHConnectionView {
                                         .foregroundColor(.secondary)
                                 }
                                 
-                                NavigationLink(destination: KubernetesClusterImportView()) {
+                                Button {
+                                    showingKubeconfigImport = true
+                                } label: {
                                     Label("Import Kubeconfig", systemImage: "plus.circle")
                                 }
                             }
@@ -3270,6 +3316,15 @@ extension SSHConnectionView {
 #if !os(visionOS)
             .scrollDismissesKeyboard(.immediately)
 #endif
+            // The importer owns a NavigationStack. Keep it outside the stack bound to ProfileRoute.
+            .sheet(isPresented: $showingKubeconfigImport, onDismiss: {
+                if selectedCluster == nil && clusterManager.clusters.count == 1 {
+                    selectedCluster = clusterManager.clusters.first
+                }
+            }) {
+                KubernetesClusterImportView()
+                    .themedSubSheet(sheetThemeColors)
+            }
             .onChange(of: selectedCluster) { _, cluster in
                 nodeSearchQuery = "" // Clear search when changing clusters
                 if let cluster = cluster {
@@ -3626,7 +3681,7 @@ extension SSHConnectionView {
                         .font(.title3)
                     if !isAllAccountsSelected {
                         Circle()
-                            .fill(.blue)
+                            .fill(.tint)
                             .frame(width: 8, height: 8)
                             .offset(x: 2, y: -2)
                     }
@@ -3637,6 +3692,7 @@ extension SSHConnectionView {
                     accounts: consoleCapableAccounts,
                     selectedAccountIDs: $selectedConsoleAccountIDs
                 )
+                .themedSubSheet(sheetThemeColors)
             }
         }
     }
@@ -3855,626 +3911,9 @@ extension SSHConnectionView {
             .buttonStyle(.plain)
         }
     }
-    
-    // MARK: - Inline Profiles View
-    
-    /// Inline profile browser for the connection type menu
-    struct InlineProfilesView: View {
-        @Environment(\.sheetThemeColors) private var sheetThemeColors
-        
-        // Manager
-        private var profileManager: ConnectionProfileManager { ConnectionProfileManager.shared }
-        private var availableTags: [ProfileTag] {
-            profileManager.tags(showAllPlatforms: showAllPlatforms)
-        }
-        
-        // Split option binding from parent
-        @Binding var splitOption: SSHConnectionView.SplitOption
-        
-        // State
-        @State private var searchQuery: String = ""
-        @State private var selectedTags: Set<String> = []
-        @State private var showAllPlatforms = false
-        @State private var showTagFilter: Bool = false
-        @State private var showingNewProfileSheet: Bool = false
-        @State private var editingProfile: ConnectionProfile?
-        @State private var profileToDelete: ConnectionProfile?
-        @State private var newProfileFolder: String = ""
-        @Setting(Settings.Connections.profilesSortOrder) private var sortOrder
 
-        // Navigation path for folder browsing
-        @Binding var navigationPath: [SSHConnectionView.InlineProfilesRoute]
-        
-        // Focus state for search field
-        @State private var isSearchFocused: Bool = false
-        
-        // Keyboard navigation
-        @State private var highlightedIndex: Int = 0
-        @State private var scrollTargetID: String?
-        @State private var searchFocusRequestID: Int = 0
-        @State private var arrowKeyRepeatManager = ArrowKeyRepeatManager()
-        @State private var pendingFocusTask: Task<Void, Never>?
-        
-        let onProfileSelected: (ConnectionProfile, SSHConnectionView.SplitOption) -> Void
-        var onCancel: (() -> Void)? = nil
-        
-        private var currentFolder: String {
-            navigationPath.last?.folderPath ?? ""
-        }
-
-        // MARK: - Navigable Items
-        
-        private enum NavigableItem: Identifiable {
-            case folder(ProfileFolder)
-            case profile(ConnectionProfile)
-            
-            var id: String {
-                switch self {
-                case .folder(let f): return "folder:\(f.id)"
-                case .profile(let p): return "profile:\(p.id.uuidString)"
-                }
-            }
-        }
-        
-        private func navigableItems(in folder: String) -> [NavigableItem] {
-            var items: [NavigableItem] = []
-            if searchQuery.isEmpty && selectedTags.isEmpty {
-                items.append(contentsOf: filteredFolders(in: folder).map { .folder($0) })
-            }
-            items.append(contentsOf: filteredProfiles(in: folder).map { .profile($0) })
-            return items
-        }
-        
-        private func isItemHighlighted(_ item: NavigableItem, in folder: String) -> Bool {
-            guard KeyboardTracker.shared.isHardwareKeyboard else { return false }
-            let items = navigableItems(in: folder)
-            guard highlightedIndex < items.count else { return false }
-            return items[highlightedIndex].id == item.id
-        }
-        
-        var body: some View {
-            profileListView(folder: "")
-                .navigationDestination(for: SSHConnectionView.InlineProfilesRoute.self) { route in
-                    switch route {
-                    case .folder(let folder):
-                        profileListView(folder: folder)
-                    }
-                }
-                .onAppear {
-                    scheduleSearchFocus(for: currentFolder)
-                }
-                .onDisappear {
-                    arrowKeyRepeatManager.stop()
-                    pendingFocusTask?.cancel()
-                    pendingFocusTask = nil
-                }
-                .onChange(of: navigationPath) { _, _ in
-                    arrowKeyRepeatManager.stop()
-                    pendingFocusTask?.cancel()
-                    pendingFocusTask = nil
-                    highlightedIndex = 0
-                    scrollTargetID = nil
-                    isSearchFocused = false
-                    scheduleSearchFocus(for: currentFolder)
-                }
-                .onChange(of: searchQuery) { _, _ in
-                    highlightedIndex = 0
-                }
-                .onChange(of: selectedTags) { _, _ in
-                    highlightedIndex = 0
-                }
-                .onChange(of: Set(availableTags.map(\.name))) { _, names in
-                    selectedTags.formIntersection(names)
-                    if names.isEmpty { showTagFilter = false }
-                }
-                .onChange(of: profileManager.hasUnavailableProfiles) { _, hasUnavailable in
-                    if !hasUnavailable { showAllPlatforms = false }
-                }
-                .onChange(of: showAllPlatforms) { _, _ in
-                    highlightedIndex = 0
-                }
-                .onChange(of: sortOrder) { _, _ in
-                    highlightedIndex = 0
-                }
-                .navigationDestination(isPresented: $showingNewProfileSheet) {
-                    ProfileEditorSheet(folderPath: currentFolder, embedded: true)
-                }
-                .navigationDestination(item: $editingProfile) { profile in
-                    ProfileEditorSheet(profile: profile, embedded: true)
-                }
-                .toolbar {
-                    if profileManager.hasUnavailableProfiles {
-                        ToolbarItem(placement: .primaryAction) {
-                            Menu {
-                                Toggle("Show All Platforms", isOn: $showAllPlatforms)
-                            } label: {
-                                Image(systemName: "line.3.horizontal.decrease.circle")
-                            }
-                            .accessibilityLabel("Platform Filter")
-                        }
-                    }
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            presentNewProfileSheet(in: currentFolder)
-                        } label: {
-                            Image(systemName: "plus")
-                        }
-                    }
-                }
-        }
-        
-        // MARK: - Profile List View
-        
-        @ViewBuilder
-        private func profileListView(folder: String) -> some View {
-            ScrollViewReader { scrollProxy in
-                List {
-                    // Search section at top
-                    searchSection(in: folder)
-                    
-                    // Folders in current location
-                    foldersSection(in: folder)
-                    
-                    // Profiles in current location
-                    profilesSection(in: folder)
-                    
-                    // No results message
-                    noResultsSection(in: folder)
-                }
-                .themedList()
-                .onChange(of: scrollTargetID) { _, target in
-                    guard folder == currentFolder, let target else { return }
-                    scrollProxy.scrollTo(target, anchor: .center)
-                }
-            }
-            .confirmationDialog(
-                "Delete Profile",
-                isPresented: Binding(
-                    get: { currentFolder == folder && profileToDelete != nil },
-                    set: { if !$0 { profileToDelete = nil } }
-                ),
-                titleVisibility: .visible,
-                presenting: profileToDelete
-            ) { profile in
-                Button("Delete", role: .destructive) {
-                    deleteProfile(profile)
-                    profileToDelete = nil
-                }
-                Button("Cancel", role: .cancel) {
-                    profileToDelete = nil
-                }
-            } message: { profile in
-                Text("Are you sure you want to delete \"\(profile.name)\"?")
-            }
-            .listStyle(.insetGrouped)
-            .navigationTitle(folder.isEmpty ? "Profiles" : folderName(from: folder))
-            .navigationBarTitleDisplayMode(.inline)
-            .onKeyPress(.downArrow, phases: .down) { _ in
-                moveHighlightDown()
-                arrowKeyRepeatManager.start(direction: .down) { [self] in
-                    moveHighlightDown()
-                }
-                return .handled
-            }
-            .onKeyPress(.downArrow, phases: .up) { _ in
-                arrowKeyRepeatManager.stop(direction: .down)
-                return .handled
-            }
-            .onKeyPress(.upArrow, phases: .down) { _ in
-                moveHighlightUp()
-                arrowKeyRepeatManager.start(direction: .up) { [self] in
-                    moveHighlightUp()
-                }
-                return .handled
-            }
-            .onKeyPress(.upArrow, phases: .up) { _ in
-                arrowKeyRepeatManager.stop(direction: .up)
-                return .handled
-            }
-            .onKeyPress(.return) {
-                if isSearchFocused {
-                    return .ignored
-                }
-                arrowKeyRepeatManager.stop()
-                if activateHighlightedItem() {
-                    return .handled
-                }
-                return .ignored
-            }
-            .onDisappear { arrowKeyRepeatManager.stop() }
-        }
-        
-        // MARK: - Search Section
-        
-        @ViewBuilder
-        private func searchSection(in folder: String) -> some View {
-            Section {
-                Group {
-                    searchBar(in: folder)
-                    
-                    if !selectedTags.isEmpty {
-                        activeTagChips
-                    }
-                }
-                .themedRow()
-            }
-        }
-        
-        private func searchFocusBinding(for folder: String) -> Binding<Bool> {
-            Binding(
-                get: { folder == currentFolder && isSearchFocused },
-                set: { newValue in
-                    guard folder == currentFolder else { return }
-                    isSearchFocused = newValue
-                }
-            )
-        }
-        
-        // MARK: - Search Bar
-        
-        private func searchBar(in folder: String) -> some View {
-            BrowseSearchBar(
-                searchQuery: $searchQuery,
-                placeholder: String(localized: "Search profiles..."),
-                focusedBinding: searchFocusBinding(for: folder),
-                focusRequestID: searchFocusRequestID,
-                onEscape: { handleEscapeKey() },
-                onMoveUp: {
-                    moveHighlightUp()
-                    arrowKeyRepeatManager.start(direction: .up) { [self] in
-                        moveHighlightUp()
-                    }
-                },
-                onMoveDown: {
-                    moveHighlightDown()
-                    arrowKeyRepeatManager.start(direction: .down) { [self] in
-                        moveHighlightDown()
-                    }
-                },
-                onStopMoveUp: { arrowKeyRepeatManager.stop(direction: .up) },
-                onStopMoveDown: { arrowKeyRepeatManager.stop(direction: .down) },
-                onSubmit: { activateHighlightedItem() }
-            ) {
-                // Tag filter button (only show if tags exist)
-                if !availableTags.isEmpty {
-                    Button(action: { showTagFilter = true }) {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: "tag")
-                                .font(.title3)
-                            if !selectedTags.isEmpty {
-                                Circle()
-                                    .fill(.blue)
-                                    .frame(width: 8, height: 8)
-                                    .offset(x: 2, y: -2)
-                            }
-                        }
-                    }
-                    .popover(isPresented: $showTagFilter, arrowEdge: .top) {
-                        TagFilterPopover(
-                            tags: availableTags,
-                            selectedTags: $selectedTags
-                        )
-                        .themedSubSheet(sheetThemeColors)
-                        .presentationCompactAdaptation(.popover)
-                    }
-                }
-
-                Menu {
-                    Picker("Sort By", selection: $sortOrder) {
-                        ForEach(ProfileSortOrder.allCases, id: \.rawValue) { order in
-                            Text(order.displayName).tag(order)
-                        }
-                    }
-                    if SettingPinActions.hasActions(for: Settings.Connections.profilesSortOrder.erased) {
-                        Section {
-                            SettingPinActions(definition: Settings.Connections.profilesSortOrder.erased)
-                        }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                        .font(.title3)
-                }
-            }
-            .id("inline-profiles-search-\(folder.isEmpty ? "root" : folder)")
-            .onAppear {
-                guard folder == currentFolder else { return }
-                scheduleSearchFocus(for: folder)
-            }
-        }
-        
-        // MARK: - Active Tag Chips
-        
-        private var activeTagChips: some View {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(Array(selectedTags), id: \.self) { tag in
-                        HStack(spacing: 4) {
-                            Text(tag)
-                                .font(.caption)
-                            
-                            Button {
-                                selectedTags.remove(tag)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.2))
-                        .clipShape(Capsule())
-                    }
-                }
-            }
-        }
-        
-        // MARK: - Folders Section
-        
-        @ViewBuilder
-        private func foldersSection(in folder: String) -> some View {
-            let subfolders = filteredFolders(in: folder)
-            if !subfolders.isEmpty && searchQuery.isEmpty && selectedTags.isEmpty {
-                Section("Folders") {
-                    ForEach(subfolders) { subfolder in
-                        Button {
-                            navigateIntoFolder(subfolder.path)
-                        } label: {
-                            FolderRow(folder: subfolder)
-                        }
-                        .id("folder:\(subfolder.id)")
-                        .listRowBackground(
-                            isItemHighlighted(.folder(subfolder), in: folder)
-                            ? Color.accentColor.opacity(0.15) : sheetThemeColors?.rowBackground
-                        )
-                    }
-                }
-            }
-        }
-        
-        // MARK: - Profiles Section
-        
-        @ViewBuilder
-        private func profilesSection(in folder: String) -> some View {
-            let profiles = filteredProfiles(in: folder)
-            if !profiles.isEmpty {
-                Section(searchQuery.isEmpty && selectedTags.isEmpty ? "Profiles" : "Results") {
-                    ForEach(profiles) { profile in
-                        ProfileRow(profile: profile)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    profileToDelete = profile
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                            }
-                            .swipeActions(edge: .leading, allowsFullSwipe: false) {
-                                Button {
-                                    editingProfile = profile
-                                } label: {
-                                    Label("Edit", systemImage: "pencil")
-                                }
-                                .tint(.blue)
-                                
-                                Button {
-                                    duplicateProfile(profile)
-                                } label: {
-                                    Label("Duplicate", systemImage: "doc.on.doc")
-                                }
-                                .tint(.orange)
-                            }
-                            .contentShape(Rectangle())
-                            .onTapGesture {
-                                selectProfile(profile)
-                            }
-                            .contextMenu {
-                                profileContextMenu(profile)
-                            }
-                            .id("profile:\(profile.id.uuidString)")
-                            .listRowBackground(
-                                isItemHighlighted(.profile(profile), in: folder)
-                                ? Color.accentColor.opacity(0.15) : sheetThemeColors?.rowBackground
-                            )
-                    }
-                }
-            }
-        }
-        
-        // MARK: - No Results Section
-        
-        @ViewBuilder
-        private func noResultsSection(in folder: String) -> some View {
-            let subfolders = filteredFolders(in: folder)
-            let profiles = filteredProfiles(in: folder)
-            
-            if subfolders.isEmpty && profiles.isEmpty {
-                Section {
-                    Group {
-                        if !searchQuery.isEmpty || !selectedTags.isEmpty {
-                            HStack {
-                                Image(systemName: "magnifyingglass")
-                                    .foregroundColor(.secondary)
-                                Text("No profiles match your search")
-                                    .foregroundColor(.secondary)
-                            }
-                        } else {
-                            HStack {
-                                Image(systemName: "star")
-                                    .foregroundColor(.secondary)
-                                Text("No profiles yet")
-                                    .foregroundColor(.secondary)
-                            }
-                            Button {
-                                presentNewProfileSheet(in: folder)
-                            } label: {
-                                Label("Create Profile", systemImage: "plus")
-                            }
-                        }
-                    }
-                    .themedRow()
-                }
-            }
-        }
-        
-        // MARK: - Context Menu
-        
-        @ViewBuilder
-        private func profileContextMenu(_ profile: ConnectionProfile) -> some View {
-            if HostAddressCopyActions.hasActions(
-                hostname: profile.sshConfig.host,
-                ipAddress: nil
-            ) {
-                HostAddressCopyActions(hostname: profile.sshConfig.host)
-                Divider()
-            }
-
-            Button {
-                editingProfile = profile
-            } label: {
-                Label("Edit", systemImage: "pencil")
-            }
-            
-            Button {
-                duplicateProfile(profile)
-            } label: {
-                Label("Duplicate", systemImage: "doc.on.doc")
-            }
-            
-            Divider()
-            
-            Button(role: .destructive) {
-                profileToDelete = profile
-            } label: {
-                Label("Delete", systemImage: "trash")
-            }
-        }
-        
-        // MARK: - Filtering
-        
-        private func filteredFolders(in parentPath: String) -> [ProfileFolder] {
-            profileManager.subfolders(of: parentPath, showAllPlatforms: showAllPlatforms)
-        }
-        
-        private func filteredProfiles(in folder: String) -> [ConnectionProfile] {
-            var profiles: [ConnectionProfile]
-            
-            if !searchQuery.isEmpty {
-                // Search across all profiles
-                profiles = profileManager.profiles(matching: searchQuery)
-            } else if !selectedTags.isEmpty {
-                // Filter by tags across all profiles
-                profiles = profileManager.profiles.filter { profile in
-                    !selectedTags.isDisjoint(with: profile.tags)
-                }
-            } else {
-                // Show profiles in current folder only
-                profiles = profileManager.profiles(inFolder: folder)
-            }
-            
-            return profiles.filter { showAllPlatforms || $0.isAvailableOnCurrentPlatform }
-                .sorted(by: sortOrder.compare)
-        }
-        
-        // MARK: - Actions
-        
-        @discardableResult
-        private func activateHighlightedItem() -> Bool {
-            let items = navigableItems(in: currentFolder)
-            guard highlightedIndex < items.count else { return false }
-            switch items[highlightedIndex] {
-            case .folder(let folder):
-                navigateIntoFolder(folder.path)
-            case .profile(let profile):
-                selectProfile(profile)
-            }
-            return true
-        }
-        
-        private func selectProfile(_ profile: ConnectionProfile) {
-            guard profile.isAvailableOnCurrentPlatform else {
-                editingProfile = profile
-                return
-            }
-            onProfileSelected(profile, splitOption)
-        }
-        
-        private func duplicateProfile(_ profile: ConnectionProfile) {
-            _ = try? profileManager.duplicateProfile(id: profile.id)
-        }
-        
-        private func deleteProfile(_ profile: ConnectionProfile) {
-            _ = try? profileManager.deleteProfile(id: profile.id)
-        }
-        
-        private func presentNewProfileSheet(in folder: String) {
-            newProfileFolder = folder
-            showingNewProfileSheet = true
-        }
-        
-        private func folderName(from path: String) -> String {
-            guard let lastSlash = path.lastIndex(of: "/") else {
-                return path
-            }
-            return String(path[path.index(after: lastSlash)...])
-        }
-        
-        private func handleEscapeKey() {
-            if !navigationPath.isEmpty {
-                navigateToParentFolder()
-                return
-            }
-            onCancel?()
-        }
-        
-        private func restoreSearchFocus() {
-            guard KeyboardTracker.shared.isHardwareKeyboard else {
-                isSearchFocused = false
-                return
-            }
-            isSearchFocused = true
-            searchFocusRequestID &+= 1
-        }
-        
-        private func scheduleSearchFocus(for folder: String) {
-            pendingFocusTask?.cancel()
-            pendingFocusTask = Task { @MainActor in
-                await Task.yield()
-                guard !Task.isCancelled, currentFolder == folder else { return }
-                restoreSearchFocus()
-            }
-        }
-        
-        private func moveHighlightDown() {
-            let items = navigableItems(in: currentFolder)
-            guard !items.isEmpty else { return }
-            let lastIndex = items.count - 1
-            let current = min(max(highlightedIndex, 0), lastIndex)
-            highlightedIndex = min(current + 1, lastIndex)
-            scrollTargetID = items[highlightedIndex].id
-        }
-
-        private func moveHighlightUp() {
-            let items = navigableItems(in: currentFolder)
-            guard !items.isEmpty else { return }
-            let lastIndex = items.count - 1
-            let current = min(max(highlightedIndex, 0), lastIndex)
-            highlightedIndex = max(current - 1, 0)
-            scrollTargetID = items[highlightedIndex].id
-        }
-        
-        private func navigateIntoFolder(_ path: String) {
-            isSearchFocused = false
-            navigationPath.append(.folder(path))
-        }
-        
-        private func navigateToParentFolder() {
-            guard !navigationPath.isEmpty else { return }
-            isSearchFocused = false
-            navigationPath.removeLast()
-        }
-    }
 }
 
 #Preview {
-    SSHConnectionView(initialConfig: nil) { _, _ in }
+    SSHConnectionView(onConnect: { _, _ in })
 }

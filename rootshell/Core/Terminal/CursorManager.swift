@@ -18,6 +18,8 @@ enum CursorStyle: String, CaseIterable, Codable {
     case bar
     case underline
     case blockHollow = "block_hollow"
+    case corners
+    case ibeam
 
     var displayName: String {
         switch self {
@@ -25,10 +27,46 @@ enum CursorStyle: String, CaseIterable, Codable {
         case .bar: return String(localized: "Bar", comment: "Cursor style: vertical bar")
         case .underline: return String(localized: "Underline", comment: "Cursor style: underline")
         case .blockHollow: return String(localized: "Hollow Block", comment: "Cursor style: hollow block outline")
+        case .corners: return String(localized: "Corners", comment: "Cursor style: brackets at the corners of the character cell")
+        case .ibeam: return String(localized: "I-Beam", comment: "Cursor style: vertical bar with small serifs, like a text pointer")
         }
     }
 
     var configValue: String { rawValue }
+}
+
+/// The cursor of a pane or window that isn't focused.
+enum CursorInactiveStyle: String, CaseIterable, Codable {
+    case hollow
+    case faded
+    case underline
+    case hidden
+
+    var displayName: String {
+        switch self {
+        case .hollow: return String(localized: "Hollow", comment: "Inactive cursor style: outlined block")
+        case .faded: return String(localized: "Faded", comment: "Inactive cursor style: the same shape, faded")
+        case .underline: return String(localized: "Underline", comment: "Inactive cursor style: underline")
+        case .hidden: return String(localized: "Hidden", comment: "Inactive cursor style: no cursor")
+        }
+    }
+
+    var configValue: String { rawValue }
+}
+
+/// Where the cursor color comes from. Stored in `cursorColor` itself.
+enum CursorColorSource: CaseIterable {
+    case theme
+    case matchText
+    case custom
+
+    var displayName: String {
+        switch self {
+        case .theme: return String(localized: "Theme", comment: "Cursor color source: the theme's cursor color")
+        case .matchText: return String(localized: "Match Text", comment: "Cursor color source: the color of the text under the cursor")
+        case .custom: return String(localized: "Custom", comment: "Cursor color source: a color the user picks")
+        }
+    }
 }
 
 enum CursorBlinkMode: String, CaseIterable, Codable {
@@ -73,6 +111,11 @@ enum CursorEffect: String, CaseIterable, Codable {
     case sweep
     case tail
     case blaze
+    case blazeTapered
+    case blazeNoTrail
+    case frozen
+    case gradient
+    case rainbow
     case teslaCoil
     case neon
     case aurora
@@ -85,6 +128,11 @@ enum CursorEffect: String, CaseIterable, Codable {
         case .sweep: return String(localized: "Sweep", comment: "Cursor effect: sweep trail")
         case .tail: return String(localized: "Tail", comment: "Cursor effect: comet tail")
         case .blaze: return String(localized: "Blaze", comment: "Cursor effect: fiery blaze")
+        case .blazeTapered: return String(localized: "Blaze Tapered", comment: "Cursor effect: A bright trail that narrows to a point")
+        case .blazeNoTrail: return String(localized: "Blaze No Trail", comment: "Cursor effect: A brief glow around the cursor after it moves")
+        case .frozen: return String(localized: "Frozen", comment: "Cursor effect: An icy blue trail with a cyan core")
+        case .gradient: return String(localized: "Gradient", comment: "Cursor effect: A shifting trail of gold, green, and blue")
+        case .rainbow: return String(localized: "Rainbow", comment: "Cursor effect: A flowing rainbow trail")
         case .teslaCoil: return String(localized: "Tesla Coil", comment: "Cursor effect: electric arc")
         case .neon: return String(localized: "Neon", comment: "Cursor effect: glowing neon trail")
         case .aurora: return String(localized: "Aurora", comment: "Cursor effect: theme-aware aurora glow")
@@ -99,6 +147,11 @@ enum CursorEffect: String, CaseIterable, Codable {
         case .sweep: return String(localized: "Animated shrinking trail", comment: "Cursor effect description")
         case .tail: return String(localized: "Comet-like trail (kitty-style)", comment: "Cursor effect description")
         case .blaze: return String(localized: "Fiery blaze effect", comment: "Cursor effect description")
+        case .blazeTapered: return String(localized: "A bright trail that narrows to a point", comment: "Cursor effect description")
+        case .blazeNoTrail: return String(localized: "A brief glow around the cursor after it moves", comment: "Cursor effect description")
+        case .frozen: return String(localized: "An icy blue trail with a cyan core", comment: "Cursor effect description")
+        case .gradient: return String(localized: "A shifting trail of gold, green, and blue", comment: "Cursor effect description")
+        case .rainbow: return String(localized: "A flowing rainbow trail", comment: "Cursor effect description")
         case .teslaCoil: return String(localized: "Electric arc with branching", comment: "Cursor effect description")
         case .neon: return String(localized: "Glowing neon trail with color pulse", comment: "Cursor effect description")
         case .aurora: return String(localized: "Theme-aware glow with color-shifting trail", comment: "Cursor effect description")
@@ -114,6 +167,11 @@ enum CursorEffect: String, CaseIterable, Codable {
         case .sweep: return "cursor_sweep.glsl"
         case .tail: return "cursor_tail.glsl"
         case .blaze: return "cursor_blaze.glsl"
+        case .blazeTapered: return "cursor_blaze_tapered.glsl"
+        case .blazeNoTrail: return "cursor_blaze_no_trail.glsl"
+        case .frozen: return "cursor_frozen.glsl"
+        case .gradient: return "cursor_smear_gradient.glsl"
+        case .rainbow: return "cursor_smear_rainbow.glsl"
         case .teslaCoil: return "cursor_tesla_coil.glsl"
         case .neon: return "cursor_neon.glsl"
         case .aurora: return nil // Generated dynamically from theme palette
@@ -135,6 +193,8 @@ class CursorManager {
         Settings.Cursor.blinkEnabled.name, Settings.Cursor.blinkMode.name, Settings.Cursor.style.name,
         Settings.Cursor.effect.name, Settings.Cursor.color.name, Settings.Cursor.textColor.name,
         Settings.Cursor.opacity.name, Settings.Cursor.thickness.name, Settings.Cursor.height.name,
+        Settings.Cursor.cornerRadius.name, Settings.Cursor.allowShapeChange.name, Settings.Cursor.inactiveStyle.name,
+        Settings.Cursor.line.name, Settings.Cursor.shadow.name, Settings.Cursor.autoContrast.name,
     ]
 
     /// True while `reload(keys:)` re-assigns properties from the store.
@@ -146,7 +206,7 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.blinkEnabled, cursorBlinkEnabled) }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -154,7 +214,7 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.blinkMode, cursorBlinkMode) }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -162,7 +222,7 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.style, cursorStyle) }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -170,11 +230,12 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.effect, cursorEffect) }
-            notifyEffectChanged()
+            // Batches assign this more than once; each post reloads the config.
+            if oldValue != cursorEffect { notifyEffectChanged() }
         }
     }
 
-    /// Custom cursor color as hex string (e.g. "#FF0000"), nil for default
+    /// Hex string (e.g. "#FF0000"), `matchTextColor`, or nil for the theme's color
     var cursorColor: String? {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
@@ -185,7 +246,7 @@ class CursorManager {
                     SettingsStore.shared.reset(Settings.Cursor.color)
                 }
             }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -200,7 +261,7 @@ class CursorManager {
                     SettingsStore.shared.reset(Settings.Cursor.textColor)
                 }
             }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -209,7 +270,7 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.opacity, cursorOpacity) }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -218,7 +279,7 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.thickness, cursorThickness) }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
@@ -227,10 +288,74 @@ class CursorManager {
         didSet {
             guard ProtectedDataGuard.isAvailable else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Cursor.height, cursorHeight) }
-            NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+            notifyConfigChanged()
         }
     }
 
+    /// Corner roundness: 0 is square, 1 is a full pill
+    var cursorCornerRadius: Double {
+        didSet {
+            guard ProtectedDataGuard.isAvailable else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Cursor.cornerRadius, cursorCornerRadius) }
+            notifyConfigChanged()
+        }
+    }
+
+    /// Whether programs can ask for another shape
+    var cursorAllowShapeChange: Bool {
+        didSet {
+            guard ProtectedDataGuard.isAvailable else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Cursor.allowShapeChange, cursorAllowShapeChange) }
+            notifyConfigChanged()
+        }
+    }
+
+    /// The cursor of an unfocused pane
+    var cursorInactiveStyle: CursorInactiveStyle {
+        didSet {
+            guard ProtectedDataGuard.isAvailable else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Cursor.inactiveStyle, cursorInactiveStyle) }
+            notifyConfigChanged()
+        }
+    }
+
+    /// Tints the row the cursor is on
+    var cursorLine: Bool {
+        didSet {
+            guard ProtectedDataGuard.isAvailable else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Cursor.line, cursorLine) }
+            notifyConfigChanged()
+        }
+    }
+
+    /// Soft contrasting shadow behind the cursor
+    var cursorShadow: Bool {
+        didSet {
+            guard ProtectedDataGuard.isAvailable else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Cursor.shadow, cursorShadow) }
+            notifyConfigChanged()
+        }
+    }
+
+    /// Switches to the text color where the cursor would blend into the cell
+    var cursorAutoContrast: Bool {
+        didSet {
+            guard ProtectedDataGuard.isAvailable else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Cursor.autoContrast, cursorAutoContrast) }
+            notifyConfigChanged()
+        }
+    }
+
+    /// The config value that follows the text under the cursor
+    static let matchTextColor = "cell-foreground"
+
+    var cursorColorSource: CursorColorSource {
+        switch cursorColor {
+        case nil: .theme
+        case Self.matchTextColor: .matchText
+        default: .custom
+        }
+    }
 
     // MARK: - Cursor Effect State
 
@@ -259,6 +384,12 @@ class CursorManager {
         self.cursorOpacity = store.get(Settings.Cursor.opacity)
         self.cursorThickness = store.get(Settings.Cursor.thickness)
         self.cursorHeight = store.get(Settings.Cursor.height)
+        self.cursorCornerRadius = store.get(Settings.Cursor.cornerRadius)
+        self.cursorAllowShapeChange = store.get(Settings.Cursor.allowShapeChange)
+        self.cursorInactiveStyle = store.get(Settings.Cursor.inactiveStyle)
+        self.cursorLine = store.get(Settings.Cursor.line)
+        self.cursorShadow = store.get(Settings.Cursor.shadow)
+        self.cursorAutoContrast = store.get(Settings.Cursor.autoContrast)
 
         SettingsRefreshHub.shared.register(keys: Self.ownedKeys) { [weak self] keys in
             self?.reload(keys: keys)
@@ -281,6 +412,12 @@ class CursorManager {
         if keys.contains(Settings.Cursor.opacity.name) { cursorOpacity = store.get(Settings.Cursor.opacity) }
         if keys.contains(Settings.Cursor.thickness.name) { cursorThickness = store.get(Settings.Cursor.thickness) }
         if keys.contains(Settings.Cursor.height.name) { cursorHeight = store.get(Settings.Cursor.height) }
+        if keys.contains(Settings.Cursor.cornerRadius.name) { cursorCornerRadius = store.get(Settings.Cursor.cornerRadius) }
+        if keys.contains(Settings.Cursor.allowShapeChange.name) { cursorAllowShapeChange = store.get(Settings.Cursor.allowShapeChange) }
+        if keys.contains(Settings.Cursor.inactiveStyle.name) { cursorInactiveStyle = store.get(Settings.Cursor.inactiveStyle) }
+        if keys.contains(Settings.Cursor.line.name) { cursorLine = store.get(Settings.Cursor.line) }
+        if keys.contains(Settings.Cursor.shadow.name) { cursorShadow = store.get(Settings.Cursor.shadow) }
+        if keys.contains(Settings.Cursor.autoContrast.name) { cursorAutoContrast = store.get(Settings.Cursor.autoContrast) }
     }
 
     // MARK: - Migration
@@ -367,7 +504,7 @@ class CursorManager {
     // MARK: - Aurora Shader Generation
 
     /// Picks two vibrant, hue-separated colors from the theme palette for the aurora effect
-    private func pickAuroraColors() -> (primary: Color, secondary: Color) {
+    func auroraColors() -> (primary: Color, secondary: Color) {
         let themeColors = ThemeManager.shared.currentThemeInfo?.colors
         let palette = themeColors?.palette ?? []
         let bgHex = themeColors?.background ?? "#1e1e2e"
@@ -443,7 +580,7 @@ class CursorManager {
         }
 
         // Pick colors from theme palette
-        let (primary, secondary) = pickAuroraColors()
+        let (primary, secondary) = auroraColors()
         let colorAStr = colorToGLSLVec4(primary)
         let colorBStr = colorToGLSLVec4(secondary)
 
@@ -495,7 +632,16 @@ class CursorManager {
         }
         if let textColor = cursorTextColor {
             lines.append("cursor-text = \(textColor)")
+        } else if cursorColorSource == .matchText {
+            // A theme's own text color was picked for its own cursor color.
+            lines.append("cursor-text = cell-background")
         }
+        lines.append("cursor-corner-radius = \(cursorCornerRadius)")
+        lines.append("cursor-style-lock = \(!cursorAllowShapeChange)")
+        lines.append("cursor-style-unfocused = \(cursorInactiveStyle.configValue)")
+        lines.append("cursor-line = \(cursorLine)")
+        lines.append("cursor-shadow = \(cursorShadow)")
+        lines.append("cursor-auto-contrast = \(cursorAutoContrast)")
         if cursorThickness != 0 {
             lines.append("adjust-cursor-thickness = \(cursorThickness)")
         }
@@ -506,6 +652,13 @@ class CursorManager {
     }
 
     // MARK: - Notifications
+
+    private func notifyConfigChanged() {
+        // An external batch rewrites the config once, after every manager reloads.
+        // Checked here because observers run after the batch has ended.
+        guard !isReloading, !SettingsStore.shared.isApplyingBatch else { return }
+        NotificationCenter.default.post(name: .cursorConfigChanged, object: nil)
+    }
 
     private func notifyEffectChanged() {
         // Post shader config changed for config reload

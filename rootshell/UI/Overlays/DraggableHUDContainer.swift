@@ -54,6 +54,8 @@ struct DraggableHUDContainer<Content: View>: UIViewRepresentable {
     var forwardsFileManagerToggle: Bool
     var forwardsIPLookupToggle: Bool
     var forwardsHTTPCaptureToggle: Bool
+    var forwardsAgentInboxToggle: Bool
+    var forwardsGitDiffToggle: Bool
     /// Handles a forwarded toggle menu action instead of `onDismiss`. Needed by
     /// the clipboard manager, whose toggle is a 3-state cycle (open → keyboard
     /// mode → close) rather than a plain dismiss: the HUD's field can hold
@@ -77,6 +79,8 @@ struct DraggableHUDContainer<Content: View>: UIViewRepresentable {
          forwardsFileManagerToggle: Bool = false,
          forwardsIPLookupToggle: Bool = false,
          forwardsHTTPCaptureToggle: Bool = false,
+         forwardsAgentInboxToggle: Bool = false,
+         forwardsGitDiffToggle: Bool = false,
          onForwardedToggle: (() -> Void)? = nil,
          onFind: (() -> Void)? = nil,
          onDismiss: (() -> Void)? = nil,
@@ -94,6 +98,8 @@ struct DraggableHUDContainer<Content: View>: UIViewRepresentable {
         self.forwardsFileManagerToggle = forwardsFileManagerToggle
         self.forwardsIPLookupToggle = forwardsIPLookupToggle
         self.forwardsHTTPCaptureToggle = forwardsHTTPCaptureToggle
+        self.forwardsAgentInboxToggle = forwardsAgentInboxToggle
+        self.forwardsGitDiffToggle = forwardsGitDiffToggle
         self.onForwardedToggle = onForwardedToggle
         self.onFind = onFind
         self.onDismiss = onDismiss
@@ -114,15 +120,21 @@ struct DraggableHUDContainer<Content: View>: UIViewRepresentable {
         view.forwardsFileManagerToggle = forwardsFileManagerToggle
         view.forwardsIPLookupToggle = forwardsIPLookupToggle
         view.forwardsHTTPCaptureToggle = forwardsHTTPCaptureToggle
+        view.forwardsAgentInboxToggle = forwardsAgentInboxToggle
+        view.forwardsGitDiffToggle = forwardsGitDiffToggle
         view.onForwardedToggle = onForwardedToggle
         view.onFind = onFind
         view.onDismiss = onDismiss
 
-        let host = UIHostingController(rootView: AnyView(content()))
+        let host = HUDHostingController(rootView: AnyView(content()))
         host.view.backgroundColor = .clear
         // Self-size to the SwiftUI content (matters for the theme picker's ScrollView).
         // A resizable or filling HUD is sized by the host instead.
-        host.sizingOptions = resizing == nil && !fills ? .intrinsicContentSize : []
+        let selfSizing = resizing == nil && !fills
+        host.sizingOptions = selfSizing ? [.intrinsicContentSize, .preferredContentSize] : []
+        // The bar's frame is set by hand, so nothing re-measures it when the
+        // content's ideal size changes on its own; the controller reports that.
+        if selfSizing { host.onPreferredSizeChange = { [weak view] in view?.setNeedsLayout() } }
         context.coordinator.host = host
 
         view.hostController = host
@@ -149,6 +161,8 @@ struct DraggableHUDContainer<Content: View>: UIViewRepresentable {
         uiView.forwardsFileManagerToggle = forwardsFileManagerToggle
         uiView.forwardsIPLookupToggle = forwardsIPLookupToggle
         uiView.forwardsHTTPCaptureToggle = forwardsHTTPCaptureToggle
+        uiView.forwardsAgentInboxToggle = forwardsAgentInboxToggle
+        uiView.forwardsGitDiffToggle = forwardsGitDiffToggle
         uiView.onForwardedToggle = onForwardedToggle
         uiView.setNeedsLayout()
     }
@@ -175,6 +189,24 @@ struct DraggableHUDContainer<Content: View>: UIViewRepresentable {
     }
 }
 
+/// Reports when SwiftUI changes the content's ideal size (`.preferredContentSize`).
+final class HUDHostingController: UIHostingController<AnyView> {
+    var onPreferredSizeChange: (() -> Void)?
+
+    override var preferredContentSize: CGSize {
+        didSet {
+            guard preferredContentSize != oldValue else { return }
+            onPreferredSizeChange?()
+        }
+    }
+}
+
+/// A text input in a docked panel that keeps first responder against the
+/// terminal's passive focus recovery while it holds it.
+protocol PanelKeyboardClaiming: UIView {
+    var claimsKeyboard: Bool { get }
+}
+
 /// Non-generic so its `@objc` handlers and `keyCommands` are valid (a generic UIView
 /// can't expose `@objc` members to the Obj-C runtime).
 final class DraggableHUDHostView: UIView, UIGestureRecognizerDelegate {
@@ -184,12 +216,12 @@ final class DraggableHUDHostView: UIView, UIGestureRecognizerDelegate {
     /// Inspect only this window, and use live UIKit state rather than a flag
     /// that can lag SwiftUI field focus or HUD removal.
     /// Also true for a docked panel field that opts in via `claimsKeyboard`
-    /// (the file manager sidebar), which lives outside any HUD host.
+    /// (the file manager sidebar's list and editor), which lives outside any HUD host.
     static func ownsFirstResponder(in window: UIWindow) -> Bool {
         func containsFocusedHUD(_ view: UIView, insideHUD: Bool) -> Bool {
             let insideHUD = insideHUD || view is DraggableHUDHostView
             if view.isFirstResponder,
-               insideHUD || (view as? SidebarSearchTextField)?.claimsKeyboard == true { return true }
+               insideHUD || (view as? PanelKeyboardClaiming)?.claimsKeyboard == true { return true }
             return view.subviews.contains { containsFocusedHUD($0, insideHUD: insideHUD) }
         }
         return containsFocusedHUD(window, insideHUD: false)
@@ -209,6 +241,8 @@ final class DraggableHUDHostView: UIView, UIGestureRecognizerDelegate {
     var forwardsFileManagerToggle = false
     var forwardsIPLookupToggle = false
     var forwardsHTTPCaptureToggle = false
+    var forwardsAgentInboxToggle = false
+    var forwardsGitDiffToggle = false
     var onForwardedToggle: (() -> Void)?
     var onFind: (() -> Void)?
     var onDismiss: (() -> Void)?
@@ -246,10 +280,34 @@ final class DraggableHUDHostView: UIView, UIGestureRecognizerDelegate {
         if action == #selector(menuToggleFileManager(_:)) { return forwardsFileManagerToggle }
         if action == #selector(menuToggleIPLookup(_:)) { return forwardsIPLookupToggle }
         if action == #selector(menuToggleHTTPCapture(_:)) { return forwardsHTTPCaptureToggle }
+        if action == #selector(menuToggleAgentInbox(_:)) { return forwardsAgentInboxToggle }
+        if action == #selector(menuToggleGitDiff(_:)) { return forwardsGitDiffToggle }
+        if action == #selector(handleDismissCommand(_:)) { return !contentAnswersEscape }
         return super.canPerformAction(action, withSender: sender)
     }
 
+    /// A find bar or an input method mid-composition handles Escape itself;
+    /// dismissing the whole HUD there would throw the user's context away.
+    private var contentAnswersEscape: Bool {
+        func answers(_ view: UIView) -> Bool {
+            // Tabs kept mounted out of sight don't count.
+            guard !view.isHidden else { return false }
+            if let textView = view as? UITextView, textView.findInteraction?.isFindNavigatorVisible == true { return true }
+            if view.isFirstResponder, let input = view as? UITextInput, input.markedTextRange != nil { return true }
+            return view.subviews.contains(where: answers)
+        }
+        return answers(self)
+    }
+
     @objc func menuToggleHTTPCapture(_ sender: Any?) {
+        (onForwardedToggle ?? onDismiss)?()
+    }
+
+    @objc func menuToggleAgentInbox(_ sender: Any?) {
+        (onForwardedToggle ?? onDismiss)?()
+    }
+
+    @objc func menuToggleGitDiff(_ sender: Any?) {
         (onForwardedToggle ?? onDismiss)?()
     }
 
@@ -286,7 +344,7 @@ final class DraggableHUDHostView: UIView, UIGestureRecognizerDelegate {
     // For dismiss keys that DON'T collide with an app menu shortcut (e.g. Escape):
     // the host sits in the focused HUD's responder chain, so these fire even while
     // the HUD's text field is focused. Keys that DO collide with a SwiftUI menu item
-    // (Cmd-Shift-T) can't be won here — a menu item beats a responder UIKeyCommand
+    // can't be won here — a menu item beats a responder UIKeyCommand
     // even with wantsPriorityOverSystemBehavior — so those go through the menu action
     // (see canPerformAction / menuToggleThemePicker) instead.
     override var keyCommands: [UIKeyCommand]? {
@@ -333,6 +391,22 @@ final class DraggableHUDHostView: UIView, UIGestureRecognizerDelegate {
            !sequence.isSequence, let trigger = sequence.first {
             let command = UIKeyCommand(input: trigger.uiKeyInput, modifierFlags: trigger.uiModifierFlags,
                                        action: #selector(menuToggleHTTPCapture(_:)))
+            command.wantsPriorityOverSystemBehavior = true
+            commands.append(command)
+        }
+        if forwardsAgentInboxToggle,
+           let sequence = KeybindManager.shared.sequence(for: .toggle_agent_inbox),
+           !sequence.isSequence, let trigger = sequence.first {
+            let command = UIKeyCommand(input: trigger.uiKeyInput, modifierFlags: trigger.uiModifierFlags,
+                                       action: #selector(menuToggleAgentInbox(_:)))
+            command.wantsPriorityOverSystemBehavior = true
+            commands.append(command)
+        }
+        if forwardsGitDiffToggle,
+           let sequence = KeybindManager.shared.sequence(for: .toggle_git_diff),
+           !sequence.isSequence, let trigger = sequence.first {
+            let command = UIKeyCommand(input: trigger.uiKeyInput, modifierFlags: trigger.uiModifierFlags,
+                                       action: #selector(menuToggleGitDiff(_:)))
             command.wantsPriorityOverSystemBehavior = true
             commands.append(command)
         }

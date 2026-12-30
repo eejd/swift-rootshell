@@ -50,7 +50,7 @@ final class TerminalTouchSteampunkKeycap: TerminalTouchKeycap {
     }
 
     private var character: Bool { if case .text = key.action { return true }; return false }
-    private var supportsSelection: Bool { switch key.action { case .modifier, .drawer: return true; default: return false } }
+    private var supportsSelection: Bool { switch key.action { case .modifier, .drawer, .nextLayout: return true; default: return false } }
     private var role: Art.Role { small ? .toolbar : (character && !drawer ? .letter : .utility) }
     private var motionAllowed: Bool {
         !UIAccessibility.isReduceMotionEnabled && !ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -132,8 +132,8 @@ final class TerminalTouchSteampunkKeycap: TerminalTouchKeycap {
         let r = Art.radius(size: size, role: role)
         socket.path = plate.isHidden ? nil : UIBezierPath(roundedRect: CGRect(x: plate.center.x - size.width / 2 - 0.5,
             y: plate.center.y - size.height / 2 + 1, width: size.width + 1, height: size.height + 1), cornerRadius: r + 0.5).cgPath
-        let preferred: CGFloat = small ? 13 : (drawer ? (subtitleLabel.isHidden ? 16 : 12) : (key.title.count == 1 ? 24 : 15))
-        let font = UIFont.systemFont(ofSize: min(preferred, max(10, size.height * 0.63)), weight: character && !small ? .medium : .semibold)
+        let preferred: CGFloat = small ? 13 : (drawer ? (subtitleLabel.isHidden ? 16 : 12) : (key.title.count == 1 ? 24 * legendScale : 15))
+        let font = UIFont.systemFont(ofSize: min(preferred, max(10, size.height * 0.63)), weight: character && !small ? legendWeight(.medium) : .semibold)
         if character && key.title.count == 1 && !small && !drawer, let descriptor = font.fontDescriptor.withDesign(.serif) {
             label.font = UIFont(descriptor: descriptor, size: font.pointSize)
         } else { label.font = font }
@@ -151,7 +151,7 @@ final class TerminalTouchSteampunkKeycap: TerminalTouchKeycap {
         let lamp = UIBezierPath(roundedRect: CGRect(x: size.width / 2 - 5, y: size.height - 4, width: 10, height: 1.6), cornerRadius: 0.8)
         selectionLamp.path = lamp.cgPath
         let mark = UIBezierPath()
-        if key.action == .text("f") || key.action == .text("j") || key.action == .text(" ") {
+        if key.isHomeKey || key.action == .text(" ") {
             let halfWidth: CGFloat = key.action == .text(" ") ? min(14, size.width * 0.12) : 2.3
             mark.move(to: CGPoint(x: size.width / 2 - halfWidth, y: size.height - 4.5))
             mark.addLine(to: CGPoint(x: size.width / 2 + halfWidth, y: size.height - 4.5))
@@ -191,8 +191,9 @@ final class TerminalTouchSteampunkKeycap: TerminalTouchKeycap {
         CATransaction.begin(); CATransaction.setDisableActions(true)
         artwork.image = images.indices.contains(index) ? images[index] : nil
         plate.backgroundColor = artwork.image == nil ? material.face.ui : .clear
-        label.textColor = material.ink.ui; subtitleLabel.textColor = material.ink.ui
-        icon.tintColor = material.ink.ui; lockBadge.tintColor = material.ink.ui
+        let ink = legendInk(material.ink.ui, selected: index >= 2, on: material.face.ui)
+        label.textColor = ink; subtitleLabel.textColor = ink
+        icon.tintColor = ink; lockBadge.tintColor = ink
         homeMark.strokeColor = material.ink.ui.withAlphaComponent(material.highContrast ? 1 : 0.5).cgColor
         contactRim.strokeColor = (material.highContrast ? material.ink.ui : Art.RGB(1, 0.83, 0.43).ui).cgColor
         contactRim.opacity = pressed ? 0.85 : 0
@@ -253,8 +254,7 @@ final class TerminalTouchSteampunkKeyPreview: TerminalTouchKeyPreview {
         super.init(frame: CGRect(x: 0, y: 0, width: 52, height: 55))
         isUserInteractionEnabled = false; isAccessibilityElement = false; accessibilityElementsHidden = true
         addSubview(artwork)
-        let font = UIFont.systemFont(ofSize: 31, weight: .medium)
-        label.font = font.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: 31) } ?? font
+        legend = (31, .medium)
         label.textAlignment = .center; label.adjustsFontSizeToFitWidth = true; label.minimumScaleFactor = 0.65
         addSubview(label)
         registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitDisplayScale.self, UITraitAccessibilityContrast.self]) {
@@ -263,6 +263,10 @@ final class TerminalTouchSteampunkKeyPreview: TerminalTouchKeyPreview {
         prepareArtwork()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func legendFont(size: CGFloat, weight: UIFont.Weight) -> UIFont {
+        let font = UIFont.systemFont(ofSize: size, weight: weight)
+        return font.fontDescriptor.withDesign(.serif).map { UIFont(descriptor: $0, size: size) } ?? font
+    }
     override func layoutSubviews() {
         super.layoutSubviews()
         label.frame = bounds.insetBy(dx: 6, dy: 4)

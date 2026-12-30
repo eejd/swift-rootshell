@@ -76,7 +76,7 @@ final class VPNManager {
 #endif
         // Re-mirror snapshots so the pinned host key reflects the latest
         // known-hosts state at the moment of an app-initiated start.
-        ConnectionProfileManager.shared.refreshVPNSharedProfiles()
+        await ConnectionProfileManager.shared.updateVPNSharedProfiles()
 #if STANDALONE && targetEnvironment(macCatalyst)
         // Catalyst can't host a packet tunnel; drive the native host agent,
         // which forwards the resolved config to its system extension.
@@ -144,7 +144,7 @@ final class VPNManager {
         // The in-app engine holds the same node key.
         await TailnetInAppEngine.shared.stopForVPN()
         // Mirrors the SSH egress profile with its current host key.
-        ConnectionProfileManager.shared.refreshVPNSharedProfiles()
+        await ConnectionProfileManager.shared.updateVPNSharedProfiles()
 #if STANDALONE && targetEnvironment(macCatalyst)
         try await MacVPNController.shared.activateExtension()
         try await MacVPNController.shared.startTailnet(restart: restart)
@@ -906,12 +906,18 @@ final class VPNManager {
         do {
             #if !CHINA_BUILD && os(iOS) && !targetEnvironment(macCatalyst)
             if profileID == VPNTailnetProfile.id {
-                // The widget sends Tailscale here when it needs a login.
-                try await startTailnetVPN()
-                TailnetLoginCoordinator.shared.watch()
+                // Widgets send Tailscale here when only the app can connect it.
+                switch TailnetModeSettings.load().effectiveMode {
+                case .wholeDevice:
+                    try await startTailnetVPN()
+                    TailnetLoginCoordinator.shared.watch()
+                case .rootshellOnly:
+                    try await TailnetInAppEngine.shared.turnOn()
+                }
                 return true
             }
             #endif
+            await ConnectionProfileManager.shared.updateVPNSharedProfiles()
             _ = try await VPNStartController.start(profileID: profileID)
             await refreshStatusFromSystem()
             return isVPNActive(for: profileID) || (activeProfileID == profileID && status == .connecting)

@@ -17,8 +17,8 @@ import CCryptoBoringSSL
 
 /// Imports existing SSH private keys from Keychain to YubiKey PIV slots
 ///
-/// After import, the private key material moves from software storage to hardware,
-/// where it becomes non-exportable. The public key and metadata remain accessible.
+/// Import creates a non-exportable hardware copy. Removing the software
+/// original is a separate operation that can fail after the import succeeds.
 @MainActor
 final class YubiKeyKeyImporter {
     private nonisolated static let logger = Logger(
@@ -94,13 +94,21 @@ final class YubiKeyKeyImporter {
                 reason: "ECDSA P-521 keys are not supported by YubiKey PIV.",
                 warnings: []
             )
-        case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+        case .mldsa44, .mldsa65, .mldsa87:
+            warnings.append("ML-DSA requires YubiKey firmware 6.0 or later.")
+        case .mldsa44Ed25519:
             return ImportValidation(
                 canImport: false,
-                reason: "ML-DSA keys are not supported by YubiKey PIV.",
+                reason: "ML-DSA-44 + Ed25519 keys cannot be stored in a single PIV slot.",
                 warnings: []
             )
-        case .yubiKeyPIV, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256:
+        case .mldsa87P384:
+            return ImportValidation(
+                canImport: false,
+                reason: "ML-DSA-87 + ECDSA P-384 keys cannot be stored in a single PIV slot.",
+                warnings: []
+            )
+        case .yubiKeyPIV, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384:
             return ImportValidation(
                 canImport: false,
                 reason: "Hardware keys cannot be re-imported.",
@@ -129,25 +137,44 @@ final class YubiKeyKeyImporter {
         let yubiKeySSHKey: SSHKey
         let publicKeyString: String
         let fingerprint: String
+        let softwareCopy: YubiKeyImportSoftwareCopy
+        let hardwareSPKI: Data?
+    }
+
+    /// PIV sends an imported private key in the clear, and NFC can be overheard
+    /// from nearby, so import is refused there.
+    private static let nfcImportRefusal =
+        "Private keys can't be imported over NFC, where the transfer isn't encrypted. Connect the YubiKey with USB-C instead."
+
+    /// The wired transport to connect with for an import; throws if the next
+    /// connection would be NFC. Connect with the returned transport so the
+    /// choice isn't made again and an import never opens an NFC session.
+    func requireWiredTransport() async throws -> YubiKeyConnectionMethod {
+        guard let method = await connectionManager.wiredTransportForNextConnection() else {
+            throw YubiKeyError.importFailed(Self.nfcImportRefusal)
+        }
+        return method
     }
 
     /// Import a software key to YubiKey PIV slot
     /// - Parameters:
     ///   - keyID: ID of the software key to import
-    ///   - slot: Target PIV slot
-    ///   - pinPolicy: PIN policy for the imported key
-    ///   - touchPolicy: Touch policy for the imported key
+    ///   - target: YubiKey and slot the user confirmed; any other key is
+    ///     refused before private key material is read or sent
+    ///   - pinPolicy: When the key asks for the PIN; fixed for the key's life
+    ///   - touchPolicy: When the key asks for a touch; fixed for the key's life
     ///   - managementKey: Optional custom management key (uses default if nil)
     ///   - deleteFromKeychain: Whether to delete the software key after successful import
     /// - Returns: ImportResult with the new YubiKey-backed SSHKey
     func importKey(
         keyID: UUID,
-        slot: PIVSlot,
-        pinPolicy: PIV.PinPolicy = .defaultPolicy,
-        touchPolicy: PIV.TouchPolicy = .defaultPolicy,
+        target: YubiKeyWriteTarget,
+        pinPolicy: YubiKeyPINPolicy = .slotDefault,
+        touchPolicy: YubiKeyTouchPolicy = .slotDefault,
         managementKey: Data? = nil,
         deleteFromKeychain: Bool = false
     ) async throws -> ImportResult {
+        let slot = target.slot
         Self.logger.info("Starting import of key \(keyID.uuidString) to slot \(slot.rawValue)")
 
         // 1. Validate the key can be imported
@@ -159,6 +186,15 @@ final class YubiKeyKeyImporter {
         guard validation.canImport else {
             throw YubiKeyError.importFailed(validation.reason ?? "Key cannot be imported")
         }
+
+        // Only the confirmed YubiKey, and only wired, before the private key
+        // leaves the Keychain. The session is tied to the connection that was
+        // checked, so everything below reaches that key or fails.
+        let (session, _, _) = try await connectionManager.verifiedPIVSession(
+            serial: target.serial,
+            nfcRefusal: .importFailed(Self.nfcImportRefusal)
+        )
+        let serial = target.serial
 
         // 2. Load key data from Keychain
         let keyData = try keychainManager.loadPrivateKey(identifier: keyID.uuidString)
@@ -180,8 +216,13 @@ final class YubiKeyKeyImporter {
             )
         }
 
-        // 4. Get PIV session and authenticate
-        let session = try await connectionManager.getPIVSession()
+        let onFIPSKey = connectionManager.lastReadDevice?.requiresPIVPIN == true
+        try await YubiKeyKeyGenerator.checkUsagePolicies(
+            session: session, pin: pinPolicy, touch: touchPolicy,
+            onFIPSKey: onFIPSKey
+        )
+
+        // 4. Authenticate
         try await authenticateManagement(session: session, customKey: managementKey)
 
         // 5. Check Ed25519 support if needed
@@ -190,15 +231,16 @@ final class YubiKeyKeyImporter {
                 throw YubiKeyError.unsupportedFeature("Ed25519 requires YubiKey 5.7 or later")
             }
         }
-
-        // 6. Get serial number for YubiKey info
-        guard case .connected(let serial, _) = connectionManager.connectionState else {
-            throw YubiKeyError.notConnected
+        if YubiKeyKeyConverter.mldsaParameterSet(for: sshKey.keyType) != nil {
+            guard await session.supports(.mlDSA) else {
+                throw YubiKeyError.unsupportedFeature("ML-DSA requires YubiKey firmware 6.0 or later")
+            }
         }
 
-        // 7. Import the key based on type
+        // 6. Import the key based on type
         let publicKeyData: Data
         let algorithm: YubiKeyAlgorithm
+        var mldsaPublicKey: YubiKit.MLDSA.PublicKey?
 
         switch parsedKey.keyType {
         case .ed25519:
@@ -208,8 +250,8 @@ final class YubiKeyKeyImporter {
                 passphrase: passphrase,
                 session: session,
                 slot: slot,
-                pinPolicy: pinPolicy,
-                touchPolicy: touchPolicy
+                pinPolicy: pinPolicy.toYubiKit,
+                touchPolicy: touchPolicy.toYubiKit
             )
             publicKeyData = result.publicKeyData
             algorithm = .ed25519
@@ -221,8 +263,8 @@ final class YubiKeyKeyImporter {
                 passphrase: passphrase,
                 session: session,
                 slot: slot,
-                pinPolicy: pinPolicy,
-                touchPolicy: touchPolicy,
+                pinPolicy: pinPolicy.toYubiKit,
+                touchPolicy: touchPolicy.toYubiKit,
                 curve: .secp256r1
             )
             publicKeyData = result.publicKeyData
@@ -235,8 +277,8 @@ final class YubiKeyKeyImporter {
                 passphrase: passphrase,
                 session: session,
                 slot: slot,
-                pinPolicy: pinPolicy,
-                touchPolicy: touchPolicy,
+                pinPolicy: pinPolicy.toYubiKit,
+                touchPolicy: touchPolicy.toYubiKit,
                 curve: .secp384r1
             )
             publicKeyData = result.publicKeyData
@@ -247,35 +289,64 @@ final class YubiKeyKeyImporter {
                 parsedKey: parsedKey,
                 session: session,
                 slot: slot,
-                pinPolicy: pinPolicy,
-                touchPolicy: touchPolicy,
+                pinPolicy: pinPolicy.toYubiKit,
+                touchPolicy: touchPolicy.toYubiKit,
                 originalPublicKeyBlob: sshKey.publicKeyBlob
             )
             publicKeyData = result.publicKeyData
             algorithm = result.keySize >= 4096 ? .rsa4096 : .rsa2048
 
+        case .mldsa44, .mldsa65, .mldsa87:
+            let key = try await importMLDSA(
+                parsedKey: parsedKey,
+                session: session,
+                slot: slot,
+                pinPolicy: pinPolicy.toYubiKit,
+                touchPolicy: touchPolicy.toYubiKit
+            )
+            mldsaPublicKey = key
+            publicKeyData = YubiKeyKeyConverter.sshPublicKeyBlob(for: key)
+            algorithm = YubiKeyKeyConverter.algorithm(for: key.parameterSet)
+            if let expected = sshKey.publicKeyBlob, expected != publicKeyData {
+                throw YubiKeyError.importFailed("The YubiKey reports a different public key than the imported ML-DSA key")
+            }
+
         default:
             throw YubiKeyError.unsupportedKeyTypeForImport(parsedKey.keyType.rawValue)
         }
 
-        // 8. Generate and store certificate
-        try await createAndStoreCertificate(
-            session: session,
-            slot: slot.toYubiKitSlot,
-            publicKeyData: publicKeyData,
-            algorithm: algorithm,
-            keyName: sshKey.name
-        )
+        // 7. Generate and store certificate
+        let hardwareSPKI: Data?
+        if let mldsaPublicKey {
+            hardwareSPKI = mldsaPublicKey.spki
+            let der = YubiKeyKeyConverter.mldsaSlotCertificate(for: mldsaPublicKey, commonName: sshKey.name)
+            try await session.putCertificate(X509Cert(der: der), in: slot.toYubiKitSlot, compressed: false)
+        } else {
+            hardwareSPKI = try await createAndStoreCertificate(
+                session: session,
+                slot: slot.toYubiKitSlot,
+                publicKeyData: publicKeyData,
+                algorithm: algorithm,
+                keyName: sshKey.name
+            )
+        }
 
-        // 9. Create new SSHKey with YubiKey reference
+        // 8. Create new SSHKey with YubiKey reference
         let fingerprint = generateFingerprint(publicKeyData)
+
+        // Record what the key reports: FIPS firmware gives 9e a PIN by default.
+        let written = await YubiKeyKeyGenerator.writtenPolicies(
+            session: session, slot: slot, pin: pinPolicy, touch: touchPolicy, onFIPSKey: onFIPSKey
+        )
 
         let yubiKeyInfo = YubiKeyInfo(
             serialNumber: serial,
             pivSlot: slot,
             algorithm: algorithm,
             lastConnectionMethod: nil,
-            deviceName: nil
+            deviceName: nil,
+            pinPolicy: written.pin,
+            touchPolicy: written.touch
         )
 
         // Use a YubiKey-specific name to distinguish from the software key
@@ -299,30 +370,33 @@ final class YubiKeyKeyImporter {
             serialNumber: yubiKeyInfo.serialNumber,
             pivSlot: yubiKeyInfo.pivSlot,
             publicKeyBlob: publicKeyData,
-            algorithm: yubiKeyInfo.algorithm
+            algorithm: yubiKeyInfo.algorithm,
+            pinPolicy: yubiKeyInfo.pinPolicy
         )
         newSSHKey.gpgKeygripHex = SSHKeyGPGBridge.keygripHex(
             for: .yubiKey(yubiKeyRef),
             keyType: .yubiKeyPIV
         )
 
-        // 10. Save the new YubiKey reference (allows duplicate fingerprint with different key type)
+        // 9. Save the new YubiKey reference (allows duplicate fingerprint with different key type)
         try keyManager.saveYubiKeyReference(newSSHKey, allowDuplicateFingerprint: true)
 
-        // 11. Optionally delete the original software key
-        if deleteFromKeychain {
-            Self.logger.info("Deleting original software key from Keychain")
-            try? keyManager.deleteKey(id: keyID)
+        // 10. A cleanup failure must never send the user through import again.
+        let softwareCopy: YubiKeyImportSoftwareCopy = deleteFromKeychain
+            ? .delete(keyID: keyID, using: keyManager.deleteKey(id:))
+            : .kept
+        if case .deletionFailed = softwareCopy {
+            Self.logger.error("Hardware import succeeded but Keychain deletion failed")
         }
-
-        Self.logger.info("Key import completed successfully")
 
         let publicKeyString = formatSSHPublicKeyString(publicKeyData, algorithm: algorithm, comment: "YubiKey-imported")
 
         return ImportResult(
             yubiKeySSHKey: newSSHKey,
             publicKeyString: publicKeyString,
-            fingerprint: fingerprint
+            fingerprint: fingerprint,
+            softwareCopy: softwareCopy,
+            hardwareSPKI: hardwareSPKI
         )
     }
 
@@ -353,12 +427,14 @@ final class YubiKeyKeyImporter {
         }
 
         // Import to YubiKey
-        try await session.putPrivateKey(
-            yubiKitKey,
-            in: slot.toYubiKitSlot,
-            pinPolicy: pinPolicy,
-            touchPolicy: touchPolicy
-        )
+        try await PIVHybridStorage.replaceWithConventionalKey(session: session, slot: slot.toYubiKitSlot) {
+            _ = try await session.putPrivateKey(
+                yubiKitKey,
+                in: slot.toYubiKitSlot,
+                pinPolicy: pinPolicy,
+                touchPolicy: touchPolicy
+            )
+        }
 
         // Build SSH public key data
         var publicKeyBuffer = Data()
@@ -366,6 +442,38 @@ final class YubiKeyKeyImporter {
         writeSSHBuffer(&publicKeyBuffer, yubiKitKey.publicKey.keyData)
 
         return KeyImportResult(publicKeyData: publicKeyBuffer, keySize: 256)
+    }
+
+    /// Import a pure ML-DSA seed and read the slot's public key back from the
+    /// device, so the stored blob is the one the YubiKey will sign for.
+    private func importMLDSA(
+        parsedKey: SSHKeyParser.ParsedKey,
+        session: PIVSession,
+        slot: PIVSlot,
+        pinPolicy: PIV.PinPolicy,
+        touchPolicy: PIV.TouchPolicy
+    ) async throws -> YubiKit.MLDSA.PublicKey {
+        guard case .mldsa(let yubiKitKey) = try YubiKeyKeyConverter.convert(parsedKey: parsedKey) else {
+            throw YubiKeyError.keyConversionFailed("Expected an ML-DSA key")
+        }
+        Self.logger.info("Importing ML-DSA key")
+
+        do {
+            try await PIVHybridStorage.replaceWithConventionalKey(session: session, slot: slot.toYubiKitSlot) {
+                _ = try await session.putPrivateKey(
+                    yubiKitKey,
+                    in: slot.toYubiKitSlot,
+                    pinPolicy: pinPolicy,
+                    touchPolicy: touchPolicy
+                )
+            }
+            guard case .mlDSA(let publicKey) = try await session.getMetadata(in: slot.toYubiKitSlot).publicKey else {
+                throw YubiKeyError.importFailed("The YubiKey did not report an ML-DSA public key")
+            }
+            return publicKey
+        } catch let error as PIVSessionError {
+            throw YubiKeyError.from(error)
+        }
     }
 
     /// Import ECDSA key
@@ -394,12 +502,14 @@ final class YubiKeyKeyImporter {
         }
 
         // Import to YubiKey
-        try await session.putPrivateKey(
-            yubiKitKey,
-            in: slot.toYubiKitSlot,
-            pinPolicy: pinPolicy,
-            touchPolicy: touchPolicy
-        )
+        try await PIVHybridStorage.replaceWithConventionalKey(session: session, slot: slot.toYubiKitSlot) {
+            _ = try await session.putPrivateKey(
+                yubiKitKey,
+                in: slot.toYubiKitSlot,
+                pinPolicy: pinPolicy,
+                touchPolicy: touchPolicy
+            )
+        }
 
         // Build SSH public key data
         var publicKeyBuffer = Data()
@@ -483,12 +593,14 @@ final class YubiKeyKeyImporter {
         }
 
         // Import to YubiKey
-        try await session.putPrivateKey(
-            yubiKitKey,
-            in: slot.toYubiKitSlot,
-            pinPolicy: pinPolicy,
-            touchPolicy: touchPolicy
-        )
+        try await PIVHybridStorage.replaceWithConventionalKey(session: session, slot: slot.toYubiKitSlot) {
+            _ = try await session.putPrivateKey(
+                yubiKitKey,
+                in: slot.toYubiKitSlot,
+                pinPolicy: pinPolicy,
+                touchPolicy: touchPolicy
+            )
+        }
 
         // Verify the imported key by doing a test sign/verify
         Self.logger.info("Performing signature verification test...")
@@ -842,7 +954,7 @@ final class YubiKeyKeyImporter {
         publicKeyData: Data,
         algorithm: YubiKeyAlgorithm,
         keyName: String
-    ) async throws {
+    ) async throws -> Data? {
         let serialNumber = UInt64.random(in: 1...UInt64.max)
 
         let certificateData: Data
@@ -866,6 +978,7 @@ final class YubiKeyKeyImporter {
 
         let x509Cert = X509Cert(der: certificateData)
         try await session.putCertificate(x509Cert, in: slot, compressed: false)
+        return PIVHybridStorage.certificateSPKI(x509Cert)
     }
 
     /// Build a minimal self-signed certificate for RSA/ECDSA

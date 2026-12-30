@@ -110,7 +110,8 @@ struct InboundAssembler<RemoteState: MoshSyncableState> {
         }
 
         if !inst.diff.isEmpty {
-            referenceState.applyDelta(inst.diff)
+            // Throw before storing the version, so an unapplied diff is never acked.
+            try referenceState.applyDelta(inst.diff)
         }
         let newSnapshot = VersionedSnapshot(capturedAt: ProtocolTiming.monotonicNowMs(), version: inst.newNum, state: referenceState)
 
@@ -135,13 +136,12 @@ struct InboundAssembler<RemoteState: MoshSyncableState> {
         }
     }
 
+    // throwawayNum comes off the wire; cap it so the newest state always survives.
     private mutating func pruneVersionsBefore(_ throwawayNum: UInt64) {
-        for snapshot in assembledVersions where snapshot.version < throwawayNum {
+        let cutoff = min(throwawayNum, latestRemoteVersion)
+        for snapshot in assembledVersions where snapshot.version < cutoff {
             versionIndex.removeValue(forKey: snapshot.version)
         }
-        assembledVersions.removeAll { $0.version < throwawayNum }
-        if assembledVersions.isEmpty {
-            fatalError("assembledVersions should never be empty")
-        }
+        assembledVersions.removeAll { $0.version < cutoff }
     }
 }

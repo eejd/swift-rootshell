@@ -93,80 +93,59 @@ nonisolated enum ShellBuiltins {
             }
         }
 
-        var output = args[startIdx...].joined(separator: " ")
+        let output = args[startIdx...].joined(separator: " ")
 
-        if interpretEscapes {
-            let (processed, stopped) = processEscapesWithStop(output)
-            output = processed
-            if stopped { newline = false }
+        guard interpretEscapes else {
+            if newline { interp.writeLine(output) } else { interp.writeString(output) }
+            return 0
         }
 
-        if newline {
-            interp.writeLine(output)
-        } else {
-            interp.writeString(output)
-        }
-
+        var (bytes, stopped) = processEscapesWithStop(output)
+        if newline && !stopped { bytes.append(0x0A) }
+        interp.writeData(bytes)
         return 0
     }
 
     /// Process C-style escape sequences in a string (index-based so octal/hex
-    /// sequences can be scanned with lookahead). Returns the processed text
-    /// and whether a `\c` (stop output) was seen.
-    static func processEscapes(_ s: String) -> String {
-        processEscapesWithStop(s).0
-    }
-
-    static func processEscapesWithStop(_ s: String) -> (String, Bool) {
+    /// sequences can be scanned with lookahead). Returns raw bytes, since
+    /// `\NNN` and `\xHH` each name one byte, and whether a `\c` was seen.
+    static func processEscapesWithStop(_ s: String) -> (Data, Bool) {
         let chars = Array(s)
-        var result = ""
+        var result = Data()
         var i = 0
         while i < chars.count {
             guard chars[i] == "\\", i + 1 < chars.count else {
-                result.append(chars[i])
+                result.append(contentsOf: chars[i].utf8)
                 i += 1
                 continue
             }
             let next = chars[i + 1]
             i += 2
             switch next {
-            case "n":  result.append("\n")
-            case "t":  result.append("\t")
-            case "r":  result.append("\r")
-            case "\\": result.append("\\")
-            case "a":  result.append("\u{07}") // bell
-            case "b":  result.append("\u{08}") // backspace
-            case "f":  result.append("\u{0C}") // form feed
-            case "v":  result.append("\u{0B}") // vertical tab
-            case "e":  result.append("\u{1B}") // escape
-            case "c":  return (result, true)   // stop all further output
+            case "n":  result.append(0x0A)
+            case "t":  result.append(0x09)
+            case "r":  result.append(0x0D)
+            case "\\": result.append(0x5C)
+            case "a":  result.append(0x07) // bell
+            case "b":  result.append(0x08) // backspace
+            case "f":  result.append(0x0C) // form feed
+            case "v":  result.append(0x0B) // vertical tab
+            case "e":  result.append(0x1B) // escape
+            case "c":  return (result, true) // stop all further output
             case "0":
                 // Octal: \0NNN (up to 3 digits)
-                var octal = ""
-                while octal.count < 3, i < chars.count, ("0"..."7").contains(chars[i]) {
-                    octal.append(chars[i])
-                    i += 1
-                }
-                if octal.isEmpty {
-                    result.append("\0")
-                } else if let val = UInt32(octal, radix: 8), let scalar = UnicodeScalar(val) {
-                    result.append(Character(scalar))
-                }
+                let value = readEscapeDigits(chars, &i, radix: 8, limit: 3) ?? 0
+                result.append(UInt8(truncatingIfNeeded: value))
             case "x":
                 // Hex: \xHH (up to 2 digits)
-                var hex = ""
-                while hex.count < 2, i < chars.count, chars[i].isHexDigit {
-                    hex.append(chars[i])
-                    i += 1
-                }
-                if hex.isEmpty {
-                    result.append("\\x")
-                } else if let val = UInt32(hex, radix: 16), let scalar = UnicodeScalar(val) {
-                    result.append(Character(scalar))
+                if let value = readEscapeDigits(chars, &i, radix: 16, limit: 2) {
+                    result.append(UInt8(value))
+                } else {
+                    result.append(contentsOf: "\\x".utf8)
                 }
             default:
-                result.append("\\")
-                result.append(next)
+                result.append(0x5C)
+                result.append(contentsOf: next.utf8)
             }
         }
         return (result, false)
@@ -175,38 +154,45 @@ nonisolated enum ShellBuiltins {
     // MARK: - printf
 
     static func builtinPrintf(_ args: [String], _ env: ShellEnvironment,
-                               _ interp: ShellInterpreter) -> Int32 {
+                               _ interp: ShellInterpreter) throws -> Int32 {
         guard let format = args.first else {
-            interp.writeLine("printf: usage: printf format [arguments]")
+            interp.writeErrorLine("printf: usage: printf format [arguments]")
             return 1
         }
 
         let fmtArgs = Array(args.dropFirst())
-        let output = formatPrintf(format, args: fmtArgs)
-        interp.writeString(output)
+        // Stops at a chunk boundary on Ctrl-C, a closed pipe or a full capture.
+        try formatPrintf(format, args: fmtArgs) {
+            interp.writeData($0)
+            try interp.checkCancelled()
+        }
         return 0
     }
 
     /// printf with `%[flags][width][.precision]conversion` support for
     /// s c b d i u o x X e E f g G %. POSIX format reuse: the format string
-    /// repeats until all arguments are consumed.
-    private static func formatPrintf(_ format: String, args: [String]) -> String {
-        var result = ""
+    /// repeats until all arguments are consumed. Output streams to `emit` in
+    /// chunks so repeated huge fields never pile up in memory. Output is raw
+    /// bytes: `\342\234\273` must reach the terminal as one UTF-8 character.
+    private static func formatPrintf(_ format: String, args: [String],
+                                     emit: (Data) throws -> Void) rethrows {
+        var result = Data()
         var argIdx = 0
 
         repeat {
             let consumedBefore = argIdx
-            formatPrintfOnce(format, args: args, argIdx: &argIdx, into: &result)
+            try formatPrintfOnce(format, args: args, argIdx: &argIdx, into: &result, emit: emit)
             // Reuse the format only while it consumes arguments (guards
             // against infinite loops on argument-free formats).
             if argIdx == consumedBefore { break }
         } while argIdx < args.count
 
-        return result
+        if !result.isEmpty { try emit(result) }
     }
 
     private static func formatPrintfOnce(_ format: String, args: [String],
-                                         argIdx: inout Int, into result: inout String) {
+                                         argIdx: inout Int, into result: inout Data,
+                                         emit: (Data) throws -> Void) rethrows {
         let chars = Array(format)
         var i = 0
 
@@ -216,66 +202,58 @@ nonisolated enum ShellBuiltins {
         }
 
         while i < chars.count {
+            if result.count >= printfFieldLimit {
+                try emit(result)
+                result = Data()
+            }
             let c = chars[i]
 
             if c == "\\", i + 1 < chars.count {
                 let next = chars[i + 1]
                 switch next {
-                case "n": result.append("\n"); i += 2
-                case "t": result.append("\t"); i += 2
-                case "r": result.append("\r"); i += 2
-                case "\\": result.append("\\"); i += 2
-                case "a": result.append("\u{07}"); i += 2
-                case "b": result.append("\u{08}"); i += 2
-                case "f": result.append("\u{0C}"); i += 2
-                case "v": result.append("\u{0B}"); i += 2
-                case "e": result.append("\u{1B}"); i += 2
-                case "0"..."7":
-                    // printf octal is \NNN (no leading 0 required)
-                    var octal = ""
-                    var j = i + 1
-                    while octal.count < 3, j < chars.count, ("0"..."7").contains(chars[j]) {
-                        octal.append(chars[j])
-                        j += 1
-                    }
-                    if let v = UInt32(octal, radix: 8), let scalar = UnicodeScalar(v) {
-                        result.append(Character(scalar))
-                    }
-                    i = j
+                case "n": result.append(0x0A); i += 2
+                case "t": result.append(0x09); i += 2
+                case "r": result.append(0x0D); i += 2
+                case "\\": result.append(0x5C); i += 2
+                case "a": result.append(0x07); i += 2
+                case "b": result.append(0x08); i += 2
+                case "f": result.append(0x0C); i += 2
+                case "v": result.append(0x0B); i += 2
+                case "e": result.append(0x1B); i += 2
                 case "x":
-                    var hex = ""
-                    var j = i + 2
-                    while hex.count < 2, j < chars.count, chars[j].isHexDigit {
-                        hex.append(chars[j])
-                        j += 1
-                    }
-                    if hex.isEmpty {
-                        result.append("\\x")
-                    } else if let v = UInt32(hex, radix: 16), let scalar = UnicodeScalar(v) {
-                        result.append(Character(scalar))
-                    }
-                    i = j
-                default:
-                    result.append("\\")
-                    result.append(next)
                     i += 2
+                    if let value = readEscapeDigits(chars, &i, radix: 16, limit: 2) {
+                        result.append(UInt8(value))
+                    } else {
+                        result.append(contentsOf: "\\x".utf8)
+                    }
+                default:
+                    i += 1
+                    // printf octal is \NNN (no leading 0 required); one byte.
+                    if let value = readEscapeDigits(chars, &i, radix: 8, limit: 3) {
+                        result.append(UInt8(truncatingIfNeeded: value))
+                    } else {
+                        result.append(0x5C)
+                        result.append(contentsOf: next.utf8)
+                        i += 1
+                    }
                 }
                 continue
             }
 
             guard c == "%" else {
-                result.append(c)
+                result.append(contentsOf: c.utf8)
                 i += 1
                 continue
             }
             i += 1
             guard i < chars.count else {
-                result.append("%")
+                result.append(0x25)
                 break
             }
 
             if chars[i] == "%" {
-                result.append("%")
+                result.append(0x25)
                 i += 1
                 continue
             }
@@ -298,15 +276,15 @@ nonisolated enum ShellBuiltins {
             var width = 0
             var hasWidth = false
             if i < chars.count, chars[i] == "*" {
-                width = Int(nextArg()) ?? 0
+                // A negative `*` width left-aligns, as in C.
+                let w = Int(nextArg()) ?? 0
+                if w < 0 { flagMinus = true }
+                width = Int(min(w.magnitude, UInt(printfFieldLimit)))
                 hasWidth = true
                 i += 1
-            } else {
-                while i < chars.count, chars[i].isNumber {
-                    width = width * 10 + Int(String(chars[i]))!
-                    hasWidth = true
-                    i += 1
-                }
+            } else if let w = readPrintfDigits(chars, &i) {
+                width = w
+                hasWidth = true
             }
 
             // precision
@@ -314,20 +292,17 @@ nonisolated enum ShellBuiltins {
             if i < chars.count, chars[i] == "." {
                 i += 1
                 if i < chars.count, chars[i] == "*" {
-                    precision = Int(nextArg()) ?? 0
+                    // A negative `*` precision counts as omitted, as in C.
+                    let p = Int(nextArg()) ?? 0
+                    precision = p < 0 ? nil : min(p, printfFieldLimit)
                     i += 1
                 } else {
-                    var p = 0
-                    while i < chars.count, chars[i].isNumber {
-                        p = p * 10 + Int(String(chars[i]))!
-                        i += 1
-                    }
-                    precision = p
+                    precision = readPrintfDigits(chars, &i) ?? 0
                 }
             }
 
             guard i < chars.count else {
-                result.append("%")
+                result.append(0x25)
                 break
             }
             let conv = chars[i]
@@ -345,37 +320,70 @@ nonisolated enum ShellBuiltins {
             if hasWidth { spec += String(width) }
             if let precision { spec += ".\(precision)" }
 
+            let text: String
             switch conv {
             case "s":
                 var s = nextArg()
                 if let precision, precision < s.count { s = String(s.prefix(precision)) }
-                result.append(pad(s, width: hasWidth ? width : 0, leftAlign: flagMinus))
+                text = pad(s, width: hasWidth ? width : 0, leftAlign: flagMinus)
             case "c":
                 let s = nextArg()
-                result.append(pad(s.isEmpty ? "" : String(s.first!),
-                                  width: hasWidth ? width : 0, leftAlign: flagMinus))
+                text = pad(s.isEmpty ? "" : String(s.first!),
+                           width: hasWidth ? width : 0, leftAlign: flagMinus)
             case "b":
-                // %b: process escape sequences in the argument
+                // %b: escapes in the argument; bytes, so pad by byte count.
                 let (processed, _) = processEscapesWithStop(nextArg())
-                result.append(pad(processed, width: hasWidth ? width : 0, leftAlign: flagMinus))
+                let fill = Data(repeating: 0x20, count: max(0, (hasWidth ? width : 0) - processed.count))
+                if !flagMinus { result.append(fill) }
+                result.append(processed)
+                if flagMinus { result.append(fill) }
+                continue
             case "d", "i":
-                result.append(String(format: spec + "ld", parseInt(nextArg())))
+                text = String(format: spec + "ld", parseInt(nextArg()))
             case "u":
-                result.append(String(format: spec + "lu", UInt(bitPattern: Int(parseInt(nextArg())))))
+                text = String(format: spec + "lu", UInt(bitPattern: Int(parseInt(nextArg()))))
             case "o":
-                result.append(String(format: spec + "lo", parseInt(nextArg())))
+                text = String(format: spec + "lo", parseInt(nextArg()))
             case "x":
-                result.append(String(format: spec + "lx", parseInt(nextArg())))
+                text = String(format: spec + "lx", parseInt(nextArg()))
             case "X":
-                result.append(String(format: spec + "lX", parseInt(nextArg())))
+                text = String(format: spec + "lX", parseInt(nextArg()))
             case "e", "E", "f", "F", "g", "G":
-                result.append(String(format: spec + String(conv), Double(nextArg()) ?? 0))
+                text = String(format: spec + String(conv), Double(nextArg()) ?? 0)
             default:
                 // Unknown conversion: emit verbatim
-                result.append(spec)
-                result.append(conv)
+                text = spec + String(conv)
             }
+            result.append(contentsOf: text.utf8)
         }
+    }
+
+    /// Reads up to `limit` ASCII digits in `radix` at `i`; nil when none.
+    /// ASCII only: `Character` ranges admit digits with combining marks.
+    private static func readEscapeDigits(_ chars: [Character], _ i: inout Int,
+                                         radix: Int, limit: Int) -> Int? {
+        var value: Int?
+        for _ in 0..<limit {
+            guard i < chars.count, chars[i].isASCII,
+                  let digit = chars[i].hexDigitValue, digit < radix else { break }
+            value = (value ?? 0) * radix + digit
+            i += 1
+        }
+        return value
+    }
+
+    /// Caps printf widths and precisions so a huge field can't exhaust memory.
+    private static let printfFieldLimit = 1 << 20
+
+    /// Reads ASCII digits at `i`, saturating at `printfFieldLimit`; nil when
+    /// none are there.
+    private static func readPrintfDigits(_ chars: [Character], _ i: inout Int) -> Int? {
+        var value: Int?
+        while i < chars.count, let ascii = chars[i].asciiValue, (48...57).contains(ascii) {
+            value = min((value ?? 0) * 10 + Int(ascii - 48), printfFieldLimit)
+            i += 1
+        }
+        return value
     }
 
     private static func parseInt(_ s: String) -> Int {
@@ -403,7 +411,7 @@ nonisolated enum ShellBuiltins {
     static func builtinTest(_ args: [String], _ env: ShellEnvironment,
                              _ interp: ShellInterpreter) throws -> Int32 {
         try interp.checkCancelled()
-        return evaluateTestExpression(args) ? 0 : 1
+        return try evaluateTestExpression(args, in: env) ? 0 : 1
     }
 
     static func builtinBracket(_ args: [String], _ env: ShellEnvironment,
@@ -414,44 +422,58 @@ nonisolated enum ShellBuiltins {
         if testArgs.last == "]" {
             testArgs.removeLast()
         }
-        return evaluateTestExpression(testArgs) ? 0 : 1
+        return try evaluateTestExpression(testArgs, in: env) ? 0 : 1
     }
 
     /// Evaluate a `test` expression. Also reused by the `[[ ]]` evaluator for
     /// unary and non-pattern binary operators.
-    static func evaluateTestExpression(_ args: [String]) -> Bool {
-        if args.isEmpty { return false }
+    static func evaluateTestExpression(_ args: [String], in env: ShellEnvironment) throws -> Bool {
+        try evaluateTest(args[...], in: env)
+    }
 
-        // Unary: ! EXPR
-        if args.first == "!" {
-            return !evaluateTestExpression(Array(args.dropFirst()))
+    /// Takes slices so the `-o`/`-a` recursion never copies the argument list.
+    private static func evaluateTest(_ expr: ArraySlice<String>, in env: ShellEnvironment) throws -> Bool {
+        try ShellStack.check("test expression")
+
+        // Unary: ! EXPR, where each `!` negates the whole rest. A run of
+        // them is consumed here rather than one recursion per `!`.
+        var expr = expr
+        var negated = false
+        while expr.first == "!" {
+            expr = expr.dropFirst()
+            negated.toggle()
         }
+        if negated { return try !evaluateTest(expr, in: env) }
+        if expr.isEmpty { return false }
 
         // Single arg: true if non-empty
-        if args.count == 1 {
-            return !args[0].isEmpty
+        if expr.count == 1 {
+            return !expr[expr.startIndex].isEmpty
         }
 
         // Binary with logical operators: EXPR -a EXPR, EXPR -o EXPR
-        if let idx = args.firstIndex(of: "-o") {
-            let left = evaluateTestExpression(Array(args[..<idx]))
-            let right = evaluateTestExpression(Array(args[(idx + 1)...]))
+        if let idx = expr.firstIndex(of: "-o") {
+            let left = try evaluateTest(expr[..<idx], in: env)
+            let right = try evaluateTest(expr[(idx + 1)...], in: env)
             return left || right
         }
-        if let idx = args.firstIndex(of: "-a") {
-            let left = evaluateTestExpression(Array(args[..<idx]))
-            let right = evaluateTestExpression(Array(args[(idx + 1)...]))
+        if let idx = expr.firstIndex(of: "-a") {
+            let left = try evaluateTest(expr[..<idx], in: env)
+            let right = try evaluateTest(expr[(idx + 1)...], in: env)
             return left && right
         }
+
+        // Leaf: at most three operands, so the copy is small.
+        let args = Array(expr)
 
         // Two args: unary operators
         if args.count == 2 {
             let op = args[0]
-            let operand = args[1]
+            if op == "-z" { return args[1].isEmpty }
+            if op == "-n" { return !args[1].isEmpty }
+            let operand = env.resolveFileOperand(args[1])
 
             switch op {
-            case "-z": return operand.isEmpty
-            case "-n": return !operand.isEmpty
             case "-e": return FileManager.default.fileExists(atPath: operand)
             case "-f":
                 var isDir: ObjCBool = false
@@ -500,8 +522,8 @@ nonisolated enum ShellBuiltins {
             case "-ge": return (Int(left) ?? 0) >= (Int(right) ?? 0)
 
             // File comparisons
-            case "-nt": return fileNewer(left, than: right)
-            case "-ot": return fileNewer(right, than: left)
+            case "-nt": return fileNewer(env.resolveFileOperand(left), than: env.resolveFileOperand(right))
+            case "-ot": return fileNewer(env.resolveFileOperand(right), than: env.resolveFileOperand(left))
 
             default: return false
             }
@@ -620,6 +642,10 @@ nonisolated enum ShellBuiltins {
     static func builtinShift(_ args: [String], _ env: ShellEnvironment,
                               _ interp: ShellInterpreter) -> Int32 {
         let n = args.first.flatMap { Int($0) } ?? 1
+        guard n >= 0 else {
+            interp.writeErrorLine("shift: \(args[0]): shift count out of range")
+            return 1
+        }
         env.shiftParams(n)
         return 0
     }
@@ -654,7 +680,24 @@ nonisolated enum ShellBuiltins {
 
             let enable = arg.hasPrefix("-")
 
-            if arg == "-o" || arg == "+o" {
+            // A final o consumes the next word even in a flag bundle
+            // (e.g. set -euo pipefail).
+            let namedOption = arg.hasSuffix("o")
+            for flag in arg.dropFirst().dropLast(namedOption ? 1 : 0) {
+                switch flag {
+                case "e": env.updateOptions { $0.errexit = enable }
+                case "u": env.updateOptions { $0.nounset = enable }
+                case "x": env.updateOptions { $0.xtrace = enable }
+                // Recognized POSIX options we don't implement — accept
+                // silently so `set -f` etc. don't abort real scripts.
+                case "a", "b", "C", "f", "h", "m", "n", "v":
+                    break
+                default:
+                    interp.writeErrorLine("sh: set: \(arg.hasPrefix("-") ? "-" : "+")\(flag): invalid option")
+                    return 2
+                }
+            }
+            if namedOption {
                 i += 1
                 guard i < args.count else {
                     // `set -o` alone: list option states
@@ -671,24 +714,7 @@ nonisolated enum ShellBuiltins {
                 case "xtrace":   env.updateOptions { $0.xtrace = enable }
                 case "pipefail": env.updateOptions { $0.pipefail = enable }
                 default:
-                    interp.writeLine("sh: set: \(args[i]): invalid option name")
-                    return 2
-                }
-                i += 1
-                continue
-            }
-
-            for flag in arg.dropFirst() {
-                switch flag {
-                case "e": env.updateOptions { $0.errexit = enable }
-                case "u": env.updateOptions { $0.nounset = enable }
-                case "x": env.updateOptions { $0.xtrace = enable }
-                // Recognized POSIX options we don't implement — accept
-                // silently so `set -f` etc. don't abort real scripts.
-                case "a", "b", "C", "f", "h", "m", "n", "v":
-                    break
-                default:
-                    interp.writeLine("sh: set: \(arg.hasPrefix("-") ? "-" : "+")\(flag): invalid option")
+                    interp.writeErrorLine("sh: set: \(args[i]): invalid option name")
                     return 2
                 }
             }
@@ -762,16 +788,18 @@ nonisolated enum ShellBuiltins {
     static func builtinSleep(_ args: [String], _ env: ShellEnvironment,
                               _ interp: ShellInterpreter) throws -> Int32 {
         guard let arg = args.first else {
-            interp.writeLine("sleep: missing operand")
+            interp.writeErrorLine("sleep: missing operand")
             return 1
         }
 
         guard let seconds = Double(arg), seconds >= 0 else {
-            interp.writeLine("sleep: invalid time interval '\(arg)'")
+            interp.writeErrorLine("sleep: invalid time interval '\(arg)'")
             return 1
         }
 
-        let totalMs = Int(seconds * 1000)
+        // `inf` and huge values sleep until interrupted.
+        let ms = seconds * 1000
+        let totalMs = ms < Double(Int.max) ? Int(ms) : Int.max
         var elapsed = 0
         let checkInterval = 100 // ms
 
@@ -808,7 +836,7 @@ nonisolated enum ShellBuiltins {
 
         for sigName in signals {
             guard let sig = TrapRegistry.parseSignal(sigName) else {
-                interp.writeLine("trap: \(sigName): invalid signal specification")
+                interp.writeErrorLine("trap: \(sigName): invalid signal specification")
                 continue
             }
 
@@ -835,10 +863,11 @@ nonisolated enum ShellBuiltins {
         let command = args.joined(separator: " ")
         guard !command.isEmpty else { return 0 }
 
-        let tokenizer = ShellTokenizer(source: command)
-        let parser = ShellParser(tokenizer: tokenizer)
-        let ast = try parser.parse()
-        return try interp.execute(ast)
+        // Parse inside the guard: the parser recurses too.
+        return try env.withNesting("eval", kind: "eval") {
+            let ast = try ShellParser(tokenizer: ShellTokenizer(source: command)).parse()
+            return try interp.execute(ast)
+        }
     }
 
     // MARK: - source / .
@@ -846,23 +875,24 @@ nonisolated enum ShellBuiltins {
     static func builtinSource(_ args: [String], _ env: ShellEnvironment,
                                _ interp: ShellInterpreter) throws -> Int32 {
         guard let path = args.first else {
-            interp.writeLine("source: filename argument required")
+            interp.writeErrorLine("source: filename argument required")
             return 1
         }
 
         let resolvedPath = env.resolvePath(path)
 
-        guard let content = try? String(contentsOfFile: resolvedPath, encoding: .utf8) else {
-            interp.writeLine("source: \(path): No such file or directory")
+        guard interp.canOpenFile(resolvedPath),
+              let content = try? String(contentsOfFile: resolvedPath, encoding: .utf8) else {
+            interp.writeErrorLine("source: \(path): No such file or directory")
             return 1
         }
 
-        let tokenizer = ShellTokenizer(source: content)
-        let parser = ShellParser(tokenizer: tokenizer)
-        let ast = try parser.parse()
-
-        // Source runs in the current environment (not a subshell)
-        return try interp.execute(ast)
+        // Source runs in the current environment (not a subshell). Parse
+        // inside the guard: the parser recurses too.
+        return try env.withNesting("source", kind: "source") {
+            let ast = try ShellParser(tokenizer: ShellTokenizer(source: content)).parse()
+            return try interp.execute(ast)
+        }
     }
 
     // MARK: - type
@@ -879,7 +909,7 @@ nonisolated enum ShellBuiltins {
             } else if ios_executable(name) != 0 {
                 interp.writeLine("\(name) is an external command")
             } else {
-                interp.writeLine("type: \(name): not found")
+                interp.writeErrorLine("type: \(name): not found")
                 exitCode = 1
             }
         }
@@ -906,9 +936,6 @@ nonisolated enum ShellBuiltins {
         if let dir = args.first {
             if dir == "-" {
                 target = env.getVariable("OLDPWD") ?? ""
-            } else if dir.hasPrefix("~") {
-                let home = env.getVariable("HOME") ?? ""
-                target = home + String(dir.dropFirst())
             } else {
                 target = dir
             }
@@ -929,7 +956,7 @@ nonisolated enum ShellBuiltins {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: resolved, isDirectory: &isDir),
                   isDir.boolValue else {
-                interp.writeLine("cd: \(target): No such file or directory")
+                interp.writeErrorLine("cd: \(target): No such file or directory")
                 return 1
             }
             env.setVariable("PWD", value: resolved)
@@ -937,25 +964,23 @@ nonisolated enum ShellBuiltins {
             return 0
         }
 
-        // Use ios_system's chdir
+        // Select the session's logical directory without calling Darwin.chdir.
         let sessionPtr = IOSSystemSessionKey.key(for: env.sessionID)
         ios_switchSession(sessionPtr)
-        let result = chdir(target)
-
-        if result == 0 {
-            // Update PWD and OLDPWD
-            if let newDir = ios_getLogicalPWD(sessionPtr) {
-                let newPath = newDir as String
-                env.setVariable("PWD", value: newPath)
-                env.exportVariable("PWD", value: newPath)
-            }
-            env.setVariable("OLDPWD", value: oldPwd)
-            env.exportVariable("OLDPWD", value: oldPwd)
-            return 0
-        } else {
-            interp.writeLine("cd: \(target): No such file or directory")
+        guard let resolved = realpath(env.resolveFileOperand(target), nil) else {
+            interp.writeErrorLine("cd: \(target): \(String(cString: strerror(errno)))")
             return 1
         }
+        defer { free(resolved) }
+        let path = String(cString: resolved)
+        ios_setDirectoryURL(URL(fileURLWithPath: path))
+        guard ios_getLogicalPWD(sessionPtr) as String? == path else {
+            interp.writeErrorLine("cd: \(target): cannot enter directory")
+            return 1
+        }
+        env.exportVariable("PWD", value: path)
+        env.exportVariable("OLDPWD", value: oldPwd)
+        return 0
     }
 
     // MARK: - pwd

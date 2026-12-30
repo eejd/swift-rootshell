@@ -25,7 +25,7 @@ struct GestureHelpView: View {
         #if os(visionOS)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button("Done") { dismiss() }
+                PanelBarButton.close("Done") { dismiss() }
             }
         }
         #endif
@@ -75,7 +75,7 @@ struct GestureHelpView: View {
             helpRow(
                 .spaceCursor,
                 "Spacebar cursor",
-                "Hold Space, then drag left, right, up, or down to send arrow keys and move the terminal cursor. Release to return to typing.",
+                "Hold Space, then drag left, right, up, or down to send arrow keys and move the terminal cursor. Drag faster to move farther. Release to return to typing. Change Cursor Speed in Terminal settings.",
                 requirement: "Requires the built-in Terminal Keyboard."
             )
             helpRow(
@@ -88,16 +88,23 @@ struct GestureHelpView: View {
                 helpRow(
                     .floatKeyboard,
                     "Float or dock",
-                    "Pinch inward on the docked terminal keyboard to make it float. Spread two fingers apart on the floating keyboard to dock it again.",
+                    "Pinch inward on the docked terminal keyboard to make it float. Spread two fingers apart on the floating keyboard to dock it again. You can also long-press the keyboard switch key, open Placement, and choose Docked or Detached.",
                     requirement: "Requires the built-in Terminal Keyboard with Use System Detached Keyboard turned off."
                 )
+            } else {
                 helpRow(
-                    .moveKeyboard,
-                    "Move keyboard",
-                    "Drag the floating keyboard's ellipsis handle to move it. Double-tap the handle to dock it when Use System Detached Keyboard is turned off.",
-                    requirement: "Requires the built-in Terminal Keyboard in floating mode."
+                    .floatKeyboard,
+                    "Float or dock",
+                    "Long-press the keyboard switch key, open Placement, and choose Detached to float a smaller keyboard over the terminal. Choose Docked to put it back.",
+                    requirement: "Requires the built-in Terminal Keyboard."
                 )
             }
+            helpRow(
+                .moveKeyboard,
+                "Move keyboard",
+                "Drag the floating keyboard's ellipsis handle to move it. Double-tap the handle to dock it when Use System Detached Keyboard is turned off.",
+                requirement: "Requires the built-in Terminal Keyboard in floating mode."
+            )
             #endif
         } header: {
             Text("Toolbar and Keyboard")
@@ -220,26 +227,28 @@ struct GestureHelpView: View {
             helpRow(
                 .equalizeSplits,
                 "Equalize panes",
-                "Double-click a divider between split panes to give the panes equal sizes."
+                "Double-click a divider between split panes to give the panes equal sizes.",
+                requirement: "Requires Equalize Panes from Divider in Terminal → Gestures."
             )
             helpRow(
                 .rearrangePanes,
                 "Rearrange panes",
-                "Move the pointer near the top of a pane to reveal its grab handle. Drag the handle toward another pane and follow the highlighted destination to move or swap it within the current tab.",
-                requirement: "Requires multiple panes that support rearrangement, with no pane zoomed or in fullscreen."
+                "Hover near the top of a split to reveal its ellipsis. Drag it to a pane’s edge to move or the center to swap. Drag the ellipsis or a floating pane’s title onto a tab or the + button for a new tab. You can also click the ellipsis and choose Move Pane to Tab.",
+                requirement: "Available destinations depend on the connection. Unzoom the panes and exit full screen first."
             )
             #else
             helpRow(
                 .equalizeSplits,
                 "Equalize panes",
-                "Double-tap a divider between split panes to give the panes equal sizes."
+                "Double-tap a divider between split panes to give the panes equal sizes.",
+                requirement: "Requires Equalize Panes from Divider in Terminal → Gestures."
             )
             #if !os(visionOS)
             helpRow(
                 .rearrangePanes,
                 "Rearrange panes",
-                "Tap a split divider to reveal the pane grab handles. Drag a handle toward another pane and follow the highlighted destination to move or swap it within the current tab. With a pointer, hover near a pane's top edge to reveal its handle.",
-                requirement: "Requires multiple panes that support rearrangement, with no pane zoomed or in fullscreen."
+                "Tap a divider to show all handles. Drag a handle to a pane’s edge to move or the center to swap. Drag a handle or a floating pane’s title onto a tab or the + button for a new tab. You can also tap the ellipsis and choose Move Pane to Tab.",
+                requirement: "Available destinations depend on the connection. Unzoom the panes and exit full screen first."
             )
             #endif
             #endif
@@ -317,8 +326,8 @@ struct GestureHelpView: View {
                     helpRow(
                         .remoteTabs,
                         "Screen Sharing tabs",
-                        "Swipe horizontally with three fingers over a Screen Sharing session to switch app tabs, even in fullscreen. One- and two-finger gestures remain available for the remote desktop.",
-                        requirement: "Requires the swipe direction to be assigned to app-tab navigation in Swipe Gestures."
+                        "Swipe horizontally with three fingers over a Screen Sharing session to switch app tabs, even in fullscreen. Screen Sharing settings can move this to four fingers.",
+                        requirement: "Requires the swipe direction to be assigned to app-tab navigation in Swipe Gestures and, with three fingers, its Three-Finger Swipe in Screen Sharing settings to be Off."
                     )
                 } else {
                     helpRow(

@@ -12,6 +12,64 @@ import os.log
 import rootshellVNC
 
 class AppDelegate: UIResponder, UIApplicationDelegate {
+    #if os(iOS) && !targetEnvironment(macCatalyst)
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard #available(iOS 26.0, *), builder.system == .main else { return }
+        let menu = MenuShortcutState.shared
+        menu.swappedEditKeys.removeAll()
+        if menu.swapsCommandOption || !menu.editSequenceCompletions.isEmpty {
+            // Keep the standard edit selectors, including when only one
+            // Command side has a hold rule. The responder resolves the side.
+            let manager = KeybindManager.shared
+            for name in MenuKeyEquivalentPolicy.editSelectors {
+                let selector = NSSelectorFromString(name)
+                guard let command = builder.command(for: selector) as? UIKeyCommand,
+                      command.modifierFlags.contains(.command) else { continue }
+                if let trigger = KeyTrigger(uiKeyCommand: command), menu.editSequenceCompletions.contains(trigger) {
+                    releaseShortcut(command, action: selector, in: builder)
+                    continue
+                }
+                guard menu.swapsCommandOption else { continue }
+                guard let trigger = KeyTrigger(uiKeyCommand: command), trigger.modifiers == .command,
+                      let edit = MenuKeyEquivalentPolicy.editItemActions[name],
+                      manager.action(for: trigger)?.rawValue == edit,
+                      !manager.isSequencePrefix(trigger) else {
+                    releaseShortcut(command, action: selector, in: builder)
+                    continue
+                }
+                let mapped = UIKeyCommand(title: command.title, image: command.image, action: selector,
+                                          input: trigger.uiKeyInput, modifierFlags: .alternate,
+                                          propertyList: command.propertyList, alternates: command.alternates,
+                                          discoverabilityTitle: command.discoverabilityTitle,
+                                          attributes: command.attributes, state: command.state)
+                mapped.wantsPriorityOverSystemBehavior = true
+                mapped.repeatBehavior = .nonRepeatable
+                builder.replace(command: selector, with: [mapped])
+                menu.swappedEditKeys.insert(trigger.key)
+            }
+        }
+        guard MenuShortcutState.shared.releasesSystemCloseShortcut else { return }
+
+        // A click and a shortcut can both send the same UIKeyCommand. Remove
+        // the shortcut at its source, keeping the menu action in the responder chain.
+        let action = #selector(UIResponder.performClose(_:))
+        guard let close = builder.command(for: action) as? UIKeyCommand,
+              KeyTrigger(uiKeyCommand: close) == KeyTrigger(key: .w, modifiers: .command) else { return }
+        releaseShortcut(close, action: action, in: builder)
+    }
+
+    @available(iOS 26.0, *)
+    private func releaseShortcut(_ close: UIKeyCommand, action: Selector, in builder: UIMenuBuilder) {
+        builder.replace(command: action, with: [
+            UICommand(title: close.title, image: close.image, action: action,
+                      propertyList: close.propertyList, alternates: close.alternates,
+                      discoverabilityTitle: close.discoverabilityTitle,
+                      attributes: close.attributes, state: close.state)
+        ])
+    }
+    #endif
+
     private static let logger = Logger(subsystem: "com.rootshell", category: "AppDelegate")
     private let protectedDataNotificationQueue: OperationQueue = {
         let queue = OperationQueue()
@@ -22,6 +80,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
     }()
 
     func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
+        #if ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst)
+        EditorScratchDirectory.recover()
+        #endif
         // Capture any wedge tombstone from the previous run BEFORE any
         // checkpoints from this session can grow the file past the rotation
         // size. The scanner only reads ~4KB so it's safe to call here.
@@ -31,6 +92,17 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             ("appState", String(describing: UIApplication.shared.applicationState)),
             ("backgroundLaunch", UIApplication.shared.applicationState == .background),
         ])
+        SystemKeyboardCrashGuard.install()
+        #if !CHINA_BUILD && os(iOS) && !targetEnvironment(macCatalyst)
+        // Here, not in a scene: a widget toggle can launch the app without one.
+        VPNWidgetActions.setInAppTailscale = { on in
+            if on {
+                try await TailnetInAppEngine.shared.turnOn(showsLogin: false)
+            } else {
+                await TailnetInAppEngine.shared.turnOff()
+            }
+        }
+        #endif
         ForegroundWedgeWatchdog.shared.noteMainActorServiced("AppDelegate.launch")
         LifecycleDebugLogger.shared.logMarker("APP LAUNCH")
         TmuxDebugLogger.shared.marker("APP LAUNCH")
@@ -95,6 +167,9 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
             SettingsStore.shared.bootstrap()
             SettingsSyncCoordinator.shared.start()
             ConfigOverlayManager.shared.start()
+            #if !os(visionOS) && !targetEnvironment(macCatalyst)
+            TextFieldTouchKeyboard.shared.start()
+            #endif
             // Interim until every manager registers its own reload(keys:).
             SettingsRefreshHub.shared.register(
                 groups: [.theme, .font, .cursor, .transparency, .selection, .sounds, .notifications]
@@ -110,6 +185,8 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
                 await CloudKitSyncManager.shared.logDiagnostics()
                 await CloudKitSyncManager.shared.revalidateSubscriptionsIfNeeded()
             }
+            // A locked launch builds its scenes only now that settings are primed.
+            LaunchReadiness.shared.markReady()
         }
 
         return true
@@ -123,6 +200,19 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // Encrypted hook push. The extension normally decrypts before display;
         // this is the fallback for a raw payload reaching the app undecorated.
         if userInfo["rs"] != nil {
+            // Locked, the app-group policy is unreadable and the push would be
+            // judged rejected and its delivered notification removed.
+            guard ProtectedDataGuard.isAvailable else {
+                Self.logger.warning("Hook push received while locked — deferring until unlock")
+                nonisolated(unsafe) let deferred = userInfo
+                ProtectedDataGuard.whenAvailable {
+                    Task { @MainActor in
+                        await PushNotificationRouter.handleRemote(userInfo: deferred)
+                    }
+                }
+                completionHandler(.noData)
+                return
+            }
             Task { @MainActor in
                 await PushNotificationRouter.handleRemote(userInfo: userInfo)
                 completionHandler(.noData)

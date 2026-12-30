@@ -135,7 +135,7 @@ struct HerdrWorkspaceDashboardView: View {
             .navigationTitle("herdr Workspaces")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) { Button("Done") { dismiss() } }
+                ToolbarItem(placement: .cancellationAction) { PanelBarButton.close("Done") { dismiss() } }
                 ToolbarItemGroup(placement: .primaryAction) {
                     Button("Refresh", systemImage: "arrow.clockwise") { refresh() }
                     Button("New Workspace", systemImage: "plus") {
@@ -194,7 +194,7 @@ struct HerdrWorkspaceDashboardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             .buttonStyle(.borderless)
-            Menu {
+            MenuWithIcons {
                 HerdrWorkspaceMenuItems(controller: controller, workspaceID: workspace.workspace_id,
                     onAction: { action = $0 })
             } label: { Image(systemName: "ellipsis.circle").frame(width: 36, height: 36) }
@@ -287,9 +287,10 @@ private struct HerdrWorkspacePreview: View {
         Group {
             if let content {
                 GeometryReader { geometry in
-                    TmuxPreviewContainer(content: content, previewSize: .init(width: geometry.size.width / 0.5, height: 240))
-                        .frame(width: geometry.size.width / 0.5, height: 240)
-                        .scaleEffect(0.5, anchor: .topLeading)
+                    let previewScale: CGFloat = 0.5
+                    TmuxPreviewContainer(content: content, presentationScale: previewScale)
+                        .frame(width: geometry.size.width / previewScale, height: 120 / previewScale)
+                        .scaleEffect(previewScale, anchor: .topLeading)
                 }
                 .frame(height: 120).clipped().accessibilityLabel("Focused pane preview")
             } else if failed { Text("Preview unavailable").font(.caption).foregroundStyle(.secondary) }

@@ -3,8 +3,8 @@
 //  rootshell
 //
 //  UI for generating new SSH keys in-app. Presents the choice between
-//  software keys (RSA / Ed25519 / ECDSA, whose private bytes live in the
-//  Keychain) and a hardware-protected Secure Enclave P-256 key (whose
+//  software keys (ECDSA / Ed25519 / RSA, whose private bytes live in the
+//  Keychain) and a hardware-protected Secure Enclave key (whose
 //  private key is generated in and never leaves the enclave).
 //
 
@@ -12,14 +12,18 @@ import SwiftUI
 import os.log
 
 /// What the user is generating: a software key (one of the standard
-/// algorithms) or a hardware-protected Secure Enclave P-256 key.
+/// algorithms) or a hardware-protected Secure Enclave key.
 private enum KeyProtectionSelection: Hashable {
     case software(GenerateKeyType)
-    case secureEnclave
+    case secureEnclave(SecureEnclaveKeyKind)
 
     var isSecureEnclave: Bool {
-        if case .secureEnclave = self { return true }
-        return false
+        secureEnclaveKind != nil
+    }
+
+    var secureEnclaveKind: SecureEnclaveKeyKind? {
+        if case .secureEnclave(let kind) = self { return kind }
+        return nil
     }
 
     var softwareType: GenerateKeyType? {
@@ -38,7 +42,7 @@ struct SSHKeyGenerateView: View {
     @State private var showingError = false
     @State private var errorMessage = ""
     @State private var isGenerating = false
-    @State private var selection: KeyProtectionSelection = .software(.ed25519)
+    @State private var selection: KeyProtectionSelection = .software(.default)
     @State private var generationTask: Task<Void, Never>?
 
     // Security options
@@ -77,14 +81,12 @@ struct SSHKeyGenerateView: View {
                             secureEnclaveAvailable: secureEnclaveAvailable
                         )
                     } label: {
-                        HStack {
-                            Label("Key Type", systemImage: selection.isSecureEnclave ? "lock.shield.fill" : "key.fill")
+                        HStack(spacing: 12) {
+                            SettingsIcon(systemName: selectionGlyph)
+                            Text("Key Type")
                             Spacer()
-                            if selection.isSecureEnclave {
-                                HardwarePill()
-                            }
                             Text(selectionShortLabel)
-                                .foregroundStyle(.secondary)
+                                .themedForeground(.secondary)
                                 .lineLimit(1)
                         }
                     }
@@ -96,16 +98,22 @@ struct SSHKeyGenerateView: View {
                 // Hardware-protection explanation (Secure Enclave only).
                 if selection.isSecureEnclave {
                     Section {
-                        HStack(alignment: .top, spacing: 10) {
-                            Image(systemName: "lock.shield.fill")
-                                .foregroundStyle(.indigo)
-                                .font(.title3)
+                        HStack(alignment: .top, spacing: 12) {
+                            SettingsIcon(systemName: "lock.shield.fill")
                             VStack(alignment: .leading, spacing: 4) {
                                 Text("Hardware-protected")
                                     .font(.subheadline.bold())
-                                Text("The private key is generated inside the Secure Enclave and can never be read, exported, backed up, or synced — not even by this app. P-256 only.")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
+                                Group {
+                                    if selection.secureEnclaveKind == .mldsa87P384 {
+                                        Text("Both halves of the key, ML-DSA-87 and P-384, are generated inside the Secure Enclave and can never be read, exported, backed up, or synced, not even by this app. The key is post-quantum and stays secure as long as either half holds.")
+                                    } else if selection.secureEnclaveKind == .p384 {
+                                        Text("The private key is generated inside the Secure Enclave and can never be read, exported, backed up, or synced, not even by this app. P-384 is a classical algorithm rather than post-quantum.")
+                                    } else {
+                                        Text("The private key is generated inside the Secure Enclave and can never be read, exported, backed up, or synced, not even by this app. P-256 is a legacy curve: use P-384 unless a server needs P-256.")
+                                    }
+                                }
+                                .font(.caption)
+                                .themedForeground(.secondary)
                             }
                         }
                         .padding(.vertical, 2)
@@ -130,12 +138,12 @@ struct SSHKeyGenerateView: View {
                                         Label("This Device Only", systemImage: "iphone")
                                         Spacer()
                                         Image(systemName: "lock.fill")
-                                            .foregroundStyle(.secondary)
+                                            .themedForeground(.secondary)
                                             .font(.caption)
                                     }
                                     Text("Secure Enclave keys are bound to this device and cannot be backed up or synced.")
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .themedForeground(.secondary)
                                 } else {
                                     Picker("Key Storage", selection: $storageLevel) {
                                         ForEach(KeyStorageLevel.allCases, id: \.self) { level in
@@ -147,7 +155,7 @@ struct SSHKeyGenerateView: View {
 
                                     Text(storageLevel.description)
                                         .font(.caption)
-                                        .foregroundColor(.secondary)
+                                        .themedForeground(.secondary)
                                 }
                             }
                             .padding(.vertical, 4)
@@ -169,21 +177,21 @@ struct SSHKeyGenerateView: View {
 
                                 Text(authRequirement.description)
                                     .font(.caption)
-                                    .foregroundColor(.secondary)
+                                    .themedForeground(.secondary)
 
                                 if authRequirement != .none {
                                     HStack {
                                         Image(systemName: SSHKeyAuthManager.shared.biometricIconName)
-                                            .foregroundColor(.blue)
+                                            .foregroundStyle(.tint)
                                         Text("Uses \(SSHKeyAuthManager.shared.biometricTypeName) or device passcode")
                                             .font(.caption)
-                                            .foregroundColor(.secondary)
+                                            .themedForeground(.secondary)
                                     }
 
                                     if storageLevel == .iCloudSync {
                                         Text(KeyAuthRequirement.iCloudAuthenticationAdvisory)
                                             .font(.caption)
-                                            .foregroundColor(.secondary)
+                                            .themedForeground(.secondary)
                                     }
                                 }
                             }
@@ -202,10 +210,10 @@ struct SSHKeyGenerateView: View {
                     Section {
                         HStack {
                             Image(systemName: "lightbulb.fill")
-                                .foregroundColor(.yellow)
+                                .themedForeground(.yellow)
                             Text("Consider enabling authentication in Security Options for additional protection of your private key.")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .themedForeground(.secondary)
                         }
                         .themedRow()
                     }
@@ -229,14 +237,14 @@ struct SSHKeyGenerateView: View {
                 }
 
                 // RSA-specific generation-time warning
-                if selection.softwareType?.sshKeyType == .rsa {
+                if let generationTimeNote = selection.softwareType?.generationTimeNote {
                     Section {
                         HStack(alignment: .top, spacing: 8) {
                             Image(systemName: "clock.fill")
-                                .foregroundColor(.orange)
-                            Text("Generating an RSA key on-device can take several seconds (especially at 4096 bits). Keep this screen open until it finishes.")
+                                .themedForeground(.orange)
+                            Text(generationTimeNote)
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .themedForeground(.secondary)
                         }
                         .themedRow()
                     }
@@ -290,18 +298,37 @@ struct SSHKeyGenerateView: View {
         !keyName.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
+    private var selectionGlyph: String {
+        switch selection {
+        case .secureEnclave:
+            return "lock.shield.fill"
+        case .software(let type) where type.isExperimental:
+            return "flask.fill"
+        case .software(.mldsa44Ed25519), .software(.mldsa87P384):
+            return "shield.lefthalf.filled"
+        case .software:
+            return "key.fill"
+        }
+    }
+
     private var selectionShortLabel: String {
         switch selection {
         case .software(let type): return type.shortDisplayName
-        case .secureEnclave: return String(localized: "Secure Enclave P-256", comment: "SSH key generation: Secure Enclave option short label")
+        case .secureEnclave(.p256): return String(localized: "Secure Enclave P-256", comment: "SSH key generation: Secure Enclave option short label")
+        case .secureEnclave(.p384): return String(localized: "Secure Enclave P-384", comment: "SSH key generation: Secure Enclave P-384 option short label")
+        case .secureEnclave(.mldsa87P384): return String(localized: "Secure Enclave ML-DSA-87 + P-384", comment: "SSH key generation: Secure Enclave ML-DSA-87 + P-384 option short label")
         }
     }
 
     private var selectionFooter: String {
         switch selection {
         case .software(let type): return type.footerDescription
-        case .secureEnclave:
-            return String(localized: "P-256 key generated inside the Secure Enclave. The private key never leaves this device and cannot be exported, backed up, or synced.", comment: "SSH key generation: Secure Enclave footer")
+        case .secureEnclave(.p256):
+            return String(localized: "Legacy P-256 key generated inside the Secure Enclave. The private key never leaves this device and cannot be exported, backed up, or synced. Not post-quantum: use P-384 unless a server needs P-256.", comment: "SSH key generation: Secure Enclave footer")
+        case .secureEnclave(.p384):
+            return String(localized: "P-384 key generated inside the Secure Enclave. The private key never leaves this device and cannot be exported, backed up, or synced. Not post-quantum.", comment: "SSH key generation: Secure Enclave P-384 footer")
+        case .secureEnclave(.mldsa87P384):
+            return String(localized: "Post-quantum ML-DSA-87 + ECDSA P-384 key generated inside the Secure Enclave. Neither half ever leaves this device, and the key cannot be exported, backed up, or synced. Requires an OpenSSH release newer than 10.6 on the server. Use Secure Enclave P-384 for older servers.", comment: "SSH key generation: Secure Enclave ML-DSA-87 + P-384 footer")
         }
     }
 
@@ -311,8 +338,8 @@ struct SSHKeyGenerateView: View {
         let trimmedName = keyName.trimmingCharacters(in: .whitespaces)
 
         switch selection {
-        case .secureEnclave:
-            generateSecureEnclaveKey(name: trimmedName, authRequirement: authRequirement)
+        case .secureEnclave(let kind):
+            generateSecureEnclaveKey(name: trimmedName, kind: kind, authRequirement: authRequirement)
         case .software(let keyType):
             generateSoftwareKey(
                 name: trimmedName,
@@ -323,7 +350,7 @@ struct SSHKeyGenerateView: View {
         }
     }
 
-    private func generateSecureEnclaveKey(name: String, authRequirement: KeyAuthRequirement) {
+    private func generateSecureEnclaveKey(name: String, kind: SecureEnclaveKeyKind, authRequirement: KeyAuthRequirement) {
         isGenerating = true
         generationTask = Task {
             defer { isGenerating = false }
@@ -331,7 +358,7 @@ struct SSHKeyGenerateView: View {
                 // Enclave key generation does not prompt (the biometric gate
                 // is evaluated only when the key is later used to sign), so
                 // this returns immediately on the MainActor.
-                let key = try sshKeyManager.createSecureEnclaveKey(name: name, authRequirement: authRequirement)
+                let key = try sshKeyManager.createSecureEnclaveKey(name: name, kind: kind, authRequirement: authRequirement)
                 Self.logger.info("Generated Secure Enclave key: \(key.name)")
                 generatedSecureEnclaveKey = key
             } catch {
@@ -353,8 +380,8 @@ struct SSHKeyGenerateView: View {
         generationTask = Task {
             defer { isGenerating = false }
 
-            // Generate off the main actor — RSA at 3072/4096 bits takes
-            // multiple seconds and would freeze the spinner / Cancel
+            // Generate off the main actor: RSA takes seconds (up to a
+            // minute at 8192 bits) and would freeze the spinner / Cancel
             // button on @MainActor. BoringSSL's keygen is not
             // cancellable, so a mid-generation Cancel waits for RSA to
             // finish, then drops the result via the isCancelled check
@@ -399,20 +426,9 @@ struct SSHKeyGenerateView: View {
     SSHKeyGenerateView()
 }
 
-/// A small "Hardware" capsule used to flag the Secure Enclave option.
-private struct HardwarePill: View {
-    var body: some View {
-        Text("Hardware")
-            .font(.caption2.bold())
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color.indigo.opacity(0.15)))
-            .foregroundStyle(.indigo)
-    }
-}
-
 /// Grouped key-type chooser: a Hardware-Protected section (Secure Enclave,
-/// shown only when available) and a Software section (Ed25519 / ECDSA / RSA).
+/// shown only when available), a Software section (ECDSA / ML-DSA hybrid /
+/// RSA / Ed25519), and an Experimental section (pure ML-DSA).
 private struct SSHKeyTypeSelectionList: View {
     @Binding var selection: KeyProtectionSelection
     let secureEnclaveAvailable: Bool
@@ -422,35 +438,15 @@ private struct SSHKeyTypeSelectionList: View {
         Form {
             if secureEnclaveAvailable {
                 Section {
-                    Button {
-                        selection = .secureEnclave
-                        dismiss()
-                    } label: {
-                        HStack(alignment: .top, spacing: 12) {
-                            Image(systemName: "lock.shield.fill")
-                                .foregroundStyle(.indigo)
-                                .font(.title3)
-                                .frame(width: 28)
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text("Secure Enclave P-256")
-                                        .foregroundStyle(.primary)
-                                    HardwarePill()
-                                }
-                                Text("Private key never leaves this device. P-256 only.")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if selection.isSecureEnclave {
-                                Image(systemName: "checkmark")
-                                    .foregroundStyle(.tint)
-                            }
-                        }
+                    secureEnclaveRow(.p384)
+                    if SecureEnclaveKeyKind.mldsa87P384.isAvailable {
+                        secureEnclaveRow(.mldsa87P384)
                     }
-                    .themedRow()
+                    secureEnclaveRow(.p256)
                 } header: {
                     Text("Hardware-Protected")
+                } footer: {
+                    Text("Private keys are generated inside the Secure Enclave and never leave this device. They cannot be exported, backed up, or synced.")
                 }
             }
 
@@ -479,40 +475,128 @@ private struct SSHKeyTypeSelectionList: View {
         .navigationBarTitleDisplayMode(.inline)
     }
 
-    @ViewBuilder
+    private func secureEnclaveRow(_ kind: SecureEnclaveKeyKind) -> some View {
+        let title: String
+        let subtitle: String
+        switch kind {
+        case .p384:
+            title = String(localized: "Secure Enclave P-384", comment: "SSH key generation: Secure Enclave P-384 row title")
+            subtitle = String(localized: "Classical curve · Widely supported", comment: "SSH key generation: Secure Enclave P-384 row subtitle")
+        case .mldsa87P384:
+            title = String(localized: "Secure Enclave ML-DSA-87 + P-384", comment: "SSH key generation: Secure Enclave ML-DSA-87 + P-384 row title")
+            subtitle = String(localized: "Post-quantum · Requires OpenSSH newer than 10.6", comment: "SSH key generation: Secure Enclave ML-DSA-87 + P-384 row subtitle")
+        case .p256:
+            title = String(localized: "Secure Enclave P-256", comment: "SSH key generation: Secure Enclave P-256 row title")
+            subtitle = String(localized: "Legacy curve · Use P-384 unless required", comment: "SSH key generation: Secure Enclave P-256 row subtitle")
+        }
+
+        return optionRow(
+            systemImage: "lock.shield.fill",
+            title: title,
+            subtitle: subtitle,
+            isSelected: selection.secureEnclaveKind == kind
+        ) {
+            selection = .secureEnclave(kind)
+            dismiss()
+        }
+    }
+
     private func keyTypeRow(_ type: GenerateKeyType) -> some View {
-        Button {
+        let systemImage: String
+        let iconColor: Color?
+        if type.isExperimental {
+            systemImage = "flask.fill"
+            iconColor = .orange
+        } else if type == .mldsa44Ed25519 || type == .mldsa87P384 {
+            systemImage = "shield.lefthalf.filled"
+            iconColor = nil
+        } else {
+            systemImage = "key.fill"
+            iconColor = nil
+        }
+
+        return optionRow(
+            systemImage: systemImage,
+            iconColor: iconColor,
+            title: type.shortDisplayName,
+            subtitle: subtitle(for: type),
+            isSelected: selection.softwareType == type
+        ) {
             selection = .software(type)
             dismiss()
-        } label: {
-            HStack {
-                Image(systemName: type.isExperimental ? "flask.fill" : "key.fill")
-                    .foregroundStyle(type.isExperimental ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                    .frame(width: 28)
-                Text(type.displayName)
-                    .foregroundStyle(.primary)
-                if type.isExperimental {
-                    ExperimentalPill()
+        }
+    }
+
+    private func optionRow(
+        systemImage: String,
+        iconColor: Color? = nil,
+        title: String,
+        subtitle: String,
+        isSelected: Bool,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                if let iconColor {
+                    Image(systemName: systemImage)
+                        .font(.system(size: 17))
+                        .themedForeground(iconColor)
+                        .frame(width: 28, height: 28)
+                        .accessibilityHidden(true)
+                } else {
+                    SettingsIcon(systemName: systemImage)
                 }
-                Spacer()
-                if selection.softwareType == type {
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .themedForeground(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                Spacer(minLength: 12)
+
+                if isSelected {
                     Image(systemName: "checkmark")
+                        .fontWeight(.semibold)
                         .foregroundStyle(.tint)
                 }
             }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
         .themedRow()
     }
-}
 
-private struct ExperimentalPill: View {
-    var body: some View {
-        Text("Experimental")
-            .font(.caption2.bold())
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(Capsule().fill(Color.orange.opacity(0.15)))
-            .foregroundStyle(.orange)
+    private func subtitle(for type: GenerateKeyType) -> String {
+        switch type {
+        case .ecdsaP384:
+            return String(localized: "Default · CNSA-approved, widely supported", comment: "SSH key generation: ECDSA P-384 row subtitle")
+        case .mldsa44Ed25519:
+            return String(localized: "Post-quantum hybrid · Recommended for OpenSSH 10.6+", comment: "SSH key generation: ML-DSA-44 + Ed25519 row subtitle")
+        case .mldsa87P384:
+            return String(localized: "Post-quantum composite · Requires OpenSSH newer than 10.6", comment: "SSH key generation: ML-DSA-87 + ECDSA P-384 row subtitle")
+        case .ecdsaP521:
+            return String(localized: "CNSA-approved · Widely supported", comment: "SSH key generation: ECDSA P-521 row subtitle")
+        case .rsa3072:
+            return String(localized: "Broad compatibility with older servers", comment: "SSH key generation: RSA 3072 row subtitle")
+        case .rsa4096:
+            return String(localized: "Broad compatibility · Slower to generate", comment: "SSH key generation: RSA 4096 row subtitle")
+        case .rsa6144, .rsa7680, .rsa8192:
+            return String(localized: "Very large key · Slow to generate, limited server support", comment: "SSH key generation: large RSA row subtitle")
+        case .ed25519:
+            return String(localized: "Legacy · Supported by OpenSSH 6.5+", comment: "SSH key generation: Ed25519 row subtitle")
+        case .ecdsaP256:
+            return String(localized: "Legacy · Use P-384 unless required", comment: "SSH key generation: ECDSA P-256 row subtitle")
+        case .rsa2048:
+            return String(localized: "Legacy · Only for older servers that require it", comment: "SSH key generation: RSA 2048 row subtitle")
+        case .mldsa44, .mldsa65, .mldsa87:
+            return String(localized: "FIPS 204 · Experimental servers only", comment: "SSH key generation: pure ML-DSA row subtitle")
+        }
     }
 }
 
@@ -520,6 +604,7 @@ private struct ExperimentalPill: View {
 /// (authorized_keys line) is the only exportable artifact — the private key
 /// can never be read.
 private struct GeneratedSecureEnclaveKeyResultView: View {
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
     let key: SSHKey
     let onDone: () -> Void
 
@@ -527,19 +612,20 @@ private struct GeneratedSecureEnclaveKeyResultView: View {
     @State private var copied = false
 
     var body: some View {
+        let copyTint: Color = copied ? .green : .blue
         NavigationStack {
             Form {
                 Section {
                     HStack(alignment: .top, spacing: 10) {
                         Image(systemName: "checkmark.shield.fill")
-                            .foregroundStyle(.green)
+                            .themedForeground(.green)
                             .font(.title2)
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Key created in the Secure Enclave")
                                 .font(.subheadline.bold())
                             Text("The private key never leaves this device. Install the public key below on your server to use it.")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .themedForeground(.secondary)
                         }
                     }
                     .themedRow()
@@ -550,7 +636,7 @@ private struct GeneratedSecureEnclaveKeyResultView: View {
                         HStack {
                             Text("Public Key (authorized_keys)")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .themedForeground(.secondary)
                             Spacer()
                             Button {
                                 UIPasteboard.general.string = publicKeyLine
@@ -563,7 +649,7 @@ private struct GeneratedSecureEnclaveKeyResultView: View {
                                 .font(.caption)
                             }
                             .buttonStyle(.bordered)
-                            .tint(copied ? .green : .blue)
+                            .tint(sheetThemeColors?.rowLabels?.adjusted(copyTint) ?? copyTint)
                             .disabled(publicKeyLine.isEmpty)
                         }
                         Text(publicKeyLine.isEmpty ? "…" : publicKeyLine)
@@ -574,7 +660,13 @@ private struct GeneratedSecureEnclaveKeyResultView: View {
                     .padding(.vertical, 4)
                     .themedRow()
                 } footer: {
-                    Text("Type ecdsa-sha2-nistp256 — a standard key your SSH server already understands.")
+                    if key.keyType == .secureEnclaveMLDSA87P384 {
+                        Text("Type ssh-mldsa87-p384, a post-quantum key accepted by OpenSSH releases newer than 10.6.")
+                    } else if key.keyType == .secureEnclaveP384 {
+                        Text("Type ecdsa-sha2-nistp384, a standard key your SSH server already understands.")
+                    } else {
+                        Text("Type ecdsa-sha2-nistp256 — a standard key your SSH server already understands.")
+                    }
                 }
 
                 Section("Fingerprint") {
@@ -590,7 +682,7 @@ private struct GeneratedSecureEnclaveKeyResultView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onDone)
+                    PanelBarButton.confirm("Done", action: onDone)
                 }
             }
             .task {

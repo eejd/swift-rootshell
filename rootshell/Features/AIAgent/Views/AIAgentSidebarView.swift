@@ -19,6 +19,10 @@ struct AIAgentSidebarView: View {
     @Binding var isDragging: Bool  // Exposed to parent for animation control
     @Binding var sidebarWidth: CGFloat  // Binding to parent's local state for smooth updates
     let totalWidth: CGFloat  // Total available width from parent for max calculation
+    /// The window's side rail carries the panel's actions (Duo's inner display).
+    var actionsInRail = false
+    /// Lifts the content above a terminal-owned keyboard; the row ignores the keyboard.
+    var bottomClearance: DockedClearance = .init()
 
     var themeManager = ThemeManager.shared
     @Setting(Settings.Window.roundedPanes) private var roundedPanes
@@ -50,12 +54,16 @@ struct AIAgentSidebarView: View {
                 isPresented: $isPresented,
                 session: session,
                 tabID: tabID,
-                useWindowThemeColors: false
+                useWindowThemeColors: false,
+                actionsInRail: actionsInRail
             )
+                .modifier(bottomClearance)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color(uiColor: .systemBackground))
                 .clipShape(PaneCardStyle.trailingColumnShape(rounded: roundedPanes))
                 .shadow(color: .black.opacity(roundedPanes ? 0 : 0.15), radius: 8, x: -2, y: 0)
+                .paneCardDepth(roundedPanes, shape: PaneCardStyle.trailingColumnShape(rounded: true),
+                               palette: IntegratedTabEdgePalette(cardSurface: Color(uiColor: .systemBackground)))
         }
         // Bleed the opaque column fill into the bottom safe area (home-indicator
         // strip) without moving the chat content, mirroring the docked tab
@@ -69,10 +77,11 @@ struct AIAgentSidebarView: View {
         .background((roundedPanes ? .clear : dividerBackgroundColor).ignoresSafeArea(.container, edges: .bottom))
     }
 
+    /// Opaque, so it takes the color the translucent terminal beside it shows.
     private var dividerBackgroundColor: Color {
-        if let themeColors = themeManager.currentThemeInfo?.colors,
-           let baseColor = Color(hex: themeColors.background) {
-            return baseColor
+        if let themeColors = themeManager.resolvedColors(tabId: tabID, windowId: nil),
+           let surface = EffectiveSurface.resolve(backgroundHex: themeColors.background) {
+            return surface.terminal
         }
         return Color(uiColor: .systemBackground)
     }

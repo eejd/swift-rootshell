@@ -25,11 +25,15 @@ extension MainView {
         let isAvailable = await HelperConnection.shared.ensureLocalShellsAvailable()
         guard terminals.isEmpty else { return true }
 
-        if let savedState = WindowStateManager.shared.getPendingStateExactly(forWindowId: "visor") {
+        let pendingState = WindowStateManager.shared.getPendingStateExactly(forWindowId: "visor")
+        initializeTabSidebar(from: pendingState)
+        if let savedState = pendingState {
             RestorationHealthTracker.shared.markRestorationStarted()
             Ghostty.logger.info("Restoring visor window state: \(savedState.tabs.count) tabs")
             restoreWindowState(savedState)
-            return !terminals.isEmpty
+            if !terminals.isEmpty { return true }
+            // No usable saved endpoint. Fall through to the same synchronous
+            // first-summon path as a visor with no saved state.
         }
 
         if isAvailable {
@@ -144,6 +148,7 @@ extension MainView {
         sourceProfileID: UUID? = nil,
         suppressesTabBarAnimation: Bool = false,
         pendingFileToOpen: String? = nil,
+        pendingEditorCommand: String? = nil,
         startupCommand: String? = nil
     ) {
         guard let app = ghosttyApp.app else {
@@ -157,6 +162,7 @@ extension MainView {
             sourceProfileID: sourceProfileID
         )
         terminalView.pendingFileToOpen = pendingFileToOpen
+        terminalView.pendingEditorCommand = pendingEditorCommand
         terminalView.pendingStartupCommand = startupCommand
 
         insertPaneAsTab(
@@ -225,15 +231,14 @@ extension MainView {
         setFocusedPane(pane, inTab: insertionIndex)
     }
 
-    /// Shared split-creation tail: resolve the split target in the selected
-    /// tab (falling back to a fresh tab when there is none), insert the new
-    /// view into the split tree, and focus it.
+    /// Insert and focus a pane in the selected tab, falling back to a new tab
+    /// when no target is available.
     ///
     /// `configFor` receives the resolved split target because local-shell
     /// splits inherit the target's working directory; other protocols ignore
     /// it and return a fixed config.
-    private func openTerminalSplit(
-        direction: SplitTree<SplitPaneView>.NewDirection,
+    private func openTerminalPane(
+        placement: ConnectionPanePlacement,
         logLabel: String,
         sourceProfileID: UUID? = nil,
         startupCommand: String? = nil,
@@ -271,37 +276,44 @@ extension MainView {
 
         newTerminalView.pendingStartupCommand = startupCommand
 
-        insertPaneAsSplit(
+        insertConnectionPane(
             newTerminalView,
             at: targetPane,
             inTab: selectedTabIndex,
-            direction: direction,
+            placement: placement,
             logLabel: logLabel,
             profileThemeSourceID: sourceProfileID
         )
     }
 
-    /// Pane-typed split insertion core: stamp `containingTabID`, insert the
+    /// For both tiled and floating panes, stamp `containingTabID`, insert the
     /// pane into the tab's split tree at the target, and focus it. Same
     /// pre-insertion setup contract as `insertPaneAsTab`; non-terminal panes
     /// (VNC) call this directly with their own factory.
-    func insertPaneAsSplit(
+    func insertConnectionPane(
         _ pane: SplitPaneView,
         at targetPane: SplitPaneView,
         inTab tabIndex: Int,
-        direction: SplitTree<SplitPaneView>.NewDirection,
+        placement: ConnectionPanePlacement,
         logLabel: String,
         profileThemeSourceID: UUID? = nil
     ) {
-        pane.containingTabID = terminals[tabIndex].id
+        let tab = terminals[tabIndex]
+        if tab.paneMove.isMerging {
+            insertPaneAsTab(pane, title: pane.presentation.title, profileThemeSourceID: profileThemeSourceID)
+            return
+        }
+        pane.containingTabID = tab.id
 
-        // Insert the new split and set focus
         do {
-            terminals[tabIndex].splitTree = try terminals[tabIndex].splitTree.insert(
-                view: pane,
-                at: targetPane,
-                direction: direction
-            )
+            switch placement {
+            case .floating:
+                LocalFloatingPanes.shared.addLayer(holding: pane, to: tab)
+            case .split(let direction) where tab.isMultiplexerWindow && pane is any ConnectionPane:
+                tab.splitTree = try tab.splitTree.insertingMultiplexerPane(pane, beside: targetPane, direction: direction)
+            case .split(let direction):
+                tab.splitTree = try tab.splitTree.insert(view: pane, at: targetPane, direction: direction)
+            }
 
             applyProfileTheme(profileID: profileThemeSourceID, tabID: terminals[tabIndex].id)
 
@@ -333,9 +345,9 @@ extension MainView {
         openTerminalTab(config: .mosh(config), title: config.sshConfig.displayName, sourceProfileID: sourceProfileID)
     }
 
-    func createMoshSplit(with config: MoshConfig, direction: SplitTree<SplitPaneView>.NewDirection, sourceProfileID: UUID? = nil) {
-        openTerminalSplit(
-            direction: direction,
+    func createMoshConnectionPane(with config: MoshConfig, placement: ConnectionPanePlacement, sourceProfileID: UUID? = nil) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "Mosh",
             sourceProfileID: sourceProfileID,
             configFor: { _ in .mosh(config) },
@@ -348,9 +360,9 @@ extension MainView {
         openTerminalTab(config: .trzsz(config), title: config.sshConfig.displayName, sourceProfileID: sourceProfileID)
     }
 
-    func createTrzszSplit(with config: TrzszConfig, direction: SplitTree<SplitPaneView>.NewDirection, sourceProfileID: UUID? = nil) {
-        openTerminalSplit(
-            direction: direction,
+    func createTrzszConnectionPane(with config: TrzszConfig, placement: ConnectionPanePlacement, sourceProfileID: UUID? = nil) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "Trzsz",
             sourceProfileID: sourceProfileID,
             configFor: { _ in .trzsz(config) },
@@ -419,35 +431,40 @@ extension MainView {
               let pane = terminals[selectedTabIndex].focusedPane else {
             return NewTabRequest(target: .local, localDirectory: nil)
         }
-        if let vnc = pane as? VNCPaneView {
-            return NewTabRequest(target: .connection(.vnc(vnc.config), vnc.sourceProfileID), localDirectory: nil)
+        if let remote = pane as? any RemoteScreenPane {
+            return NewTabRequest(target: .connection(remote.connectionConfig, remote.sourceProfileID), localDirectory: nil)
         }
         guard let terminal = pane.asTerminal else {
             return NewTabRequest(target: .connections, localDirectory: nil)
         }
         if let controller = newTabTmuxController(for: terminal), controller.isActive {
-            return NewTabRequest(target: .tmux(terminal.uuid, controller), localDirectory: nil)
+            return NewTabRequest(target: .tmux(terminal.uuid, controller), localDirectory: terminal.inheritableLocalDirectory)
+        }
+        if let controller = HerdrCoreController.controller(for: terminal), controller.isActive {
+            let target = controller.launchTarget(near: terminal.herdrCorePaneBinding?.address)
+            return NewTabRequest(target: .herdrCore(controller, target), localDirectory: nil)
+        }
+        if let controller = RexController.controller(for: terminal), controller.isActive {
+            return NewTabRequest(target: .rex(controller, tabID: terminals[selectedTabIndex].id), localDirectory: nil)
         }
         if let controller = HerdrController.controller(for: terminal), controller.isActive {
             let target = controller.newTabTarget(inWorkspaceOf: terminals[selectedTabIndex])
             return NewTabRequest(
                 target: .herdr(controller, workspaceID: target.workspaceID, afterTabID: target.afterTabID),
-                localDirectory: nil
+                localDirectory: terminal.inheritableLocalDirectory
             )
         }
         switch terminal.connectionConfig {
         case .local:
             // A stale multiplexer surface is not a real local shell.
-            guard !terminal.isMultiplexerPane else {
+            guard !terminal.isMultiplexerPane, !terminal.isHerdrCorePane, !terminal.isRexPane else {
                 return NewTabRequest(target: .connections, localDirectory: nil)
             }
+            let directory = terminal.inheritableLocalDirectory
             if let profileID = terminal.sourceProfileID {
-                return NewTabRequest(
-                    target: .connection(.local(workingDirectory: terminal.pwd), profileID),
-                    localDirectory: terminal.pwd
-                )
+                return NewTabRequest(target: .connection(.local(workingDirectory: directory), profileID), localDirectory: directory)
             }
-            return NewTabRequest(target: .local, localDirectory: terminal.pwd)
+            return NewTabRequest(target: .local, localDirectory: directory)
         case .trzszTransfer:
             return NewTabRequest(target: .connections, localDirectory: nil)
         default:
@@ -477,6 +494,8 @@ extension MainView {
         performLocalShellAction(description: "open a local shell tab") {
             self.openTerminalTab(config: .local(workingDirectory: request.localDirectory),
                                  title: String(localized: "Local Shell"), suppressesTabBarAnimation: true)
+            // Close Connections like its Open button does; its dismissal hands the new tab focus.
+            if self.showConnectionSidebar, !self.terminals.isEmpty { self.showConnectionSidebar = false }
         }
     }
 
@@ -505,6 +524,16 @@ extension MainView {
         case .herdr(let controller, let workspaceID, let afterTabID):
             if controller.requestNewTab(workspaceID: workspaceID, afterTabID: afterTabID) { return }
             unavailableNewTabRequest = request
+        case .herdrCore(let controller, let target):
+            if !controller.newTerminal(target: target) {
+                unavailableNewTabRequest = request
+            }
+        case .rex(let controller, let tabID):
+            guard controller.isActive else {
+                unavailableNewTabRequest = request
+                return
+            }
+            controller.requestNewWindow(near: terminals.first(where: { $0.id == tabID }))
         case .connection(let original, let profileID):
             // Never reuse roam/cloud session IDs. Keep the effective config and
             // profile provenance rather than re-reading an edited saved profile.
@@ -522,6 +551,8 @@ extension MainView {
             }
         case .vnc(let vnc):
             createVNCTab(with: vnc, sourceProfileID: profileID)
+        case .kvm(let kvm):
+            createKVMTab(with: kvm, sourceProfileID: profileID)
         case .mosh(let mosh), .shellLaunchedMosh(let mosh, _):
             createMoshTab(with: mosh, sourceProfileID: profileID)
         case .trzsz(let trzsz), .shellLaunchedTrzsz(let trzsz, _):
@@ -538,23 +569,11 @@ extension MainView {
     func createLocalProfile(_ profile: ConnectionProfile, splitOption: SSHConnectionView.SplitOption) {
         guard profile.isAvailableOnCurrentPlatform, let local = profile.localConfig else { return }
         performLocalShellAction(description: "open a local shell profile") {
-            let configuredDirectory = local.workingDirectory.flatMap { raw -> String? in
-                guard let path = Self.resolveIntentDirectory(raw) else { return nil }
-                #if targetEnvironment(macCatalyst)
-                // The helper exits if chdir fails; use HOME for a missing
-                // directory (common when a profile syncs to another Mac).
-                var isDirectory: ObjCBool = false
-                if !FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
-                    || !isDirectory.boolValue {
-                    return Self.resolveIntentDirectory("~")
-                }
-                #endif
-                return path
-            }
+            // The helper reports a missing directory (common when a profile syncs to
+            // another Mac), so the startup command is skipped rather than run in HOME.
+            let configuredDirectory = local.workingDirectory.flatMap { Self.resolveIntentDirectory($0) }
             @MainActor func inheritedDirectory(from pane: SplitPaneView?) -> String? {
-                guard let terminal = pane?.asTerminal,
-                      case .local = terminal.connectionConfig else { return nil }
-                return terminal.pwd
+                pane?.asTerminal?.inheritableLocalDirectory
             }
             let openTab: @MainActor () -> Void = {
                 let focused = self.terminals.indices.contains(self.selectedTabIndex)
@@ -565,12 +584,9 @@ extension MainView {
                     suppressesTabBarAnimation: true, startupCommand: local.startupCommand
                 )
             }
-            switch splitOption {
-            case .newTab:
-                openTab()
-            case .splitRight, .splitDown:
-                self.openTerminalSplit(
-                    direction: splitOption == .splitRight ? .right : .down,
+            if let placement = splitOption.panePlacement {
+                self.openTerminalPane(
+                    placement: placement,
                     logLabel: "local profile", sourceProfileID: profile.id,
                     startupCommand: local.startupCommand,
                     configFor: { pane in
@@ -578,6 +594,8 @@ extension MainView {
                     },
                     fallbackToTab: openTab
                 )
+            } else {
+                openTab()
             }
         }
     }
@@ -589,15 +607,8 @@ extension MainView {
     }
 
     func createLocalShellTabInternal() {
-        // Get CWD from focused terminal (if any) to inherit working directory
-        let inheritedCwd: String?
-        if selectedTabIndex >= 0 && selectedTabIndex < terminals.count,
-           let focusedTerminal = terminals[selectedTabIndex].focusedTerminal,
-           case .local = focusedTerminal.connectionConfig {
-            inheritedCwd = focusedTerminal.pwd
-        } else {
-            inheritedCwd = nil
-        }
+        let inheritedCwd = terminals.indices.contains(selectedTabIndex)
+            ? terminals[selectedTabIndex].focusedTerminal?.inheritableLocalDirectory : nil
 
         openTerminalTab(
             config: .local(workingDirectory: inheritedCwd),
@@ -611,7 +622,7 @@ extension MainView {
     /// cwd. Accepts `~`-relative, relative, or absolute paths; anything
     /// non-absolute resolves against Documents (the shell's HOME). A path
     /// that doesn't exist falls back to HOME inside the session.
-    /// `startupCommand` (AppleScript) is typed into the shell once it starts.
+    /// `startupCommand` (AppleScript, Shortcuts) is typed into the shell once it starts.
     func createLocalShellTab(intentDirectory: String?, startupCommand: String? = nil) {
         // Backstop: automation must never materialize a tab in the hidden visor.
         guard !isVisorWindow else { return }
@@ -645,35 +656,30 @@ extension MainView {
     /// Opens a local-shell tab that launches $EDITOR on a shared file that
     /// was imported into ~/incoming (see FileOpenCoordinator). iOS/iPadOS/
     /// visionOS only — macOS file-open requests become an alert upstream.
-    func createFileEditorTab(filePath: String) {
+    func createFileEditorTab(filePath: String, editor: String? = nil) {
         openTerminalTab(
             config: .local(workingDirectory: (filePath as NSString).deletingLastPathComponent),
             title: (filePath as NSString).lastPathComponent,
             suppressesTabBarAnimation: true,
-            pendingFileToOpen: filePath
+            pendingFileToOpen: filePath,
+            pendingEditorCommand: editor
         )
     }
 
-    func createLocalShellSplit(direction: SplitTree<SplitPaneView>.NewDirection) {
-        performLocalShellAction(description: "create a local shell split") {
-            self.createLocalShellSplitInternal(direction: direction)
+    func createLocalShellConnectionPane(placement: ConnectionPanePlacement) {
+        performLocalShellAction(description: "open a local shell pane") {
+            self.createLocalShellConnectionPaneInternal(placement: placement)
         }
     }
 
-    func createLocalShellSplitInternal(direction: SplitTree<SplitPaneView>.NewDirection) {
-        openTerminalSplit(
-            direction: direction,
+    func createLocalShellConnectionPaneInternal(placement: ConnectionPanePlacement) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "local shell",
             // Local splits inherit the working directory from the resolved
             // split target (not the tab's focused terminal at call time).
             // Non-terminal split targets have no cwd to inherit.
-            configFor: {
-                guard let terminal = $0.asTerminal,
-                      case .local = terminal.connectionConfig else {
-                    return .local(workingDirectory: nil)
-                }
-                return .local(workingDirectory: terminal.pwd)
-            },
+            configFor: { .local(workingDirectory: $0.asTerminal?.inheritableLocalDirectory) },
             fallbackToTab: { self.createLocalShellTabInternal() }
         )
     }
@@ -690,9 +696,9 @@ extension MainView {
         )
     }
 
-    func createKubernetesNodeShellSplit(with config: KubernetesNodeShellConfig, direction: SplitTree<SplitPaneView>.NewDirection) {
-        openTerminalSplit(
-            direction: direction,
+    func createKubernetesNodeShellConnectionPane(with config: KubernetesNodeShellConfig, placement: ConnectionPanePlacement) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "Kubernetes node shell",
             configFor: { _ in .kubernetes(config) },
             fallbackToTab: { self.createKubernetesNodeShellTab(with: config) }
@@ -711,9 +717,9 @@ extension MainView {
         )
     }
 
-    func createConsoleSplit(with config: ConsoleConfig, direction: SplitTree<SplitPaneView>.NewDirection) {
-        openTerminalSplit(
-            direction: direction,
+    func createConsoleConnectionPane(with config: ConsoleConfig, placement: ConnectionPanePlacement) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "console",
             configFor: { _ in .console(config) },
             fallbackToTab: { self.createConsoleTab(with: config) }
@@ -736,9 +742,9 @@ extension MainView {
         )
     }
 
-    func createEC2ConsoleSplit(with config: EC2ConsoleConfig, direction: SplitTree<SplitPaneView>.NewDirection) {
-        openTerminalSplit(
-            direction: direction,
+    func createEC2ConsoleConnectionPane(with config: EC2ConsoleConfig, placement: ConnectionPanePlacement) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "EC2 console",
             configFor: { _ in .ec2Console(config) },
             fallbackToTab: { self.createEC2ConsoleTab(with: config) }
@@ -816,6 +822,9 @@ extension MainView {
               let draggedTab = terminals.first(where: { $0.id == draggedID }) else { return }
         TmuxController.syncWindowOrderAfterUserMove(of: draggedTab, in: terminals)
         HerdrController.syncTabOrderAfterUserMove(of: draggedTab, in: tabsModel)
+        if draggedTab.isRexWindow {
+            RexController.controller(forTab: draggedTab)?.syncWindowOrderAfterUserMove(of: draggedTab)
+        }
     }
 }
 
@@ -920,6 +929,32 @@ extension MainView {
         }
     }
 
+    /// Rex counterpart of `handleTmuxWindowTabClose`. False when the
+    /// connection isn't up, so the caller closes locally.
+    @MainActor
+    func handleRexWindowTabClose(_ tab: TerminalTab) -> Bool {
+        guard tab.isRexWindow, let controller = RexController.controller(forTab: tab),
+              controller.isActive else { return false }
+        performRexClose(MultiplexerTabCloseAction.current, tab: tab, controller: controller)
+        return true
+    }
+
+    /// Hide has no Rex meaning and detaches instead; closing the gateway
+    /// is disconnecting from the server.
+    @MainActor
+    func performRexClose(_ action: MultiplexerTabCloseAction, tab: TerminalTab, controller: RexController) {
+        switch action {
+        case .closeWindow:
+            controller.requestCloseWindow(tab)
+        case .detachSession, .hideTab:
+            controller.detachSession(of: tab)
+        case .detachSessionAndCloseGateway:
+            controller.disconnect()
+        case .ask:
+            pendingMuxCloseTabID = tab.id
+        }
+    }
+
     /// Resolve the tab captured by the "Ask Each Time" action sheet and run the
     /// chosen action. Re-resolves by id (the tab array may have shifted) and
     /// no-ops if the tab or its live gateway is gone. (id=tmux-tab-close-action)
@@ -935,13 +970,29 @@ extension MainView {
         } else if tab.isHerdrWindow,
                   let controller = HerdrController.controller(forTab: tab), controller.isActive {
             performHerdrClose(action, tab: tab, controller: controller)
+        } else if tab.isRexWindow,
+                  let controller = RexController.controller(forTab: tab), controller.isActive {
+            performRexClose(action, tab: tab, controller: controller)
+        }
+    }
+
+    /// Another tmux client took over: on a restarted server the tab or pane
+    /// asked about may now be a different one with the same id.
+    func dismissCloseConfirmations(forTmuxGateway gateway: UUID) {
+        guard pendingMuxCloseTabID != nil || pendingClosePaneID != nil else { return }
+        for tab in terminals where tab.isTmuxWindow && tab.owningGatewayTerminalUUID == gateway {
+            if tab.id == pendingMuxCloseTabID { pendingMuxCloseTabID = nil }
+            if tab.splitTree.contains(where: { $0.uuid == pendingClosePaneID }) {
+                pendingClosePaneID = nil
+                pendingClosePaneCompanionIDs = []
+            }
         }
     }
 
     /// Tabs whose close goes to a multiplexer server and follows the
     /// multiplexer close action instead of the tab confirmation.
     func closesViaMultiplexer(_ tab: TerminalTab) -> Bool {
-        (tab.isTmuxWindow && tab.tmuxWindowId != nil) || tab.isHerdrWindow
+        (tab.isTmuxWindow && tab.tmuxWindowId != nil) || tab.isHerdrWindow || tab.isRexWindow
     }
 
     /// Close a tab from its ✕ or Close Tab menu, asking first when the user
@@ -953,7 +1004,7 @@ extension MainView {
             isEnabled: SettingsStore.shared.value(Settings.Window.confirmBeforeClosingTab),
             closesViaMultiplexer: closesViaMultiplexer(tab)
         ) else {
-            closeTab(at: index)
+            closeTabAfterPreDisconnect(id: tab.id)
             return
         }
         pendingTabClose = PendingTabClose(tabID: tab.id, lastPaneID: nil)
@@ -968,14 +1019,9 @@ extension MainView {
             guard let pane = terminals.lazy.compactMap({ tab in
                 tab.splitTree.first(where: { $0.uuid == paneID })
             }).first else { return }
-            closeSplit(targeting: pane)
-        } else if let index = terminals.firstIndex(where: { $0.id == pending.tabID }) {
-            closeTab(at: index)
-            if terminals.isEmpty {
-                // Last tab closed: get out of the way before the
-                // connection sidebar takes over.
-                showingTabSwitcher = false
-            }
+            closeSplitAfterPreDisconnect(pane)
+        } else {
+            closeTabAfterPreDisconnect(id: pending.tabID, dismissSwitcherWhenEmpty: true)
         }
     }
 
@@ -984,12 +1030,9 @@ extension MainView {
     func holdCloseForSuccessor(ofTabAt index: Int, close: @escaping @MainActor () -> Void) -> Bool {
         guard terminals.indices.contains(index) else { return false }
         let closingID = terminals[index].id
-        // Mirrors closeTab's choice of the tab selected after closing this one.
-        var successorID: UUID?
-        if index == selectedTabIndex, terminals.count > 1 {
-            successorID = tabsModel.groupedCloseNeighbor(for: closingID)
-                ?? terminals[index + 1 < terminals.count ? index + 1 : index - 1].id
-        }
+        let successorID = closingID == tabsModel.selectedTabID
+            ? tabsModel.selectionAfterRemovingTabs([closingID])
+            : nil
         return tabsModel.holdClose(of: closingID, untilDrawn: successorID, close: close)
     }
 
@@ -1023,8 +1066,8 @@ extension MainView {
         // desync: the window survives on the server while the controller
         // keeps stale windowTabs/paneViews entries that every later reconcile
         // early-returns on (the tab would never come back while attached).
-        // The reconcile's prune removes the tab and selects its neighbor once
-        // tmux confirms. When the gateway is gone or detaching
+        // The controller selects a successor when it removes the tab and can
+        // restore the tab if tmux rejects the close. When the gateway is gone or detaching
         // (requestTmuxKillWindow returns false), fall through to a normal
         // local close so the user can still clear a frozen tab; ensureWindow
         // suppresses its self-heal while the controller is detaching/ended,
@@ -1036,10 +1079,35 @@ extension MainView {
             return
         }
 
+        // A Rex window follows the multiplexer close action; the server's
+        // next view removes the tab. With the connection down the tab is
+        // only a frozen picture, so it closes here.
+        if handleRexWindowTabClose(closingTab) {
+            return
+        }
+        // Closing a Rex connection's status tab ends the connection and the
+        // tabs it projected; the sessions keep running on the server.
+        let carriedRex = closingTab.splitTree.compactMap { RexController.controller(forGateway: $0.uuid) }
+        if !carriedRex.isEmpty {
+            for controller in carriedRex { controller.stop() }
+            guard let resolved = terminals.firstIndex(where: { $0.id == closingTab.id }) else { return }
+            closeTab(at: resolved)
+            return
+        }
+
         // herdr control mode: a projected tab closes on the server; the
         // `tab.closed` event prunes it here. A gateway tab ends control mode
         // first so its projected tabs are removed while the stream is live.
         if handleHerdrWindowTabClose(closingTab) {
+            return
+        }
+        // herdr-core: closing the gateway ends the connection and the tabs it
+        // opened; the terminals keep running in the core.
+        if closingTab.isHerdrCoreGateway,
+           let controller = closingTab.splitTree.terminalLeaves.first(where: { $0.herdrCoreController != nil })?.herdrCoreController {
+            controller.stop()
+            guard let resolved = terminals.firstIndex(where: { $0.id == closingTab.id }) else { return }
+            closeTab(at: resolved)
             return
         }
         if closingTab.isHerdrGateway,
@@ -1061,6 +1129,10 @@ extension MainView {
             return
         }
 
+        #if targetEnvironment(macCatalyst)
+        rememberClosedLocalTab(closingTab)
+        #endif
+        closingTab.playCloseEffect()
         let tabId = terminals[index].id
         #if !CHINA_BUILD
         // Clean up AI Agent state for this tab (disconnects executor, removes from
@@ -1071,47 +1143,26 @@ extension MainView {
         #endif
 
         // Cleanup all panes in this tab before removing
-        for paneView in terminals[index].splitTree {
+        for paneView in closingTab.splitTree {
             // Resign first responder before cleanup if this pane has focus
             if paneView.isFirstResponder {
                 paneView.resignFirstResponder()
             }
             paneView.isLogicallyFocused = false
+            // Cancel the pane's pending prompts so its auth future doesn't
+            // park until the login timeout.
+            withdrawPendingPrompts(for: paneView)
             if let terminalView = paneView.asTerminal {
-                // Resume any pending keyboard-interactive prompt for this terminal
-                // (cancel), so its auth future doesn't park until the login timeout.
-                withdrawKeyboardInteractive(for: terminalView)
                 terminalView.cleanup(reason: .userClose)
             } else {
                 paneView.prepareForClose()
             }
         }
+        // A second herdr gateway pane stops its controller in cleanup, which
+        // prunes its projected tabs and shifts `index`.
+        guard let index = terminals.firstIndex(where: { $0.id == closingID }) else { return }
 
-        // Track whether we're closing left of the active tab
-        let closingLeftOfActive = index < selectedTabIndex
-        let closingActiveTab = index == selectedTabIndex
-        // In grouped mode, neighbor selection must follow the sidebar's
-        // grouped display order — prefer a sibling in the closing tab's group,
-        // and only when that group empties fall to the nearest tab in the
-        // flattened display order. Computed before removal so the grouping
-        // snapshot still contains the closing tab. (id=grouped-close-neighbor)
-        let groupedCloseFallbackID: UUID? = closingActiveTab
-            ? tabsModel.groupedCloseNeighbor(for: tabId)
-            : nil
-
-        // Calculate new selection index AFTER removal
-        let newIndex: Int
-        if closingLeftOfActive {
-            // Tab closed to the left - adjust index to stay on same tab
-            newIndex = selectedTabIndex - 1
-        } else if closingActiveTab {
-            // Closing active tab - select the tab that will slide into this position
-            // or the previous one if we're at the end
-            newIndex = min(index, terminals.count - 2)  // -2 because we haven't removed yet
-        } else {
-            // Tab closed to the right - no change needed
-            newIndex = selectedTabIndex
-        }
+        let successorID = tabsModel.selectionAfterRemovingTabs([closingID])
 
         // Closing down to a single tab crosses equal-width/scrolling →
         // singleTab mode, which animates the lone remaining tab's Liquid Glass
@@ -1155,12 +1206,8 @@ extension MainView {
             return
         }
 
-        // Clamp newIndex to valid range
-        var clampedIndex = max(0, min(newIndex, terminals.count - 1))
-        if let groupedCloseFallbackID,
-           let fallbackIndex = terminals.firstIndex(where: { $0.id == groupedCloseFallbackID }) {
-            clampedIndex = fallbackIndex
-        }
+        let successorIndex = successorID.flatMap { tabsModel.index(of: $0) }
+            ?? min(index, terminals.count - 1)
 
         // The selectedTabID observer restores focus even when the replacement
         // tab occupies the same index. Closing another tab preserves focus.
@@ -1171,11 +1218,11 @@ extension MainView {
             var selectTxn = Transaction()
             selectTxn.disablesAnimations = true
             withTransaction(selectTxn) {
-                selectedTabIndex = clampedIndex
+                selectedTabIndex = successorIndex
             }
         } else {
             withAnimation(.easeInOut(duration: 0.2)) {
-                selectedTabIndex = clampedIndex
+                selectedTabIndex = successorIndex
             }
         }
     }
@@ -1185,9 +1232,9 @@ extension MainView {
 
 extension MainView {
 
-    func createSSHSplit(with config: SSHConfig, direction: SplitTree<SplitPaneView>.NewDirection, sourceProfileID: UUID? = nil) {
-        openTerminalSplit(
-            direction: direction,
+    func createSSHConnectionPane(with config: SSHConfig, placement: ConnectionPanePlacement, sourceProfileID: UUID? = nil) {
+        openTerminalPane(
+            placement: placement,
             logLabel: "SSH",
             sourceProfileID: sourceProfileID,
             configFor: { _ in .ssh(config) },
@@ -1201,43 +1248,56 @@ extension MainView {
 extension MainView {
 
     func handleAuthenticationRequired(for terminal: Ghostty.TerminalView, config: SSHConfig) {
+        editSSHConnection(for: terminal, config: config, failure: .authentication)
+    }
+
+    func handleSSHRetry(for terminal: Ghostty.TerminalView, action: SSHRetryAction) {
+        guard case .ssh(let config) = terminal.connectionConfig,
+              let failure = terminal.state.initialSSHFailure else { return }
+        switch action {
+        case .retry:
+            let request = SSHRetryRequest(terminal: terminal, config: config, failure: failure)
+            reconnectTerminal(for: request, with: config)
+        case .edit:
+            editSSHConnection(for: terminal, config: config, failure: failure)
+        }
+    }
+
+    private func editSSHConnection(for terminal: Ghostty.TerminalView, config: SSHConfig, failure: SSHConnectionFailure) {
         guard terminals.contains(where: { $0.splitTree.contains { $0 === terminal } }),
-              authenticationRetryRequest == nil else { return }
-        // Snapshot the failing pane before focus, topology, or profile changes.
-        // A second callback must not retarget the picker already on screen.
-        authenticationRetryRequest = SSHAuthenticationRetryRequest(
-            terminalID: terminal.uuid, sourceProfileID: terminal.sourceProfileID, config: config)
-        reconnectConfig = config
+              sshRetryRequest == nil, !showConnectionSidebar else { return }
+        // Snapshot the failed pane before focus, topology, or profile changes.
+        sshRetryRequest = SSHRetryRequest(terminal: terminal, config: config, failure: failure)
         showConnectionSidebar = true
     }
 
-    func reconnectTerminal(for request: SSHAuthenticationRetryRequest, with config: SSHConfig) {
-        guard let index = terminals.firstIndex(where: { tab in
-            tab.splitTree.terminalLeaves.contains { $0.uuid == request.terminalID }
-        }), let previous = terminals[index].splitTree.terminalLeaves.first(where: { $0.uuid == request.terminalID }),
-              let app = ghosttyApp.app else {
-            Ghostty.logger.info("Authentication retry source is no longer in this window")
+    func reconnectTerminal(for request: SSHRetryRequest, with config: SSHConfig) {
+        guard let (index, previous) = request.target(in: terminals), let app = ghosttyApp.app else {
+            Ghostty.logger.info("SSH retry source is no longer in this window")
             return
         }
-
-        // Preserve captured provenance for credential edits, but not when the
-        // user chooses a different endpoint in the connection picker.
-        let sourceProfileID = request.config.host == config.host &&
-            request.config.port == config.port && request.config.username == config.username
-            ? request.sourceProfileID : nil
-        let terminalView = makeConnectedTerminalView(app: app, config: .ssh(config), sourceProfileID: sourceProfileID)
+        if previous.state.restorationState == .needsAuthentication,
+           let restored = request.restorationConfig(for: config) {
+            previous.connectionConfig = .ssh(restored)
+            TerminalRestorationReconnector.initiateReconnection(previous)
+            return
+        }
+        let replacement = request.replacement(for: config)
+        let terminalView = makeConnectedTerminalView(
+            app: app, config: .ssh(replacement.config), sourceProfileID: replacement.sourceProfileID
+        )
         let tab = terminals[index]
         terminalView.containingTabID = tab.id
         do {
             tab.splitTree = try tab.splitTree.replace(node: .leaf(view: previous), with: .leaf(view: terminalView))
         } catch {
             terminalView.prepareForClose()
-            Ghostty.logger.error("Cannot replace authentication retry pane: \(error)")
+            Ghostty.logger.error("Cannot replace SSH retry pane: \(error)")
             return
         }
         if previous.isFirstResponder { previous.resignFirstResponder() }
         previous.isLogicallyFocused = false
-        withdrawKeyboardInteractive(for: previous)
+        withdrawPendingPrompts(for: previous)
         previous.prepareForClose()
         selectedTabIndex = index
         setFocusedTerminal(terminalView, inTab: index)
@@ -1246,11 +1306,24 @@ extension MainView {
     }
 }
 
-/// Stable authentication retry context; tab indexes and focus are transient.
-struct SSHAuthenticationRetryRequest {
-    let terminalID: UUID
-    let sourceProfileID: UUID?
-    let config: SSHConfig
+extension SSHRetryRequest {
+    @MainActor
+    init(terminal: Ghostty.TerminalView, config: SSHConfig, failure: SSHConnectionFailure) {
+        terminalID = terminal.uuid
+        sourceProfileID = terminal.sourceProfileID
+        self.config = config
+        self.failure = failure
+    }
+
+    @MainActor
+    func target(in tabs: [TerminalTab]) -> (Int, Ghostty.TerminalView)? {
+        for (index, tab) in tabs.enumerated() {
+            if let terminal = tab.splitTree.terminalLeaves.first(where: { $0.uuid == terminalID }) {
+                return (index, terminal)
+            }
+        }
+        return nil
+    }
 }
 
 /// Snapshot taken before showing the chooser so a later focus change cannot
@@ -1262,6 +1335,9 @@ struct NewTabRequest {
         case tmux(UUID, TmuxController)
         /// New herdr tab beside the captured tab, even if the chooser changes focus.
         case herdr(HerdrController, workspaceID: String?, afterTabID: String?)
+        case herdrCore(HerdrCoreController, HerdrCoreLaunchTarget)
+        /// New window in the session of the captured tab.
+        case rex(RexController, tabID: UUID)
         case connections
     }
 
@@ -1273,6 +1349,8 @@ struct NewTabRequest {
         case .local, .connections: return nil
         case .tmux: return String(localized: "New tmux Window")
         case .herdr: return String(localized: "New herdr Tab")
+        case .herdrCore: return String(localized: "New herdr-core Terminal")
+        case .rex(let controller, _): return String(localized: "New \(controller.serverKind.name) Tab")
         case .connection(let config, _):
             return String(localized: "Duplicate “\(config.hostDisplayName)”")
         }

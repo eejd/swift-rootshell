@@ -5,12 +5,14 @@
 //  Theme, font, cursor, selection, transparency, palette, and effect keys.
 //
 
+import RootshellEffects
 import Foundation
 
 extension AppearanceManager.AppearanceMode: SettingValue {}
 extension AppIconManager.AppIconVariant: SettingValue {}
 extension CursorStyle: SettingValue {}
 extension CursorBlinkMode: SettingValue {}
+extension CursorInactiveStyle: SettingValue {}
 extension CursorEffect: SettingValue {}
 extension SelectionAppearanceMode: SettingValue {}
 extension TransparencyManager.BlurStyle: SettingValue {}
@@ -35,6 +37,9 @@ nonisolated extension Settings {
         static let hostTint = SettingKey(
             "hostTint", default: false, group: .theme, configKey: "host-tint",
             title: String(localized: "Tint by Host", comment: "Setting title"))
+        static let softScrollEdges = SettingKey(
+            "softScrollEdges", default: false, group: .theme, configKey: "soft-scroll-edges",
+            title: String(localized: "Soft Scroll Edges", comment: "Setting title"))
         static let uiOverrides = SettingKey<Data?>(
             "themeUIOverrides.v1", default: nil, group: .theme,
             title: String(localized: "Theme UI Color Overrides", comment: "Setting title"))
@@ -45,7 +50,7 @@ nonisolated extension Settings {
             "dayNightThemeEnabled", default: false, group: .theme, configKey: "day-night-theme-enabled",
             title: String(localized: "Match System Light/Dark Mode", comment: "Setting title"))
         static let dayNightDay = SettingKey(
-            "dayNightThemeDayTheme", default: "Solarized Light", group: .theme, configKey: "day-night-theme-day-theme",
+            "dayNightThemeDayTheme", default: "Builtin Solarized Light", group: .theme, configKey: "day-night-theme-day-theme",
             title: String(localized: "Day Theme", comment: "Setting title"))
         static let dayNightNight = SettingKey(
             "dayNightThemeNightTheme", default: "Catppuccin Mocha", group: .theme, configKey: "day-night-theme-night-theme",
@@ -61,11 +66,17 @@ nonisolated extension Settings {
         static let all: [AnySettingDefinition] = [
             selected.erased, appearanceMode.erased, themedUI.erased, uiOverrides.erased, favoriteIds.erased,
             dayNightEnabled.erased, dayNightDay.erased, dayNightNight.erased, dayNightDefault.erased,
-            appIconVariant.erased, imNoFun.erased, hostTint.erased,
+            appIconVariant.erased, imNoFun.erased, hostTint.erased, softScrollEdges.erased,
         ]
     }
 
     enum Font {
+        static let smoothing = SettingKey(
+            "terminalFontSmoothing", default: !SettingsPlatform.isCatalyst, group: .font, configKey: "font-thicken",
+            title: String(localized: "Font Smoothing", comment: "Setting title"))
+        static let blending = SettingKey(
+            "terminalTextBlending", default: TerminalTextBlending.linearCorrected, group: .font, configKey: "alpha-blending",
+            title: String(localized: "Text Blending", comment: "Setting title"))
         static let size = SettingKey(
             "fontSize", default: 13.0, group: .font, configKey: "font-size", range: 1...255,
             title: String(localized: "Font Size", comment: "Setting title"))
@@ -81,6 +92,12 @@ nonisolated extension Settings {
         static let cellAdjustmentPrefs = SettingKey<Data?>(
             "cellAdjustmentPrefs", default: nil, group: .font,
             title: String(localized: "Cell Width & Height", comment: "Setting title"))
+        static let weightPrefs = SettingKey<Data?>(
+            "fontWeightPrefs", default: nil, group: .font,
+            title: String(localized: "Font Weight", comment: "Setting title"))
+        static let facePrefs = SettingKey<Data?>(
+            "fontFacePrefs", default: nil, group: .font,
+            title: String(localized: "Font Face", comment: "Setting title"))
         static let customFamilies = SettingKey<Data?>(
             "customFontFamilies", default: nil, group: .font, policy: .deviceOnly,
             title: String(localized: "Custom Fonts", comment: "Setting title"))
@@ -95,8 +112,8 @@ nonisolated extension Settings {
             title: String(localized: "Font Feature Migration", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
-            size.erased, family.erased, ligatures.erased, featurePrefs.erased, cellAdjustmentPrefs.erased,
-            customFamilies.erased, replacedBundledFamilies.erased, nerdFontMigrationDone.erased,
+            size.erased, family.erased, smoothing.erased, blending.erased, ligatures.erased, featurePrefs.erased, cellAdjustmentPrefs.erased,
+            weightPrefs.erased, facePrefs.erased, customFamilies.erased, replacedBundledFamilies.erased, nerdFontMigrationDone.erased,
             featureMigrationV1Done.erased,
         ]
     }
@@ -129,13 +146,32 @@ nonisolated extension Settings {
         static let height = SettingKey(
             "cursorHeight", default: 0, group: .cursor, configKey: "cursor-height", range: -100...100,
             title: String(localized: "Cursor Height", comment: "Setting title"))
+        static let cornerRadius = SettingKey(
+            "cursorCornerRadius", default: 0.0, group: .cursor, configKey: "cursor-corner-radius", range: 0...1,
+            title: String(localized: "Cursor Roundness", comment: "Setting title"))
+        static let allowShapeChange = SettingKey(
+            "cursorAllowShapeChange", default: true, group: .cursor, configKey: "cursor-allow-shape-change",
+            title: String(localized: "Let Apps Change Cursor Shape", comment: "Setting title"))
+        static let inactiveStyle = SettingKey(
+            "cursorInactiveStyle", default: CursorInactiveStyle.hollow, group: .cursor, configKey: "cursor-style-unfocused",
+            title: String(localized: "Inactive Cursor", comment: "Setting title"))
+        static let line = SettingKey(
+            "cursorLine", default: false, group: .cursor, configKey: "cursor-line",
+            title: String(localized: "Cursor Line", comment: "Setting title"))
+        static let shadow = SettingKey(
+            "cursorShadow", default: false, group: .cursor, configKey: "cursor-shadow",
+            title: String(localized: "Cursor Shadow", comment: "Setting title"))
+        static let autoContrast = SettingKey(
+            "cursorAutoContrast", default: false, group: .cursor, configKey: "cursor-auto-contrast",
+            title: String(localized: "Keep Cursor Visible", comment: "Setting title"))
         static let enabledBuiltInShadersLegacy = AnySettingDefinition.opaque(
             "enabledBuiltInShaders", group: .cursor,
             title: String(localized: "Enabled Built-in Shaders (legacy)", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
             style.erased, blinkEnabled.erased, blinkMode.erased, effect.erased, color.erased, textColor.erased,
-            opacity.erased, thickness.erased, height.erased, enabledBuiltInShadersLegacy,
+            opacity.erased, thickness.erased, height.erased, cornerRadius.erased, allowShapeChange.erased,
+            inactiveStyle.erased, line.erased, shadow.erased, autoContrast.erased, enabledBuiltInShadersLegacy,
         ]
     }
 
@@ -195,6 +231,9 @@ nonisolated extension Settings {
     }
 
     enum Palette {
+        static let improveTextContrast = SettingKey(
+            "improveTextContrast", default: true, group: .palette, configKey: "improve-text-contrast",
+            title: String(localized: "Improve Text Contrast", comment: "Setting title"))
         static let generate = SettingKey(
             "paletteGenerate", default: false, group: .palette, configKey: "palette-generate",
             title: String(localized: "Generate Palette", comment: "Setting title"))
@@ -202,10 +241,14 @@ nonisolated extension Settings {
             "paletteHarmonious", default: false, group: .palette, configKey: "palette-harmonious",
             title: String(localized: "Harmonious Palette", comment: "Setting title"))
 
-        static let all: [AnySettingDefinition] = [generate.erased, harmonious.erased]
+        static let all: [AnySettingDefinition] = [improveTextContrast.erased, generate.erased, harmonious.erased]
     }
 
     enum Shaders {
+        static let tabCloseEffect = SettingKey(
+            "tabCloseEffect", default: TabCloseEffect.off, group: .shaders, configKey: "tab-close-effect",
+            title: String(localized: "Tab Close Effects", comment: "Setting title"))
+
         static let animationMode = SettingKey(
             "shaderAnimationMode", default: ShaderManager.AnimationMode.whenFocused, group: .shaders,
             configKey: "custom-shader-animation",
@@ -213,6 +256,9 @@ nonisolated extension Settings {
         static let activeEffectId = SettingKey<String?>(
             "activeEffectId", default: nil, group: .shaders, configKey: "active-effect-id",
             title: String(localized: "Background Effect", comment: "Setting title"))
+        static let lastActiveEffectId = SettingKey<String?>(
+            "lastActiveEffectId", default: nil, group: .shaders, policy: .deviceOnly,
+            title: String(localized: "Last Background Effect", comment: "Setting title"))
         static let effectConfigurations = SettingKey<Data?>(
             "effectConfigurations", default: nil, group: .shaders,
             title: String(localized: "Effect Settings", comment: "Setting title"))
@@ -252,12 +298,17 @@ nonisolated extension Settings {
             "themeGradientBackdrop", default: false, group: .shaders,
             configKey: "theme-gradient-backdrop",
             title: String(localized: "Theme Gradient Backdrop", comment: "Setting title"))
+        static let textAboveEffect = SettingKey(
+            "backgroundEffectTextAbove", default: true, group: .shaders,
+            configKey: "background-effect-text-above",
+            title: String(localized: "Text Above Effect", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
-            animationMode.erased, activeEffectId.erased, effectConfigurations.erased, customShadersList.erased,
-            enabledCustomShaders.erased, pendingVideoActivation.erased, solarCachedLocation.erased,
-            videoPausedDownloads, effectIncludesPinnedSidebar.erased, keyboardBackgroundEffect.erased,
-            keyboardEffectId.erased, sidebarEffectId.erased, themeGradientBackdrop.erased,
+            animationMode.erased, activeEffectId.erased, lastActiveEffectId.erased, effectConfigurations.erased,
+            customShadersList.erased, enabledCustomShaders.erased, pendingVideoActivation.erased,
+            solarCachedLocation.erased, videoPausedDownloads, effectIncludesPinnedSidebar.erased,
+            keyboardBackgroundEffect.erased, keyboardEffectId.erased, sidebarEffectId.erased,
+            themeGradientBackdrop.erased, textAboveEffect.erased, tabCloseEffect.erased,
         ]
     }
 }

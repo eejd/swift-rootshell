@@ -2,6 +2,8 @@
 
 import Foundation
 
+#if ENABLE_WASM
+
 struct WasmLaunchPlan: Sendable {
     let wasmURL: URL
     let argv: [String]
@@ -69,14 +71,14 @@ extension LocalShellSession {
                         guard let self else { return }
                         let s = stdoutDecoder.decode(data)
                         if !s.isEmpty {
-                            self.onOutput?(self.normalizeLineEndings(s))
+                            self.onOutput?(self.normalizeNewlinesKeepingCR(s))
                         }
                     },
                     onStderr: { [weak self] data in
                         guard let self else { return }
                         let s = stderrDecoder.decode(data)
                         if !s.isEmpty {
-                            self.onOutput?(self.normalizeLineEndings(s))
+                            self.onOutput?(self.normalizeNewlinesKeepingCR(s))
                         }
                     }
                 )
@@ -84,7 +86,7 @@ extension LocalShellSession {
                 // Flush any dangling partial sequence (as U+FFFD)
                 let tail = stdoutDecoder.flush() + stderrDecoder.flush()
                 if !tail.isEmpty {
-                    self.onOutput?(self.normalizeLineEndings(tail))
+                    self.onOutput?(self.normalizeNewlinesKeepingCR(tail))
                 }
 
                 self.lastCommandSucceeded = (code == 0)
@@ -117,9 +119,7 @@ extension LocalShellSession {
         // Strip leading shell-style `NAME=value` assignments. Two sources:
         //  - User typed `FOO=bar wasm tool.wasm` at the prompt.
         //  - The pipeline renderer (`renderExternalPipelineSegment`) inlines
-        //    the inherited shell environment as `NAME=value` prefix tokens —
-        //    no `withTemporaryChildProcessEnvironment` runs for pipeline
-        //    stages, so this is the *only* path that gets the env to wasm.
+        //    the inherited shell environment as `NAME=value` prefix tokens.
         // We collect them here and apply to the wasm env below.
         let (inlineAssignments, afterAssignments) = Self.splitLeadingAssignments(rawParts)
 
@@ -564,7 +564,37 @@ extension LocalShellSession {
         }
         throw NSError(domain: "wasm", code: 2, userInfo: [NSLocalizedDescriptionKey: "no such file"])
     }
+}
 
+#else
+
+// WASM is compiled out (ROOTSHELL_ENABLE_WASM=NO). The shell still recognizes
+// `wasm` and `*.wasm` so it can explain why instead of "command not found".
+extension LocalShellSession {
+    nonisolated static let wasmDisabledMessage =
+        "wasm: WebAssembly support has been disabled to comply with App Store " +
+        "Review Guideline 2.5.2. We hope to bring it back in a future release.\n"
+
+    func handleWasmCommand(_ command: String) {
+        onOutput?(normalizeLineEndings(Self.wasmDisabledMessage))
+        lastCommandSucceeded = false
+        scriptCommandExitCode = 1
+        displayPrompt()
+    }
+
+    nonisolated func streamWasmCommand(
+        _ command: String,
+        inputProvider: (@Sendable () -> Data?)?,
+        outputSink: @escaping @Sendable (Data) -> Bool
+    ) -> Int32 {
+        self.outputSink.emitString(Self.wasmDisabledMessage)
+        return 1
+    }
+}
+
+#endif // ENABLE_WASM
+
+extension LocalShellSession {
     /// Classification of a raw command line for wasm dispatch. Used by the
     /// input dispatcher to recognise `FOO=bar wasm tool.wasm`-style commands
     /// where the literal first token isn't `wasm` / `*.wasm` but a leading

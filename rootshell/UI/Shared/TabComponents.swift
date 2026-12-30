@@ -90,7 +90,7 @@ struct TmuxTabBadgePalette {
                 !isReservedRoamHue(color.hue)
             }
             .map { adjustedForBadgeContrast($0, on: background) }
-            .filter { $0.contrastRatio(against: background) >= 2.0 }
+            .filter { PaletteManager.shared.improveTextContrast || $0.contrastRatio(against: background) >= 2.0 }
             .deduplicatedByHue()
     }
 
@@ -131,6 +131,9 @@ struct TmuxTabBadgePalette {
     }
 
     private func adjustedForBadgeContrast(_ color: Color, on background: Color) -> Color {
+        if baseColor != nil && PaletteManager.shared.improveTextContrast {
+            return ThemeContrast.ink(color, on: background, minimum: 3)
+        }
         guard color.contrastRatio(against: background) < 2.0 else { return color }
         return isLight
             ? color.blendedWithBlack(0.32)
@@ -346,6 +349,54 @@ enum TabMetrics {
     /// Gap between the trough well and the selected knob riding inside it.
     static let troughKnobInset: CGFloat = 2
     #endif
+
+    /// Opacity of the Integrated hover fill, and of a hovered capsule's.
+    static let hoverFillOpacity: Double = 0.75
+
+    /// Opacity of the fill behind an inactive Pills or Trough tab. visionOS
+    /// always draws one so tabs look targetable for gaze; elsewhere it is the
+    /// hover fill, opaque where materials are avoided.
+    static func capsuleFillOpacity(hovered: Bool, flat: Bool) -> Double {
+        #if os(visionOS)
+        return 0.5
+        #else
+        return hovered ? (flat ? 1 : hoverFillOpacity) : 0
+        #endif
+    }
+}
+
+// MARK: - Group Menu Sizing
+
+/// Small is the original 11pt pill; the other sizes scale it.
+extension TabScopeMenuSize {
+    var labelFontSize: CGFloat {
+        switch self {
+        case .small: return 11
+        case .medium: return 13
+        case .large: return 15
+        case .extraLarge: return 17
+        }
+    }
+
+    var labelHeight: CGFloat {
+        switch self {
+        case .small: return 24
+        case .medium: return 28
+        case .large: return 32
+        case .extraLarge: return 36
+        }
+    }
+
+    private var scale: CGFloat { labelFontSize / 11 }
+
+    var maxLabelWidth: CGFloat { (170 * scale).rounded() }
+
+    /// Collapsed pill width for `title`, including icon, chevron and padding.
+    func labelWidth(for title: String) -> CGFloat {
+        let font = UIFont.systemFont(ofSize: labelFontSize, weight: .semibold)
+        let textWidth = ceil((title as NSString).size(withAttributes: [.font: font]).width)
+        return min(maxLabelWidth, max(66 * scale, textWidth + 46 * scale))
+    }
 }
 
 // MARK: - Tab Button
@@ -380,10 +431,15 @@ struct TabButton: View {
     /// Another herdr client sizes or holds this tab.
     var controlledElsewhere: Bool = false
     var attentionBadge: AgentAttentionStatus? = nil  // agent attention dot (id=agent-attention)
-    var agentLogoAsset: String? = nil  // detected agent / PSP program logo
+    var logoMark: BrandMark? = nil  // detected agent, PSP, or shell/program logo
+    var titleBackground: ((_ hovered: Bool) -> Color?)? = nil
+    /// Appearance of the tab's own surface, hovered or not and over the
+    /// gradient behind it if any, for the logo's light/dark artwork.
+    var logoSurfaceScheme: ((_ hovered: Bool, _ backdrop: Color?) -> ColorScheme?)? = nil
     var style: TopTabStyle = .pills
     var tabWidth: CGFloat = 240
     var usesTitlebarTabs: Bool = false
+    var position: TabBarPosition = .top
 
     @State private var isHovered: Bool = false
     @State private var isCloseHovered: Bool = false
@@ -430,12 +486,18 @@ struct TabButton: View {
     }
 
     /// Ledger has no hover fill, so the title itself brightens on hover.
-    private var titleColor: Color {
+    private var proposedTitleColor: Color {
         if isSelected { return textColor }
         if style == .ledger, isHovered {
             return secondaryTextColor.blended(toward: textColor, amount: 0.6)
         }
         return secondaryTextColor
+    }
+
+    /// Centers Integrated content on the tab body, which leaves a strip of
+    /// row on the side away from the terminal.
+    private var integratedContentOffset: CGFloat {
+        position == .bottom ? -2 : 2
     }
 
     private var integratedInactiveCloseThreshold: CGFloat {
@@ -447,14 +509,17 @@ struct TabButton: View {
     }
 
     private var titleContent: some View {
-        HStack(spacing: 6) {
+        let background = titleBackground?(isHovered)
+        let proposed = proposedTitleColor
+        let titleColor = background.map { ThemeContrast.ink(proposed, on: $0) } ?? proposed
+        return HStack(spacing: 6) {
             RoamTabBadgeView(
                 roamProtocol: roamProtocol,
                 compensateVibrancy: badgeNeedsVibrancyEscape
             )
             .fixedSize()
 
-            if let tmuxBadge, !(agentLogoAsset != nil && tmuxBadge.yieldsToAgentLogo) {
+            if let tmuxBadge, !(logoMark != nil && tmuxBadge.yieldsToAgentLogo) {
                 TmuxTabBadgeView(
                     badge: tmuxBadge,
                     palette: tmuxBadgePalette,
@@ -463,8 +528,13 @@ struct TabButton: View {
                 .fixedSize()
             }
 
-            if let agentLogoAsset {
-                AgentBrandMark(assetName: agentLogoAsset, size: 14)
+            if let logoMark {
+                TabLogoMark(
+                    mark: logoMark,
+                    tint: titleColor,
+                    scheme: { [isHovered] in logoSurfaceScheme?(isHovered, $0) },
+                    followsSurfaceFill: style == .integrated && isSelected
+                )
                     .badgeVibrancyCompensated(badgeNeedsVibrancyEscape)
                     .fixedSize()
             }
@@ -503,7 +573,8 @@ struct TabButton: View {
             if let shortcut = keyboardShortcut {
                 Text(shortcut)
                     .font(.system(size: 11, weight: .regular))
-                    .foregroundColor(titleColor.opacity(0.6))
+                    .foregroundColor(background.map { ThemeContrast.ink(titleColor.opacity(0.6), on: $0) }
+                                     ?? titleColor.opacity(0.6))
                     .fixedSize()
             }
 
@@ -514,6 +585,11 @@ struct TabButton: View {
             }
         }
         .frame(minWidth: 0)
+        #if targetEnvironment(macCatalyst)
+        // Let the tab handle secondary clicks even when the pointer is
+        // directly over its title or badges. The close button is a sibling.
+        .allowsHitTesting(false)
+        #endif
     }
 
     private var closeTargetSize: CGSize {
@@ -545,10 +621,12 @@ struct TabButton: View {
 
                 Image(systemName: "xmark")
                     .font(.system(size: TabMetrics.closeIconSize, weight: .medium))
-                    .foregroundColor(isSelected ? textColor : secondaryTextColor)
+                    .foregroundColor(titleBackground?(isHovered).map {
+                        ThemeContrast.ink(proposedTitleColor, on: $0, minimum: 3)
+                    } ?? (isSelected ? textColor : secondaryTextColor))
             }
             .frame(width: closeTargetSize.width, height: closeTargetSize.height)
-            .offset(y: style == .integrated ? 2 : 0)
+            .offset(y: style == .integrated ? integratedContentOffset : 0)
         }
         .onHover { hovering in
             if usesCloseHoverDisc {
@@ -570,7 +648,7 @@ struct TabButton: View {
                 HStack(spacing: 4) {
                     titleContent
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .offset(y: 2)
+                        .offset(y: integratedContentOffset)
                     // Hidden controls must not continue consuming their 44pt
                     // target in compact tabs; that space belongs to the title
                     // until the close affordance is actually visible.
@@ -593,7 +671,8 @@ struct TabButton: View {
                         hoverColor: unselectedBackgroundColor,
                         edgePalette: integratedEdgePalette,
                         namespace: namespace,
-                        reduceMotion: reduceMotion
+                        reduceMotion: reduceMotion,
+                        position: position
                     )
                 }
                 .contentShape(Rectangle())
@@ -721,7 +800,8 @@ struct TabButton: View {
         .padding(.leading, TabMetrics.horizontalPadding + 2)
         .padding(.trailing, 6)
         .frame(maxWidth: .infinity, maxHeight: TabMetrics.tabBarHeight)
-        .overlay(alignment: .bottom) {
+        // On the keyline, which runs along the terminal side of the strip.
+        .overlay(alignment: position == .bottom ? .top : .bottom) {
             LedgerTabIndicator(
                 isSelected: isSelected,
                 color: colorSchemeContrast == .increased ? textColor : indicatorColor,
@@ -736,8 +816,8 @@ struct TabButton: View {
     }
 }
 
-/// Ledger selection bar. Full tab width and bottom-aligned so it sits on,
-/// and occludes, the strip keyline under the active tab.
+/// Ledger selection bar. Full tab width and aligned to the terminal side so it
+/// sits on, and occludes, the strip keyline at the active tab.
 private struct LedgerTabIndicator: View {
     let isSelected: Bool
     let color: Color
@@ -762,6 +842,39 @@ private struct LedgerTabIndicator: View {
     }
 }
 
+/// A tab's logo, in the artwork for what is drawn under it. The Theme
+/// Gradient and the panes a selected Integrated tab paints both vary across
+/// the window, so the logo is measured where it sits.
+private struct TabLogoMark: View {
+    let mark: BrandMark
+    let tint: Color
+    /// The tab's own scheme over `backdrop`, the gradient behind it if any.
+    let scheme: (_ backdrop: Color?) -> ColorScheme?
+    let followsSurfaceFill: Bool
+
+    @Environment(\.integratedTabSurfaceFill) private var surfaceFill
+    @Environment(\.tabBackdrop) private var tabBackdrop
+
+    var body: some View {
+        WindowFrameReader(tracks: followsSurfaceFill || tabBackdrop != nil) { frame in
+            let backdrop = tabBackdrop?.color(atWindowY: frame.midY)
+            let live = followsSurfaceFill ? surfaceFill?.scheme(atX: frame.midX, over: backdrop) : nil
+            AgentBrandMark(mark: mark, size: 14, tint: tint, surfaceScheme: live ?? scheme(backdrop))
+        }
+    }
+}
+
+extension EnvironmentValues {
+    /// Reduce Transparency / Increase Contrast replace Liquid Glass with a
+    /// flat fill that resolves against the system appearance, ignoring the
+    /// app's forced appearance mode entirely (white pill over a dark theme
+    /// whenever the window is inactive, issue #250). Tab chrome skips
+    /// materials and draws plain theme-colored fills in those modes.
+    var avoidsMaterials: Bool {
+        accessibilityReduceTransparency || colorSchemeContrast == .increased
+    }
+}
+
 /// Trough well: the shared segmented-control track behind the tab run. Drawn
 /// as a plain theme fill (never glass) so the selected knob's Liquid Glass
 /// is not nested inside another glass surface.
@@ -771,12 +884,7 @@ struct TroughWellBackground: View {
     let segmentWidth: CGFloat
     let theme: ResolvedTabBarTheme
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-
-    private var flat: Bool {
-        reduceTransparency || colorSchemeContrast == .increased
-    }
+    @Environment(\.avoidsMaterials) private var flat
 
     private var hairline: Color {
         theme.tabText.opacity(theme.isLight ? 0.12 : 0.16)
@@ -785,7 +893,7 @@ struct TroughWellBackground: View {
     var body: some View {
         ZStack(alignment: .leading) {
             Capsule()
-                .fill(theme.unselectedBackground.opacity(flat ? 1 : 0.6))
+                .fill(theme.troughWellFill(flat: flat))
                 .overlay(Capsule().strokeBorder(hairline, lineWidth: 0.5))
 
             // Segment dividers, dropped on either side of the knob.
@@ -805,14 +913,16 @@ struct TroughWellBackground: View {
     }
 }
 
-/// Integrated selected-tab silhouette: rounded at the top, with lower
-/// shoulders that widen into the terminal edge. The bottom remains open and
+/// Integrated selected-tab silhouette: rounded away from the terminal, with
+/// shoulders that widen into the terminal edge. That edge remains open and
 /// flush, so matching the terminal background reads as one connected surface.
 private struct BrowserTabShape: Shape {
+    var position: TabBarPosition = .top
+
     // Metrics live in `IntegratedTabGeometry` so this and the outline drawn
     // over it trace the same curve.
     func path(in rect: CGRect) -> Path {
-        IntegratedTabGeometry(in: rect).silhouettePath
+        IntegratedTabGeometry(in: rect, position: position).silhouettePath
     }
 }
 
@@ -824,7 +934,9 @@ private struct IntegratedTabBackground: View {
     let edgePalette: IntegratedTabEdgePalette
     let namespace: Namespace.ID?
     let reduceMotion: Bool
+    var position: TabBarPosition = .top
     @Environment(\.integratedTabJoinsCard) private var joinsCard
+    @Environment(\.integratedTabSurfaceFill) private var surfaceFill
 
     var body: some View {
         ZStack {
@@ -832,7 +944,7 @@ private struct IntegratedTabBackground: View {
                 selectedBackground
             } else {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(hoverColor.opacity(0.75))
+                    .fill(hoverColor.opacity(TabMetrics.hoverFillOpacity))
                     .padding(.vertical, 4)
                     .opacity(isHovered ? 1 : 0)
             }
@@ -840,21 +952,34 @@ private struct IntegratedTabBackground: View {
         .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: isHovered)
     }
 
-    /// Opaque silhouette plus the edge arching over it. Open at the bottom so
-    /// the tab still merges into the terminal; the run it joins is in `MainView`.
+    /// The surface beside it plus the edge arching around it. Open on the
+    /// terminal side so the tab still merges into it; the run it joins is in `MainView`.
     @ViewBuilder
     private var selectedBackground: some View {
         let background = ZStack {
-            BrowserTabShape()
-                .fill(selectedColor)
+            // Erased in the tab's own pass, so the opening slides with it.
+            if surfaceFill?.style.erasesBeneath == true {
+                BrowserTabShape(position: position)
+                    .fill(.black)
+                    .blendMode(.destinationOut)
+            }
+
+            IntegratedTabSurfaceFillView(fallback: selectedColor)
+                .clipShape(BrowserTabShape(position: position))
 
             // Between fill and outline: clears the strip's rule out of the
-            // outline's shoulder band.
-            if !joinsCard {
-                IntegratedTabEdgeOccluder(color: selectedColor)
-
-                IntegratedTabOutlineView(palette: edgePalette)
+            // outline's shoulder band. Joined cards have no rule; their rim
+            // opens under the tab and this outline carries it around it.
+            // A translucent fill can't hide the rule, which opens instead.
+            if !joinsCard, surfaceFill?.style.isTranslucent != true {
+                IntegratedTabEdgeOccluder(fill: IntegratedTabSurfaceFillView(fallback: selectedColor),
+                                          position: position)
             }
+
+            IntegratedTabOutlineView(
+                palette: edgePalette,
+                position: position,
+                opacity: joinsCard && position == .bottom ? Double(PaneCardStyle.rimBottomFraction) : 1)
         }
 
         if let namespace {
@@ -934,18 +1059,8 @@ struct GlassTabBackgroundModifier: ViewModifier {
     let isLightTheme: Bool
     let isHovered: Bool
 
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.avoidsMaterials) private var avoidsMaterials
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-
-    /// Reduce Transparency / Increase Contrast replace Liquid Glass with a
-    /// flat fill that resolves against the system appearance, ignoring the
-    /// app's forced appearance mode entirely (white pill over a dark theme
-    /// whenever the window is inactive — issue #250). Skip materials and
-    /// draw a plain theme-colored capsule in those modes.
-    private var avoidsMaterials: Bool {
-        reduceTransparency || colorSchemeContrast == .increased
-    }
 
     /// A stable, non-material hover fill for inactive tabs. Keeping this
     /// capsule in the view tree at zero opacity avoids replacing the content's
@@ -954,7 +1069,7 @@ struct GlassTabBackgroundModifier: ViewModifier {
     private var inactiveHoverBackground: some View {
         Capsule()
             .fill(unselectedBackgroundColor)
-            .opacity(isHovered ? (avoidsMaterials ? 1 : 0.75) : 0)
+            .opacity(TabMetrics.capsuleFillOpacity(hovered: isHovered, flat: avoidsMaterials))
             .animation(
                 reduceMotion ? nil : .easeOut(duration: 0.12),
                 value: isHovered
@@ -975,7 +1090,8 @@ struct GlassTabBackgroundModifier: ViewModifier {
             content
                 .background(
                     Capsule()
-                        .fill(unselectedBackgroundColor.opacity(0.5))
+                        .fill(unselectedBackgroundColor.opacity(
+                            TabMetrics.capsuleFillOpacity(hovered: isHovered, flat: avoidsMaterials)))
                 )
         }
         #else
@@ -1047,14 +1163,35 @@ struct ScrollEdgeEffectHiddenModifier: ViewModifier {
     }
 }
 
+/// Fades and blurs scroll content under bars instead of the platform's default edge.
+struct SoftScrollEdgeEffectModifier: ViewModifier {
+    @Setting(Settings.Theme.softScrollEdges) private var softScrollEdges
+
+    func body(content: Content) -> some View {
+        #if os(visionOS)
+        content
+        #else
+        if #available(iOS 26.0, macOS 26.0, *) {
+            content.scrollEdgeEffectStyle(softScrollEdges ? .soft : nil, for: .all)
+        } else {
+            content
+        }
+        #endif
+    }
+}
+
 /// Wraps content in GlassEffectContainer on iOS 26+, passthrough on older versions
 struct GlassEffectContainerModifier: ViewModifier {
+    /// Glass-free tabs skip the container, whose group would also confine the
+    /// Integrated tab's erase of the strip beneath it.
+    var isEnabled = true
+
     func body(content: Content) -> some View {
         #if os(visionOS)
         // GlassEffectContainer is not available on visionOS
         content
         #else
-        if #available(iOS 26.0, macOS 26.0, *) {
+        if isEnabled, #available(iOS 26.0, macOS 26.0, *) {
             GlassEffectContainer {
                 content
             }
@@ -1215,7 +1352,28 @@ final class TabStyleContextMenuCoordinator: NSObject, UIContextMenuInteractionDe
                 self.action(for: .ledger, systemImage: "underline", selectedLayout: selectedLayout),
                 self.action(for: .trough, systemImage: "rectangle.split.3x1", selectedLayout: selectedLayout),
             ]
-            return UIMenu(children: actions)
+            return UIMenu.contextMenuWithImages(children: [
+                UIMenu(title: "", options: .displayInline, children: actions),
+                UIMenu(title: String(localized: "Tab Bar Position"), options: .displayInline,
+                       children: TabBarPosition.allCases.map { self.positionAction(for: $0) }),
+            ])
+        }
+    }
+
+    private func positionAction(for position: TabBarPosition) -> UIAction {
+        UIAction(
+            title: position.displayName,
+            image: UIImage(systemName: position == .top ? "rectangle.topthird.inset.filled" : "rectangle.bottomthird.inset.filled"),
+            attributes: SettingFileLock.isReadOnly(Settings.Tabs.barPosition.name) ? .disabled : [],
+            state: SettingsStore.shared.get(Settings.Tabs.barPosition) == position ? .on : .off
+        ) { _ in
+            // Leave the menu callback before the bar moves out from under it.
+            DispatchQueue.main.async {
+                guard SettingsStore.shared.get(Settings.Tabs.barPosition) != position else { return }
+                withTransaction(Transaction(animation: nil)) {
+                    SettingsStore.shared.set(Settings.Tabs.barPosition, position)
+                }
+            }
         }
     }
 

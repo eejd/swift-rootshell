@@ -7,13 +7,26 @@
 
 import SwiftUI
 
-/// Floating theme picker overlay that can be opened via keyboard shortcut (Cmd+Shift+T)
+/// Floating theme picker overlay that can be opened via keyboard shortcut
+/// or presented as a sheet when the available HUD area cannot fit a selectable row.
 struct ThemePickerOverlay: View {
+    enum Style { case hud, sheet }
+
+    /// Minimum HUD container height needed for the 24pt host inset, the
+    /// ultra-compact top row, and at least one 48pt selectable theme row.
+    static let minimumHUDHeight: CGFloat = 24 + ultraCompactChromeHeight + 48
+
+    var style: Style = .hud
     @Binding var isPresented: Bool
     let windowId: String
     let currentTabId: UUID?
+    /// The panel size the resizable HUD host gives the picker, already clamped
+    /// to narrow displays, landscape, tabletop mode, and on-screen keyboards.
+    var panelSize: CGSize = .zero
     let onThemeSelected: (String, ThemePickerScope) -> Void
 
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     var themeManager = ThemeManager.shared
     @ObservedObject private var favoriteManager = FavoriteThemesManager.shared
     var overrideManager = ThemeOverrideManager.shared
@@ -23,11 +36,87 @@ struct ThemePickerOverlay: View {
     @State private var isSearchFocused = false
     @State private var keyboardSelection: ScrollTarget?
     @State private var arrowKeyRepeatManager = ArrowKeyRepeatManager()
+    /// Size of the list region the room floats over.
+    @State private var scrollerSize: CGSize = .zero
+    @State private var roomFold = ThemeRoomFold()
+    /// A row to select once clearing the search rebuilds the list.
+    @State private var pendingLocate: ScrollTarget?
+
+    private static let roomTopPadding: CGFloat = 8
+    private static let roomCollapsedHeight: CGFloat = 44
+    private static let minRoomHeight: CGFloat = 88
+
+    private var shouldAutoFocusSearch: Bool {
+        #if targetEnvironment(macCatalyst)
+        true
+        #else
+        KeyboardTracker.shared.isHardwareKeyboard
+        #endif
+    }
+
+    private static let fullChromeHeight: CGFloat = 156
+    private static let compactChromeHeight: CGFloat = 112
+    private static let ultraCompactChromeHeight: CGFloat = 54
+    private static let minPinnedListHeight: CGFloat = 120
+    private static let minCompactListHeight: CGFloat = 80
+
+    private var maxPanelHeight: CGFloat? {
+        panelSize.height > 0 ? panelSize.height : nil
+    }
+
+    /// When the host is too short for the full chrome + a usable list (e.g.,
+    /// landscape with the on-screen keyboard visible), fold the scope picker
+    /// into the scroll view.
+    private var scrollsScope: Bool {
+        guard let maxPanelHeight else { return false }
+        return maxPanelHeight < Self.fullChromeHeight + Self.minPinnedListHeight
+    }
+
+    /// When even the header + search row would starve the results list (e.g.,
+    /// a landscape phone with the software keyboard up), collapse the drag
+    /// handle, search field, and close button onto one row so the list retains
+    /// usable height.
+    private var isUltraCompact: Bool {
+        guard let maxPanelHeight else { return false }
+        return maxPanelHeight < Self.compactChromeHeight + Self.minCompactListHeight
+    }
+
+    /// Allow the full scene and name chip to fit as the HUD widens, while
+    /// keeping most of the scroller available for results on short panels.
+    private var roomMetrics: (expanded: CGFloat, collapsed: CGFloat)? {
+        let width = scrollerSize.width - 24
+        guard !isUltraCompact, width > 0, scrollerSize.height > 0 else { return nil }
+        let natural = ThemeRoomScene.heightClearingChip(width: width)
+        let expanded = min(natural, scrollerSize.height * 0.45)
+        guard expanded >= Self.minRoomHeight else { return nil }
+        return (expanded, Self.roomCollapsedHeight)
+    }
+
+    /// How much of the top of the list region the room hides.
+    private var roomCoverHeight: CGFloat {
+        guard let room = roomMetrics else { return 0 }
+        return Self.roomTopPadding + room.expanded + (room.collapsed - room.expanded) * roomFold.shownCollapse
+    }
+
+    /// The keyboard-highlighted row previews in the room; otherwise the theme in effect.
+    private var roomTheme: ThemeManager.ThemeInfo? {
+        if isSearchFocused, let id = keyboardSelection?.themeID,
+           let theme = themeManager.availableThemes.first(where: { $0.id == id }) {
+            return theme
+        }
+        return currentThemeInfo
+    }
 
     private enum ScrollTarget: Hashable {
         case current(String)
         case favorite(String)
         case theme(String)
+
+        var themeID: String {
+            switch self {
+            case .current(let id), .favorite(let id), .theme(let id): return id
+            }
+        }
     }
 
     enum ThemePickerScope: String, CaseIterable {
@@ -45,22 +134,31 @@ struct ThemePickerOverlay: View {
     }
 
     var body: some View {
-        // Positioning + (no) dragging is handled by the hosting DraggableHUDContainer.
-        // A native UIKit host is required: as a plain SwiftUI overlay the search
-        // field's focus made .onKeyPress steal the X-button click on macOS.
-        pickerContent
+        // Positioning + dragging is handled by the hosting DraggableHUDContainer
+        // in `.hud` mode; `.sheet` mode is used as a fallback when the HUD area
+        // is too short to display a selectable row (e.g., tabletop + bottom tabs).
+        Group {
+            switch style {
+            case .hud:
+                pickerContent
+            case .sheet:
+                sheetContent
+            }
+        }
             .onDisappear {
                 arrowKeyRepeatManager.stop()
             }
             .onChange(of: searchText) { _, _ in
                 arrowKeyRepeatManager.stop()
-                keyboardSelection = navigationRows.first?.id
+                keyboardSelection = pendingLocate ?? navigationRows.first?.id
+                pendingLocate = nil
             }
             .onChange(of: navigationRows.map(\.id)) { _, ids in
                 if let keyboardSelection, !ids.contains(keyboardSelection) {
                     self.keyboardSelection = ids.first
                 }
             }
+            .onChange(of: currentThemeInfo?.id) { _, _ in roomFold.themeChanged(reduceMotion: reduceMotion) }
             // Awaits the background parse if the picker is opened before it
             // lands; normally it has already finished and this returns at once.
             .task { await themeManager.ensureThemesLoaded() }
@@ -68,121 +166,275 @@ struct ThemePickerOverlay: View {
 
     private var pickerContent: some View {
         VStack(spacing: 0) {
-            // Header with scope picker and close button
-            HStack {
-                Text("Theme")
-                    .font(.headline)
-                    .fontWeight(.semibold)
-
-                Spacer()
-
-                Button(action: { isPresented = false }) {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.title2)
-                        .foregroundColor(.secondary)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(.escape, modifiers: [])
+            // Outside the ScrollView so the HUD stays draggable by its header;
+            // hidden in ultra-compact mode where the drag handle and close
+            // button share the search row below.
+            if !isUltraCompact {
+                pickerHeader
             }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
 
-            // Scope picker
-            Picker("Scope", selection: $scope) {
-                ForEach(ThemePickerScope.allCases, id: \.self) { s in
-                    Text(s.displayName).tag(s)
-                }
+            if !scrollsScope {
+                scopePicker
             }
-            .pickerStyle(.segmented)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
 
-            // Search field
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
-                SidebarSearchField(
-                    text: $searchText,
-                    placeholder: String(localized: "Search themes"),
-                    fontSize: 17,
-                    canFocus: isPresented,
-                    focusRequestID: 1,
-                    onMoveUpBegan: { beginKeyboardMovement(by: -1, direction: .up) },
-                    onMoveUpEnded: { arrowKeyRepeatManager.stop(direction: .up) },
-                    onMoveDownBegan: { beginKeyboardMovement(by: 1, direction: .down) },
-                    onMoveDownEnded: { arrowKeyRepeatManager.stop(direction: .down) },
-                    onEscape: { isPresented = false },
-                    onSubmit: activateKeyboardSelection,
-                    onFocusChange: { focused in
-                        DispatchQueue.main.async {
-                            isSearchFocused = focused
-                            if !focused { arrowKeyRepeatManager.stop() }
-                        }
-                    }
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: 22)
-                if !searchText.isEmpty {
-                    Button(action: { searchText = "" }) {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(10)
-            .background(Color.primary.opacity(0.08))
-            .cornerRadius(8)
-            .padding(.horizontal, 16)
-            .padding(.bottom, 12)
+            // Always kept at the same structural slot (and searchFieldBox at
+            // the same HStack slot) so SidebarSearchField stays mounted and
+            // retains first responder when the software keyboard shrinks height.
+            pickerSearchRow
 
             Divider()
 
-            // Theme list
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        // Current override info (if any)
-                        if let overrideInfo = currentOverrideInfo {
-                            overrideInfoSection(overrideInfo)
-                        }
+            // Theme list (plus scope picker when compact) takes what the chrome leaves.
+            themeScroller(scopeInList: scrollsScope)
+                .frame(maxHeight: .infinity)
+        }
+        .frame(width: panelSize.width, height: panelSize.height)
+        // Keep terminal text from showing through the theme names and swatches.
+        .background(sheetThemeColors?.background ?? .clear)
+        .background(Color(uiColor: .systemBackground))
+        .floatingPanelGlass()
+        // Theme shortcut / Escape dismissal is handled by host-level UIKeyCommands in
+        // DraggableHUDContainer — a SwiftUI .onKeyPress here is preempted on macOS by
+        // the app's registered theme menu shortcut.
+    }
 
-                        // Tap the pinned theme to reveal it in the full list.
-                        if searchText.isEmpty, let current = currentThemeInfo {
-                            currentSection(current) {
-                                keyboardSelection = .theme(current.id)
-                                withAnimation {
-                                    proxy.scrollTo(ScrollTarget.theme(current.id), anchor: .center)
-                                }
-                            }
-                        }
+    private var sheetContent: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                scopePicker
+                    .padding(.top, 12)
 
-                        // Favorites section
-                        if searchText.isEmpty, !visibleFavoriteThemes.isEmpty {
-                            favoritesSection(visibleFavoriteThemes)
-                        }
+                searchFieldBox
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 12)
 
-                        // All themes (filtered)
-                        themesSection
-                    }
-                    .padding(.vertical, 8)
+                Divider()
+
+                themeScroller(scopeInList: false)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background((sheetThemeColors?.background ?? Color(uiColor: .systemGroupedBackground)).ignoresSafeArea())
+            .navigationTitle("Theme")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    PanelBarButton.confirm("Done") { isPresented = false }
                 }
+            }
+        }
+    }
+
+    // MARK: - Room
+
+    /// The list with the room floating over its top. The list reserves the
+    /// expanded room, so rows stay attached as the room shrinks to a band.
+    private func themeScroller(scopeInList: Bool) -> some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .top) {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        if scopeInList {
+                            scopePicker
+                                .padding(.top, 8)
+                        }
+                        themeListContent(proxy: proxy)
+                    }
+                }
+                #if !os(visionOS)
+                .scrollDismissesKeyboard(.interactively)
+                #endif
+                .themeRoomScrolling(roomFold, inset: roomMetrics.map { $0.expanded + Self.roomTopPadding } ?? 0,
+                                    range: roomMetrics.map { $0.expanded - $0.collapsed } ?? 0)
+                // The panel is translucent, so rows passing under the room are cut off
+                // rather than covered, a little below its edge. The list's own top
+                // padding keeps that gap clear of the first row at rest.
+                .mask {
+                    Rectangle().padding(.top, roomCoverHeight + (roomMetrics == nil ? 0 : 4))
+                }
+                // Reset the scroll offset even when narrowing the query keeps
+                // the same first match. The search field stays mounted.
                 .id(searchText)
                 .onChange(of: keyboardSelection) { _, target in
                     guard let target else { return }
-                    proxy.scrollTo(target, anchor: .center)
+                    // Centering a short result set leaves a gap below the room.
+                    // Only scroll far enough to reveal the highlighted row.
+                    proxy.scrollTo(target, anchor: selectionAnchor(for: target))
+                }
+
+                if let room = roomMetrics {
+                    roomHeader(room, proxy: proxy)
                 }
             }
-            // Fixed (not max) height: hosted in a UIHostingController, a ScrollView
-            // with only a max height collapses under intrinsic sizing.
-            .frame(height: 350)
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { scrollerSize = $0 }
         }
-        .frame(width: 340)
-        .floatingHUDPanelBackground()
-        // Cmd-Shift-T / Escape dismissal is handled by host-level UIKeyCommands in
-        // DraggableHUDContainer — a SwiftUI .onKeyPress here is preempted on macOS by
-        // the app's registered Cmd-Shift-T menu shortcut.
+    }
+
+    private func roomHeader(_ room: (expanded: CGFloat, collapsed: CGFloat), proxy: ScrollViewProxy) -> some View {
+        ThemeRoomHeader(
+            theme: roomTheme,
+            fold: roomFold,
+            expandedHeight: room.expanded,
+            collapsedHeight: room.collapsed,
+            slotSymbol: nil,
+            onLocate: { locateRoomTheme(proxy: proxy) }
+        )
+        .padding(.horizontal, 12)
+        .padding(.top, Self.roomTopPadding)
+        // Masked rows still take taps; keep the gutters around the room from reaching them.
+        .background(Color.primary.opacity(0.001))
+    }
+
+    private func selectionAnchor(for target: ScrollTarget) -> UnitPoint? {
+        // Keep locate-in-catalog behavior when jumping past pinned sections.
+        if searchText.isEmpty, case .theme = target { return .center }
+        return nil
+    }
+
+    private func locateRoomTheme(proxy: ScrollViewProxy) {
+        guard let theme = roomTheme else { return }
+        roomFold.setPeek(false, reduceMotion: reduceMotion)
+        let target = ScrollTarget.theme(theme.id)
+        if filteredThemes.contains(where: { $0.id == theme.id }) {
+            keyboardSelection = target
+            withAnimation { proxy.scrollTo(target, anchor: selectionAnchor(for: target)) }
+        } else {
+            pendingLocate = target
+            searchText = ""
+        }
+    }
+
+    private var pickerHeader: some View {
+        HStack {
+            Text("Theme")
+                .font(.headline)
+                .fontWeight(.semibold)
+
+            Spacer()
+
+            closeButton
+        }
+        .padding(.leading, 16)
+        .padding(.trailing, PanelTouch.isTouchPlatform ? 6 : 16)
+        .padding(.top, PanelTouch.isTouchPlatform ? 4 : 12)
+        .padding(.bottom, PanelTouch.isTouchPlatform ? 0 : 8)
+    }
+
+    private var closeButton: some View {
+        Button(action: { isPresented = false }) {
+            Image(systemName: "xmark.circle.fill")
+                .font(.title2)
+                .foregroundColor(.secondary)
+                .panelTouchTarget(PanelTouch.isTouchPlatform)
+        }
+        .buttonStyle(.plain)
+        .keyboardShortcut(.escape, modifiers: [])
+        .accessibilityLabel(Text("Close"))
+    }
+
+    private var scopePicker: some View {
+        Picker("Scope", selection: $scope) {
+            ForEach(ThemePickerScope.allCases, id: \.self) { s in
+                Text(s.displayName).tag(s)
+            }
+        }
+        .pickerStyle(.segmented)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
+    }
+
+    private var pickerSearchRow: some View {
+        HStack(spacing: isUltraCompact ? 6 : 0) {
+            if isUltraCompact {
+                // Non-control drag handle so the HUD remains repositionable when
+                // the header collapses onto this single row.
+                Image(systemName: "line.3.horizontal")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 36)
+                    .contentShape(Rectangle())
+                    .accessibilityHidden(true)
+            }
+
+            searchFieldBox
+
+            if isUltraCompact {
+                closeButton
+            }
+        }
+        .padding(.leading, isUltraCompact ? 10 : 16)
+        .padding(.trailing, isUltraCompact ? (PanelTouch.isTouchPlatform ? 4 : 10) : 16)
+        .padding(.top, isUltraCompact ? 4 : 0)
+        .padding(.bottom, isUltraCompact ? 4 : 12)
+    }
+
+    private var searchFieldBox: some View {
+        HStack {
+            Image(systemName: "magnifyingglass")
+                .foregroundColor(.secondary)
+            SidebarSearchField(
+                text: $searchText,
+                placeholder: String(localized: "Search themes"),
+                fontSize: 17,
+                canFocus: isPresented,
+                focusRequestID: shouldAutoFocusSearch ? 1 : 0,
+                onMoveUpBegan: { beginKeyboardMovement(by: -1, direction: .up) },
+                onMoveUpEnded: { arrowKeyRepeatManager.stop(direction: .up) },
+                onMoveDownBegan: { beginKeyboardMovement(by: 1, direction: .down) },
+                onMoveDownEnded: { arrowKeyRepeatManager.stop(direction: .down) },
+                onEscape: { isPresented = false },
+                onSubmit: activateKeyboardSelection,
+                onFocusChange: { focused in
+                    DispatchQueue.main.async {
+                        isSearchFocused = focused
+                        if !focused { arrowKeyRepeatManager.stop() }
+                    }
+                }
+            )
+            .frame(maxWidth: .infinity)
+            .frame(height: 22)
+            if !searchText.isEmpty {
+                Button(action: { searchText = "" }) {
+                    Image(systemName: "xmark.circle.fill")
+                        .foregroundColor(.secondary)
+                        .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 32, minHeight: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text("Clear search"))
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, PanelTouch.isTouchPlatform ? 8 : 10)
+        .background(Color.primary.opacity(0.08))
+        .cornerRadius(8)
+    }
+
+    @ViewBuilder
+    private func themeListContent(proxy: ScrollViewProxy) -> some View {
+        LazyVStack(spacing: 4) {
+            // Current override info (if any)
+            if let overrideInfo = currentOverrideInfo {
+                overrideInfoSection(overrideInfo)
+            }
+
+            // Tap the pinned theme to reveal it in the full list.
+            if searchText.isEmpty, let current = currentThemeInfo {
+                currentSection(current) {
+                    keyboardSelection = .theme(current.id)
+                    withAnimation {
+                        proxy.scrollTo(ScrollTarget.theme(current.id), anchor: .center)
+                    }
+                }
+            }
+
+            // Favorites section
+            if searchText.isEmpty, !visibleFavoriteThemes.isEmpty {
+                favoritesSection(visibleFavoriteThemes)
+            }
+
+            // All themes (filtered)
+            themesSection
+        }
+        .padding(.vertical, 8)
     }
 
     // MARK: - Current Override Info
@@ -223,8 +475,7 @@ struct ThemePickerOverlay: View {
                     clearCurrentOverride()
                 }
                 .font(.caption)
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
+                .buttonStyle(.readableProminent(tint: .red))
             }
         }
         .padding(12)
@@ -342,7 +593,7 @@ struct ThemePickerOverlay: View {
             if let onTap {
                 onTap()
             } else {
-                selectTheme(theme)
+                selectTheme(theme, target: target)
             }
         }) {
             HStack(spacing: 12) {
@@ -376,11 +627,17 @@ struct ThemePickerOverlay: View {
                 Button(action: { toggleFavorite(theme) }) {
                     Image(systemName: isFavorite ? "star.fill" : "star")
                         .foregroundColor(isFavorite ? .yellow : .secondary.opacity(0.5))
+                        .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 40, minHeight: 40)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isFavorite
+                    ? Text("Remove from Favorites")
+                    : Text("Add to Favorites"))
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.leading, 12)
+            .padding(.trailing, PanelTouch.isTouchPlatform ? 4 : 12)
+            .padding(.vertical, PanelTouch.isTouchPlatform ? 4 : 8)
+            .contentShape(Rectangle())
             .background(isSearchFocused && keyboardSelection == target
                         ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.001))
         }
@@ -448,21 +705,32 @@ struct ThemePickerOverlay: View {
     private func activateKeyboardSelection() {
         let rows = navigationRows
         guard let row = rows.first(where: { $0.id == keyboardSelection }) ?? rows.first else { return }
-        arrowKeyRepeatManager.stop()
         if case .current = row.id {
+            arrowKeyRepeatManager.stop()
             keyboardSelection = .theme(row.theme.id)
         } else {
-            selectTheme(row.theme)
+            selectTheme(row.theme, target: row.id)
         }
     }
 
-    private func selectTheme(_ theme: ThemeManager.ThemeInfo) {
+    /// Stays open so the room repaints and the next theme is a tap away.
+    private func selectTheme(_ theme: ThemeManager.ThemeInfo, target: ScrollTarget) {
+        arrowKeyRepeatManager.stop()
+        // A tap can leave search focused, so the room still follows the
+        // highlighted row. Keep it in sync with the theme we apply.
+        keyboardSelection = isSearchFocused ? target : nil
         onThemeSelected(theme.name, scope)
-        isPresented = false
     }
 
     private func toggleFavorite(_ theme: ThemeManager.ThemeInfo) {
         favoriteManager.toggleFavorite(theme.id)
     }
 
+}
+
+extension HUDResizing {
+    static let themePicker = HUDResizing(
+        minSize: CGSize(width: 280, height: 240),
+        widthKey: Settings.Window.themePickerHUDWidth,
+        heightKey: Settings.Window.themePickerHUDHeight)
 }

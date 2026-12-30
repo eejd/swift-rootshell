@@ -13,29 +13,46 @@ protocol KeyboardButtonDelegate: AnyObject {
     func keyPressed(_ key: String, modifiers: KeyModifiers)
     func cancelScrollTouches()
     func sendRawData(_ data: Data)
+    /// Raw sequence steps must share the encoded keys' output queue.
+    func sendSequenceData(_ data: Data)
+    /// Encode a modified combo like the hardware key, honoring the terminal's
+    /// keyboard protocol. False means the caller sends `terminalData()` instead.
+    func sendKeyCombo(_ combo: SequenceStep.KeyCombo) -> Bool
+    /// The combo just sent pasted something still loading or queued. Later steps
+    /// would arrive first, so the sequence ends there.
+    var pasteIsLate: Bool { get }
 }
 
 extension KeyboardButtonDelegate {
     // Default no-op for buttons not in scrollable containers
     func cancelScrollTouches() {}
     func sendRawData(_ data: Data) {}
+    func sendSequenceData(_ data: Data) { sendRawData(data) }
+    func sendKeyCombo(_ combo: SequenceStep.KeyCombo) -> Bool { false }
+    var pasteIsLate: Bool { false }
 
     /// Send a [SequenceStep] sequence to the terminal one step at a time, inserting
     /// a 50ms delay after any step whose data ends with ESC (0x1B). Prevents the
     /// terminal app from interpreting ESC + next-char as Alt+key. Used by both the
     /// keyboard toolbar's custom keys and the swipe gesture binding system.
-    func sendSequenceSteps(_ steps: [SequenceStep]) {
-        guard !steps.isEmpty else { return }
-
+    /// `completion` runs once the last step is out, after any ESC delay.
+    func sendSequenceSteps(_ steps: [SequenceStep], completion: (() -> Void)? = nil) {
         var index = 0
         func sendNext() {
-            guard index < steps.count else { return }
+            guard index < steps.count else { completion?(); return }
             let step = steps[index]
             index += 1
             let data = step.terminalData()
-            if !data.isEmpty {
-                sendRawData(data)
+            let encoded: Bool
+            if case .keyCombo(let combo) = step {
+                encoded = sendKeyCombo(combo)
+            } else {
+                encoded = false
             }
+            if !encoded, !data.isEmpty {
+                sendSequenceData(data)
+            }
+            if encoded, pasteIsLate, index < steps.count { return }
             // If this step's data ends with ESC and there are more steps,
             // delay before sending the next so the terminal doesn't merge
             // ESC with the following byte as an Alt sequence.
@@ -60,6 +77,15 @@ struct KeyModifiers: OptionSet, Hashable {
     static let alt     = KeyModifiers(rawValue: 1 << 1)
     static let command = KeyModifiers(rawValue: 1 << 2)
     static let shift   = KeyModifiers(rawValue: 1 << 3)
+
+    var uiKeyModifierFlags: UIKeyModifierFlags {
+        var flags: UIKeyModifierFlags = []
+        if contains(.control) { flags.insert(.control) }
+        if contains(.alt) { flags.insert(.alternate) }
+        if contains(.shift) { flags.insert(.shift) }
+        if contains(.command) { flags.insert(.command) }
+        return flags
+    }
 }
 
 enum KeyboardKeyColors {
@@ -74,6 +100,40 @@ enum KeyboardKeyColors {
         let alpha: CGFloat = traits.accessibilityContrast == .high ? 0.42 : 0.28
         return base.withAlphaComponent(alpha)
     }
+
+    // Keycaps take the system keyboard's own key colors, so the toolbar reads
+    // as one more row of it.
+    static let keycap = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.271, green: 0.286, blue: 0.298, alpha: 1)
+            : .white
+    }
+
+    static let keycapHighlight = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.42, green: 0.435, blue: 0.45, alpha: 1)
+            : UIColor(red: 0.68, green: 0.70, blue: 0.73, alpha: 1)
+    }
+
+    static let keycapActive = UIColor { traits in
+        traits.userInterfaceStyle == .dark
+            ? UIColor(red: 0.52, green: 0.535, blue: 0.55, alpha: 1)
+            : UIColor(red: 0.60, green: 0.62, blue: 0.65, alpha: 1)
+    }
+}
+
+/// A toolbar key's fill at rest, while pressed, and while active.
+struct KeyboardKeyFill {
+    let isKeycap: Bool
+    let resting: UIColor
+    let highlight: UIColor
+    let active: UIColor
+
+    static let plain = KeyboardKeyFill(
+        isKeycap: false, resting: .clear, highlight: KeyboardKeyColors.highlight, active: KeyboardKeyColors.active)
+    static let keycap = KeyboardKeyFill(
+        isKeycap: true, resting: KeyboardKeyColors.keycap, highlight: KeyboardKeyColors.keycapHighlight,
+        active: KeyboardKeyColors.keycapActive)
 }
 
 // MARK: - KeyboardButton
@@ -92,8 +152,7 @@ class KeyboardButton: UIControl {
     var sizes: KeyboardSizes
 
     private var autoRepeatTimer: Timer?
-    private let autoRepeatDelay: TimeInterval = 0.225  // macOS fastest: 225ms
-    private let autoRepeatInterval: TimeInterval = 0.1  // Repeat interval
+    private var autoRepeatTiming = KeyRepeatTiming(delay: 0.225, interval: 0.1)
     private var defersCurrentTouchUntilRelease = false
     private var sentKeyDuringCurrentTouch = false
     private var currentTouch: UITouch?
@@ -109,6 +168,40 @@ class KeyboardButton: UIControl {
 
     /// Dual-symbol keys deliberately allow a downward drag to select a symbol.
     var allowsDownwardTouchSelection: Bool { false }
+
+    var fill = KeyboardKeyFill.plain {
+        didSet { applyFill() }
+    }
+
+    /// Subclasses with an active state of their own override this.
+    func applyFill() {
+        backgroundColor = isHighlighted ? fill.highlight : fill.resting
+    }
+
+    /// The color the key's symbol or label takes; nil is the label color.
+    var glyphColor: UIColor? {
+        didSet { applyGlyphColor() }
+    }
+
+    var glyphInk: UIColor { glyphColor ?? .label }
+
+    /// Subclasses recolor what they draw.
+    func applyGlyphColor() {}
+
+    /// Keycaps sit apart; a touch in the gap goes to a neighboring key.
+    var hitOutset: CGFloat = 0
+
+    /// The key's bounds for every touch test, so a touch that hit-tests to
+    /// this key is never then rejected for being outside it.
+    var hitBounds: CGRect { bounds.insetBy(dx: -hitOutset, dy: 0) }
+
+    /// Set in a scrolling row: the key sends on release, and a scroll that
+    /// starts first takes the touch, so it sends nothing.
+    var yieldsToScrolling = false
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        hitBounds.contains(point)
+    }
 
     var canDispatchTouchAction: Bool {
         guard let window else { return false }
@@ -126,7 +219,7 @@ class KeyboardButton: UIControl {
             return false
         }
         currentTouchMode = interactionMode
-        if currentTouchMode == .spacedBottom && !bounds.contains(touch.location(in: self)) {
+        if currentTouchMode == .spacedBottom && !hitBounds.contains(touch.location(in: self)) {
             cancelTouchInteraction()
             return false
         }
@@ -149,10 +242,10 @@ class KeyboardButton: UIControl {
             let valid: Bool
             if allowsDownwardTouchSelection {
                 valid = abs(dx) <= 10 && dy >= -10
-                    && local.x >= bounds.minX && local.x <= bounds.maxX
-                    && local.y >= bounds.minY
+                    && local.x >= hitBounds.minX && local.x <= hitBounds.maxX
+                    && local.y >= hitBounds.minY
             } else {
-                valid = hypot(dx, dy) <= 10 && bounds.contains(local)
+                valid = hypot(dx, dy) <= 10 && hitBounds.contains(local)
             }
             guard valid else {
                 cancelTouchInteraction()
@@ -160,6 +253,12 @@ class KeyboardButton: UIControl {
             }
         }
         return true
+    }
+
+    /// A system edge gesture can hold back touch-up; a lifted finger is not a hold.
+    var touchHasLifted: Bool {
+        guard let phase = currentTouch?.phase else { return true }
+        return phase == .ended || phase == .cancelled
     }
 
     func finishTouchTracking() {
@@ -219,7 +318,7 @@ class KeyboardButton: UIControl {
         super.touchesBegan(touches, with: event)
         guard beginTouchInteraction(touches) else { return }
         SystemShiftReader.shared.noteTouchEvent(event)
-        defersCurrentTouchUntilRelease = currentTouchMode != .accessory
+        defersCurrentTouchUntilRelease = currentTouchMode != .accessory || yieldsToScrolling
         sentKeyDuringCurrentTouch = false
 
         if !defersCurrentTouchUntilRelease {
@@ -227,9 +326,10 @@ class KeyboardButton: UIControl {
         }
 
         // Start auto-repeat timer if enabled
-        if shouldAutoRepeat {
+        autoRepeatTiming = .toolbarKey
+        if shouldAutoRepeat, autoRepeatTiming.isEnabled {
             autoRepeatTimer?.invalidate()
-            autoRepeatTimer = Timer.scheduledTimer(withTimeInterval: autoRepeatDelay, repeats: false) { [weak self] _ in
+            autoRepeatTimer = Timer.scheduledTimer(withTimeInterval: autoRepeatTiming.delay, repeats: false) { [weak self] _ in
                 guard let self, self.validateTouchInteraction() else { return }
                 if self.defersCurrentTouchUntilRelease {
                     self.sendKey()
@@ -276,7 +376,7 @@ class KeyboardButton: UIControl {
     private func startAutoRepeat() {
         guard validateTouchInteraction() else { return }
         autoRepeatTimer?.invalidate()
-        autoRepeatTimer = Timer.scheduledTimer(withTimeInterval: autoRepeatInterval, repeats: true) { [weak self] _ in
+        autoRepeatTimer = Timer.scheduledTimer(withTimeInterval: autoRepeatTiming.interval, repeats: true) { [weak self] _ in
             guard let self, self.validateTouchInteraction() else { return }
             self.sendKey()
             self.playHaptic()
@@ -305,11 +405,7 @@ class KeyboardButton: UIControl {
 
     private func updateAppearance() {
         UIView.animate(withDuration: 0.1, delay: 0, options: .allowUserInteraction) {
-            if self.isHighlighted {
-                self.backgroundColor = KeyboardKeyColors.highlight
-            } else {
-                self.backgroundColor = .clear
-            }
+            self.backgroundColor = self.isHighlighted ? self.fill.highlight : self.fill.resting
         }
     }
 

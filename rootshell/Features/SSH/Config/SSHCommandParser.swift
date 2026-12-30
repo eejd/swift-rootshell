@@ -5,17 +5,15 @@
 //  Parses SSH command-line arguments into SSHConfig for internal SSH client integration
 //
 
+@preconcurrency import Citadel
+import NIOSSH
 import Foundation
 import os.log
 
 /// Parser for SSH command-line arguments
-/// Supports: -p (port), -l (user), -J (jump host), -i (identity), -A (agent forwarding),
-///           -L (local forward), -R (remote forward), -o (options),
-///           --path (Rootshell-specific remote exec wrapper)
 @MainActor
 struct SSHCommandParser {
     private nonisolated static let logger = Logger(subsystem: "com.rootshell", category: "SSHCommandParser")
-    private static let prependPATHFlag = "--path"
 
     /// Result of parsing an SSH command
     enum ParseResult {
@@ -27,6 +25,7 @@ struct SSHCommandParser {
         case error(String)
         /// User requested help (bare ssh, -h, or --help)
         case help
+        case output(String, stderr: Bool)
     }
 
     /// Partial config when password is needed
@@ -35,6 +34,7 @@ struct SSHCommandParser {
         var port: Int
         var username: String
         var jumpHost: SSHConfig.JumpHostConfig?
+        var extraJumpHosts: [SSHConfig.JumpHostConfig]? = nil
         var agentConfig: SSHAgentConfig
         var portForwardConfig: PortForwardConfig
         var cachedIP: String?
@@ -43,11 +43,15 @@ struct SSHCommandParser {
         var herdrAutoEnable: Bool = false
         var herdrAutoMode: HerdrAutoMode = .regular
         var zmxAutoEnable: Bool = false
+        var rexAutoEnable: Bool = false
+        var rexServerKind: RexServerKind?
+        var rexSessionJoinMode: RexSessionJoinMode?
         var remoteCommand: String?
         var remoteCommandPolicy: SSHConfig.RemoteCommandPolicy = .verbatim
         /// Per-profile multiplexer session name, carried through the password
         /// prompt round-trip. Not settable from the command line.
         var multiplexerSessionName: String?
+        var shellOptions = SSHConfig.ShellOptions()
 
         /// Convert to full SSHConfig with password
         func toSSHConfig(password: String) -> SSHConfig {
@@ -66,490 +70,231 @@ struct SSHCommandParser {
             config.herdrAutoEnable = herdrAutoEnable
             config.herdrAutoMode = herdrAutoMode
             config.zmxAutoEnable = zmxAutoEnable
+            config.rexAutoEnable = rexAutoEnable
+            config.rexServerKind = rexServerKind
+            config.rexSessionJoinMode = rexSessionJoinMode
             config.multiplexerSessionName = multiplexerSessionName
+            config.shellOptions = shellOptions
             config.remoteCommand = remoteCommand
+            config.extraJumpHosts = extraJumpHosts
             config.remoteCommandPolicy = remoteCommandPolicy
             return config
         }
     }
 
-    /// Parse an SSH command string into configuration
-    /// - Parameter command: Full command string (e.g., "ssh -p 2222 user@host")
-    /// - Returns: ParseResult with success, needsPassword, help, or error
-    static func parse(command: String) -> ParseResult {
-        let tokens = tokenize(command)
+    static var version: String { "\(TerminalIdentity.name) \(TerminalIdentity.version)\n" }
 
-        guard !tokens.isEmpty else {
-            return .error("Empty command")
-        }
+    static func parse(command: String, bootstrap: Bool = false) -> ParseResult {
+        let input = SSHCommandLine.tokenize(command)
+        guard !input.unterminatedQuote else { return .error("Unterminated quote or escape") }
+        return parse(argv: input.tokens.map(\.text), bootstrap: bootstrap)
+    }
 
-        // First token should be "ssh"
-        guard tokens[0].text.lowercased() == "ssh" else {
-            return .error("Not an ssh command")
-        }
-
-        // Check for help request: bare "ssh", "ssh -h", or "ssh --help"
-        if tokens.count == 1 {
-            return .help
-        }
-        if tokens.count == 2 && (tokens[1].text == "-h" || tokens[1].text == "--help") {
-            return .help
-        }
-
-        var port = 22
-        var username: String?
-        var host: String?
-        var identityFile: String?
-        var jumpHostString: String?
-        var agentForwarding = false
-        var agentAutoApprove = false
-        var sshOptions: [String: String] = [:]
-        var localForwards: [PortForwardConfig.PortForward] = []
-        var remoteForwards: [PortForwardConfig.PortForward] = []
-        var tmuxAutoEnable = false
-        var herdrAutoEnable = false
-        var herdrAutoMode: HerdrAutoMode = .regular
-        var zmxAutoEnable = false
-        var remoteCommand: String?
-        var remoteCommandPolicy: SSHConfig.RemoteCommandPolicy = .verbatim
-
-        var i = 1
-        while i < tokens.count {
-            let token = tokens[i].text
-
-            // Once we have a destination, all remaining tokens are the remote command
-            if host != nil {
-                remoteCommand = String(command[tokens[i].range.lowerBound...])
-                break
-            }
-
-            if token.hasPrefix("-") {
-                // Handle flags
-                switch token {
-                case "-L":
-                    // Local port forwarding: -L [bind_address:]port:host:hostport
-                    i += 1
-                    guard i < tokens.count else {
-                        return .error("Missing argument after -L")
-                    }
-                    guard let forward = PortForwardConfig.PortForward.parse(tokens[i].text, direction: .local) else {
-                        return .error("Invalid local forward specification: \(tokens[i].text)")
-                    }
-                    localForwards.append(forward)
-
-                case "-R":
-                    // Remote port forwarding: -R [bind_address:]port:host:hostport
-                    i += 1
-                    guard i < tokens.count else {
-                        return .error("Missing argument after -R")
-                    }
-                    guard let forward = PortForwardConfig.PortForward.parse(tokens[i].text, direction: .remote) else {
-                        return .error("Invalid remote forward specification: \(tokens[i].text)")
-                    }
-                    remoteForwards.append(forward)
-
-                case "-p":
-                    // Port
-                    i += 1
-                    guard i < tokens.count, let p = Int(tokens[i].text), p > 0, p <= 65535 else {
-                        return .error("Invalid port number")
-                    }
-                    port = p
-
-                case "-l":
-                    // Username
-                    i += 1
-                    guard i < tokens.count else {
-                        return .error("Missing username after -l")
-                    }
-                    username = tokens[i].text
-
-                case "-J":
-                    // Jump host
-                    i += 1
-                    guard i < tokens.count else {
-                        return .error("Missing jump host after -J")
-                    }
-                    jumpHostString = tokens[i].text
-
-                case "-i":
-                    // Identity file
-                    i += 1
-                    guard i < tokens.count else {
-                        return .error("Missing identity file after -i")
-                    }
-                    identityFile = tokens[i].text
-
-                case "-AA":
-                    // Agent forwarding with auto-approval
-                    agentForwarding = true
-                    agentAutoApprove = true
-
-                case "-A":
-                    // Agent forwarding
-                    agentForwarding = true
-
-                case "-o":
-                    // SSH option
-                    i += 1
-                    guard i < tokens.count else {
-                        return .error("Missing option after -o")
-                    }
-                    if let (key, value) = parseOption(tokens[i].text) {
-                        sshOptions[key] = value
-                    }
-
-                case "--tmux":
-                    // Enable tmux auto-start
-                    tmuxAutoEnable = true
-
-                case "--herdr":
-                    // Enable herdr auto-attach
-                    herdrAutoEnable = true
-
-                case "--herdr-control":
-                    // herdr control mode: shell stays, herdr drives tabs
-                    herdrAutoEnable = true
-                    herdrAutoMode = .control
-
-                case "--zmx":
-                    // Enable zmx auto-attach
-                    zmxAutoEnable = true
-
-                case Self.prependPATHFlag:
-                    // Rootshell-specific opt-in that preserves the old PATH wrapper
-                    // for shell-launched SSH exec requests.
-                    remoteCommandPolicy = .prependPATH
-
-                default:
-                    // Unknown flag - skip or combine short flags
-                    if token.hasPrefix("-") && token.count > 2 && !token.hasPrefix("--") {
-                        // Could be combined flags like -Ap
-                        for char in token.dropFirst() {
-                            if char == "A" {
-                                agentForwarding = true
-                                if token == "-AA" {
-                                    agentAutoApprove = true
-                                }
-                            }
-                            // Other single-char flags we might care about
-                        }
-                    }
-                    // Otherwise ignore unknown flags
+    static func parse(argv: [String], headless: Bool = false, bootstrap: Bool = false) -> ParseResult {
+        do {
+            let options = try SSHClientOptions.parse(argv, optionsAfterDestination: !bootstrap)
+            switch options.action {
+            case .help: return .help
+            case .version: return .output(version, stderr: true)
+            case .query(let name):
+                guard let result = query(name) else { return .error("Unsupported query \"\(name)\"") }
+                return .output(result + "\n", stderr: false)
+            case .dump:
+                return .output(options.configuration(defaultUser: UserPreferences.effectiveUsername) + "\n", stderr: false)
+            case .connect:
+                // Bootstrap clients have their own credential prompts and host
+                // verification callbacks. Never promise a policy they cannot enforce.
+                if bootstrap && (options.connection.batchMode == true || options.connection.strictHostKeyChecking) {
+                    return .error("BatchMode and StrictHostKeyChecking are unsupported for Mosh and TSSH")
                 }
-            } else {
-                // First positional argument - should be [user@]host[:port]
-                let parsed = parseDestination(token)
-                if let u = parsed.username {
-                    username = u
+                if headless && options.command?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false {
+                    return .error("A remote command is required. Use ssh user@host 'command'.")
                 }
-                host = parsed.host
-                if let p = parsed.port {
-                    port = p
-                }
+                return connection(options, headless: headless)
             }
-
-            i += 1
+        } catch let error as SSHCommandLine.UsageError {
+            return .error(error.message)
+        } catch {
+            return .error(error.localizedDescription)
         }
+    }
 
-        // Apply -o options that we recognize
-        if let optPort = sshOptions["Port"], let p = Int(optPort) {
-            port = p
-        }
-        if let optUser = sshOptions["User"] {
-            username = optUser
-        }
-        if let optJump = sshOptions["ProxyJump"] {
-            jumpHostString = optJump
-        }
-        if let optIdentity = sshOptions["IdentityFile"] {
-            identityFile = optIdentity
-        }
-
-        // Validate we have a host
-        guard let finalHost = host, !finalHost.isEmpty else {
-            return .error("Missing hostname")
-        }
-
-        // Default username to current user if not specified
-        let finalUsername = username ?? UserPreferences.effectiveUsername
-
-        logger.info("Parsed SSH: \(finalUsername)@\(finalHost):\(port), identity=\(identityFile ?? "none"), jump=\(jumpHostString ?? "none"), agent=\(agentForwarding), agentAutoApprove=\(agentAutoApprove)")
-
-        // Build jump host config if specified
-        var jumpHostConfig: SSHConfig.JumpHostConfig?
-        if let jumpStr = jumpHostString {
-            let jumpParsed = parseDestination(jumpStr)
-            let jumpUser = jumpParsed.username ?? finalUsername
-            guard let jumpHost = jumpParsed.host, !jumpHost.isEmpty else {
-                return .error("Invalid jump host")
+    // Only report capabilities of the embedded client. NIOSSH's built-ins
+    // are internal; the extra algorithms come from Citadel's .all settings.
+    private static func query(_ name: String) -> String? {
+        let algorithms = SSHAlgorithms.all
+        let aead = ["aes256-gcm@openssh.com", "aes128-gcm@openssh.com"]
+        var values: [String]
+        switch name.lowercased() {
+        case "help":
+            values = ["addressfamily", "cipher", "cipher-auth", "compression", "kex",
+                      "key", "key-cert", "key-plain", "key-sig", "mac", "protocol-version", "sig"]
+        case "key", "key-cert", "key-plain", "key-sig", "sig", "hostkeyalgorithms", "pubkeyacceptedalgorithms":
+            let builtin = ["ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"]
+            guard case .add(let extra) = algorithms.publicKeyAlgorihtms else { return nil }
+            let plain = builtin + extra.map { $0.0.publicKeyPrefix }
+            let certificates = builtin.map { $0 + "-cert-v01@openssh.com" } + extra.compactMap { $0.0.certifiedKeyPrefix }
+            let signatures = builtin + extra.map { $0.1.signaturePrefix }
+            switch name.lowercased() {
+            case "key": values = plain + certificates
+            case "key-cert": values = certificates
+            case "key-plain": values = plain
+            case "sig": values = signatures
+            default: values = signatures + certificates
             }
-            // For jump host auth, we'll try to find a matching key or fall back to password prompt
-            let jumpKeyID = findMatchingKey(for: jumpUser, host: jumpHost, identityHint: nil)
-
-            // Build fallback keys for jump host
-            let jumpFallbackIDs: [UUID]?
-            if let keyID = jumpKeyID {
-                jumpFallbackIDs = SSHKeyManager.shared.defaultKeyIDs.filter { $0 != keyID }
-            } else {
-                jumpFallbackIDs = nil
+        case "protocol-version": values = ["2"]
+        case "addressfamily": values = ["inet", "inet6", "any"]
+        case "compression": values = ["none"]
+        case "cipher-auth": values = aead
+        case "cipher", "ciphers", "mac", "macs":
+            guard case .add(let schemes) = algorithms.transportProtectionSchemes else { return nil }
+            values = name.lowercased().hasPrefix("mac") ? schemes.flatMap { $0.macNames } : aead + schemes.map { $0.cipherName }
+        case "kex", "kexalgorithms":
+            let kex = algorithms.preferredKeyExchangeAlgorithms ?? []
+            values = kex.flatMap { $0.keyExchangeAlgorithmNames.map(String.init) }
+            values += ["ecdh-sha2-nistp384", "ecdh-sha2-nistp256", "ecdh-sha2-nistp521",
+                       "curve25519-sha256", "curve25519-sha256@libssh.org"]
+            if case .add(let extra) = algorithms.keyExchangeAlgorithms {
+                values += extra.flatMap { $0.keyExchangeAlgorithmNames.map(String.init) }
             }
-
-            jumpHostConfig = SSHConfig.JumpHostConfig(
-                host: jumpHost,
-                port: jumpParsed.port ?? 22,
-                username: jumpUser,
-                authMethod: jumpKeyID != nil ? .key(jumpKeyID!) : .password(""),
-                fallbackKeyIDs: jumpFallbackIDs?.isEmpty == true ? nil : jumpFallbackIDs
-            )
+        default: return nil
         }
+        var seen = Set<String>()
+        return values.filter { seen.insert($0).inserted }.joined(separator: "\n")
+    }
 
-        // Build agent config
-        let agentConfig: SSHAgentConfig
-        if agentForwarding {
-            let approvalMode: SSHAgentConfig.ApprovalMode = agentAutoApprove ? .autoApprove : .sessionApprove
-            agentConfig = SSHAgentConfig.withAllKeys(mode: approvalMode)
-        } else {
-            agentConfig = .disabled
+    /// Shared SSH/SCP credential resolution. Build session settings once so
+    /// key, saved password and prompted password paths cannot diverge.
+    static func connection(_ options: SSHClientOptions, headless: Bool) -> ParseResult {
+        let settings = options.connection
+        let batch = headless || settings.batchMode == true
+        if headless {
+            guard settings.batchMode != false else { return .error("Noninteractive SSH requires batch mode") }
+            guard options.forwardAgent != true, options.forwards.isEmpty, !options.noSession,
+                  options.extensions.isSubset(of: ["--path"]), options.tty != "yes", options.tty != "force" else {
+                return .error("Noninteractive SSH does not support forwarding, shell wrappers or PTY allocation")
+            }
         }
-
-        // Build port forward config
-        let allForwards = localForwards + remoteForwards
-        let portForwardConfig = allForwards.isEmpty ? .none : PortForwardConfig(forwards: allForwards)
-
-        // Check connection history for cached IP
-        let historyEntry = findHistoryEntry(username: finalUsername, host: finalHost, port: port)
-        let cachedIP = historyEntry?.cachedIP
-
-        // Check if "none" authentication was explicitly requested (Tailscale/WireGuard)
-        if let preferredAuth = sshOptions["PreferredAuthentications"]?.lowercased(),
-           preferredAuth == "none" {
-            logger.info("Using 'none' authentication (PreferredAuthentications=none)")
-            var config = SSHConfig(
-                host: finalHost,
-                port: port,
-                username: finalUsername,
-                authMethod: .none,
-                cachedIP: cachedIP,
-                jumpHost: jumpHostConfig,
-                agentConfig: agentConfig,
-                portForwardConfig: portForwardConfig,
-                tmuxAutoEnable: tmuxAutoEnable
-            )
-            config.herdrAutoEnable = herdrAutoEnable
-            config.herdrAutoMode = herdrAutoMode
-            config.zmxAutoEnable = zmxAutoEnable
-            config.remoteCommand = remoteCommand
-            config.remoteCommandPolicy = remoteCommandPolicy
-            return .success(config)
+        if !headless && !options.noSession {
+            if options.nullStdin == true && (options.command == nil || ["yes", "force"].contains(options.tty ?? "")) {
+                return .error("Use -n with a remote command and no PTY")
+            }
+            if (options.tty == "no" || options.nullStdin == true) && options.forwardAgent == true {
+                return .error("Agent forwarding requires a PTY")
+            }
         }
-
-        // Try to find a matching key
-        var keyID: UUID?
-
-        // First try explicit identity file
-        if let identity = identityFile {
-            keyID = findKeyByIdentityPath(identity)
+        let host = settings.hostname ?? options.host
+        let user = settings.user ?? UserPreferences.effectiveUsername
+        let port = settings.port ?? 22
+        var chain: [SSHConfig.JumpHostConfig] = []
+        if let jump = settings.jump {
+            guard let hops = jumpHostChain(jump, defaultUsername: user, batch: batch) else {
+                return .error(batch ? "No noninteractive authentication available for jump host" : "Invalid jump host")
+            }
+            if !hops.isEmpty && (settings.addressFamily ?? "any") != "any" {
+                return .error("AddressFamily is only supported on direct connections")
+            }
+            chain = hops
         }
-
-        // If no explicit key, try to find from history
-        if keyID == nil {
-            keyID = findMatchingKey(for: finalUsername, host: finalHost, identityHint: identityFile)
+        if batch && options.forwardAgent == true {
+            return .error("Agent forwarding may require approval and is unavailable in batch mode")
         }
-
-        // If we found a key, return success
-        if let foundKeyID = keyID {
-            var config = SSHConfig(
-                host: finalHost,
-                port: port,
-                username: finalUsername,
-                keyID: foundKeyID,
-                cachedIP: cachedIP,
-                jumpHost: jumpHostConfig,
-                agentConfig: agentConfig,
-                portForwardConfig: portForwardConfig,
-                tmuxAutoEnable: tmuxAutoEnable
-            )
-            config.herdrAutoEnable = herdrAutoEnable
-            config.herdrAutoMode = herdrAutoMode
-            config.zmxAutoEnable = zmxAutoEnable
-            config.remoteCommand = remoteCommand
-            config.remoteCommandPolicy = remoteCommandPolicy
-            return .success(config)
-        }
-
-        // Check if we have a saved password for this connection
-        if SSHPasswordManager.shared.hasPassword(host: finalHost, port: port, username: finalUsername) {
-            logger.info("Found saved password for \(finalUsername)@\(finalHost):\(port)")
-            var config = SSHConfig(
-                host: finalHost,
-                port: port,
-                username: finalUsername,
-                authMethod: .savedPassword,
-                cachedIP: cachedIP,
-                jumpHost: jumpHostConfig,
-                agentConfig: agentConfig,
-                portForwardConfig: portForwardConfig,
-                tmuxAutoEnable: tmuxAutoEnable
-            )
-            config.herdrAutoEnable = herdrAutoEnable
-            config.herdrAutoMode = herdrAutoMode
-            config.zmxAutoEnable = zmxAutoEnable
-            config.remoteCommand = remoteCommand
-            config.remoteCommandPolicy = remoteCommandPolicy
-            return .success(config)
-        }
-
-        // Fall back to default keys if set and no saved password found
-        if let primaryKeyID = SSHKeyManager.shared.primaryDefaultKeyID {
-            // Build fallback keys list from remaining defaults
-            let allDefaults = SSHKeyManager.shared.defaultKeyIDs
-            let fallbackIDs = Array(allDefaults.dropFirst())
-
-            logger.info("Using default key for \(finalUsername)@\(finalHost): \(primaryKeyID) (+ \(fallbackIDs.count) fallbacks)")
-            var config = SSHConfig(
-                host: finalHost,
-                port: port,
-                username: finalUsername,
-                keyID: primaryKeyID,
-                fallbackKeyIDs: fallbackIDs.isEmpty ? nil : fallbackIDs,
-                cachedIP: cachedIP,
-                jumpHost: jumpHostConfig,
-                agentConfig: agentConfig,
-                portForwardConfig: portForwardConfig,
-                tmuxAutoEnable: tmuxAutoEnable
-            )
-            config.herdrAutoEnable = herdrAutoEnable
-            config.herdrAutoMode = herdrAutoMode
-            config.zmxAutoEnable = zmxAutoEnable
-            config.remoteCommand = remoteCommand
-            config.remoteCommandPolicy = remoteCommandPolicy
-            return .success(config)
-        }
-
-        // If jump host needs password, we need to prompt for that too
-        // For now, just prompt for target password
+        let agent: SSHAgentConfig = options.forwardAgent == true
+            ? .withAllKeys(mode: options.autoApprove ? .autoApprove : .sessionApprove) : .disabled
         let partial = PartialSSHConfig(
-            host: finalHost,
-            port: port,
-            username: finalUsername,
-            jumpHost: jumpHostConfig,
-            agentConfig: agentConfig,
-            portForwardConfig: portForwardConfig,
-            cachedIP: cachedIP,
-            tmuxAutoEnable: tmuxAutoEnable,
-            herdrAutoEnable: herdrAutoEnable,
-            herdrAutoMode: herdrAutoMode,
-            zmxAutoEnable: zmxAutoEnable,
-            remoteCommand: remoteCommand,
-            remoteCommandPolicy: remoteCommandPolicy
+            host: host, port: port, username: user, jumpHost: chain.first,
+            extraJumpHosts: chain.count > 1 ? Array(chain.dropFirst()) : nil,
+            agentConfig: agent, portForwardConfig: options.forwards.isEmpty ? .none : PortForwardConfig(forwards: options.forwards),
+            cachedIP: findHistoryEntry(username: user, host: host, port: port)?.cachedIP,
+            tmuxAutoEnable: options.extensions.contains("--tmux"),
+            herdrAutoEnable: !options.extensions.isDisjoint(with: ["--herdr", "--herdr-control"]),
+            herdrAutoMode: options.extensions.contains("--herdr-control") ? .control : .regular,
+            zmxAutoEnable: options.extensions.contains("--zmx"),
+            remoteCommand: options.command,
+            remoteCommandPolicy: options.extensions.contains("--path") ? .prependPATH : .verbatim,
+            shellOptions: .init(addressFamily: settings.addressFamily, batch: batch, strict: settings.strictHostKeyChecking,
+                                compressionRequested: settings.compression == true,
+                                quiet: options.quiet, verbosity: options.verbosity, noSession: options.noSession,
+                                nullStdin: options.nullStdin == true, noTTY: options.tty == "no")
         )
-
-        return .needsPassword(partial)
+        var config = partial.toSSHConfig(password: "")
+        if settings.preferredAuth == "none" {
+            config.authMethod = .none
+        } else if let identity = settings.identity {
+            guard let key = findKeyByIdentityPath(identity) else { return .error("No matching rootshell identity for -i") }
+            config.authMethod = .key(key)
+        } else if let key = findMatchingKey(for: user, host: host, batch: batch) {
+            config.authMethod = .key(key)
+        } else {
+            let saved = SSHPasswordManager.shared.findPassword(host: host, port: port, username: user)
+            guard let auth = defaultAuthentication(saved: saved, batch: batch, keys: defaultKeys(batch: batch)) else {
+                return batch ? .error("No noninteractive authentication available for batch mode") : .needsPassword(partial)
+            }
+            config.authMethod = auth.method
+            config.fallbackKeyIDs = auth.fallbacks
+        }
+        return .success(config)
     }
 
     // MARK: - Private Helpers
 
-    private struct Token {
-        let text: String
-        let range: Range<String.Index>
+    /// Destinations and batch jump hosts use the same credential priority
+    /// after history lookup. A password that needs approval must not hide a key.
+    static func defaultAuthentication(
+        saved: SSHSavedPassword?, batch: Bool, keys: @autoclosure () -> [UUID]
+    ) -> (method: SSHConfig.AuthMethod, fallbacks: [UUID]?)? {
+        if let saved, !batch || SSHPasswordManager.shared.canUseInBatch(saved) {
+            return (.savedPassword, nil)
+        }
+        let candidates = keys()
+        guard let primary = candidates.first else { return nil }
+        return (.key(primary), candidates.count > 1 ? Array(candidates.dropFirst()) : nil)
     }
 
-    /// Tokenize command string, respecting quotes and preserving source ranges.
-    private static func tokenize(_ command: String) -> [Token] {
-        var tokens: [Token] = []
-        var current = ""
-        var inQuote: Character?
-        var tokenStart: String.Index?
+    /// Filter implicit identities before choosing the primary. Explicit -i
+    /// identities are never substituted and are checked again by the loader.
+    private static func defaultKeys(batch: Bool) -> [UUID] {
+        let manager = SSHKeyManager.shared
+        guard batch else { return manager.defaultKeyIDs }
+        return manager.defaultKeyIDs.filter { id in
+            guard let key = manager.findKey(id: id) else { return false }
+            return !manager.mayRequireInteraction(key)
+        }
+    }
 
-        var index = command.startIndex
-        while index < command.endIndex {
-            let char = command[index]
-            if let quote = inQuote {
-                if char == quote {
-                    inQuote = nil
-                } else {
-                    current.append(char)
+    /// Builds one jump host per `-J` / `ProxyJump` hop; `none` yields an empty chain.
+    /// Interactive hops without a history key retain the normal password prompt.
+    static func jumpHostChain(_ raw: String, defaultUsername: String, batch: Bool = false) -> [SSHConfig.JumpHostConfig]? {
+        if raw.trimmingCharacters(in: .whitespaces).caseInsensitiveCompare("none") == .orderedSame { return [] }
+        guard let hops = ProxyJumpSpec.parseList(raw) else { return nil }
+        var chain: [SSHConfig.JumpHostConfig] = []
+        for hop in hops {
+            let user = hop.username ?? defaultUsername
+            let method: SSHConfig.AuthMethod
+            var fallbacks: [UUID]?
+            if let id = findMatchingKey(for: user, host: hop.host, batch: batch) {
+                method = .key(id)
+                let otherKeys = defaultKeys(batch: batch).filter { $0 != id }
+                if !otherKeys.isEmpty { fallbacks = otherKeys }
+            } else if batch {
+                let saved = SSHPasswordManager.shared.findPassword(host: hop.host, port: hop.portOrDefault, username: user)
+                guard let auth = defaultAuthentication(saved: saved, batch: true, keys: defaultKeys(batch: true)) else {
+                    return nil
                 }
-            } else if char == "\"" || char == "'" {
-                if tokenStart == nil {
-                    tokenStart = index
-                }
-                inQuote = char
-            } else if char.isWhitespace {
-                if let start = tokenStart {
-                    tokens.append(Token(text: current, range: start..<index))
-                    current = ""
-                    tokenStart = nil
-                }
+                method = auth.method
+                fallbacks = auth.fallbacks
             } else {
-                if tokenStart == nil {
-                    tokenStart = index
-                }
-                current.append(char)
+                method = .password("")
             }
-
-            index = command.index(after: index)
+            chain.append(.init(host: hop.host, port: hop.portOrDefault, username: user,
+                               authMethod: method, fallbackKeyIDs: fallbacks))
         }
-
-        if let tokenStart {
-            tokens.append(Token(text: current, range: tokenStart..<command.endIndex))
-        }
-
-        return tokens
-    }
-
-    /// Parse -o option string (key=value or key value)
-    private static func parseOption(_ option: String) -> (String, String)? {
-        if let eqIndex = option.firstIndex(of: "=") {
-            let key = String(option[..<eqIndex])
-            let value = String(option[option.index(after: eqIndex)...])
-            return (key, value)
-        }
-        return nil
-    }
-
-    /// Parse [user@]host[:port] destination string
-    private static func parseDestination(_ dest: String) -> (username: String?, host: String?, port: Int?) {
-        var remaining = dest
-        var username: String?
-        var port: Int?
-
-        // Extract user@ prefix (split on LAST @ so usernames containing @ — e.g.
-        // Active-Directory-style user@domain — survive host separation)
-        if let atIndex = remaining.lastIndex(of: "@") {
-            username = String(remaining[..<atIndex])
-            remaining = String(remaining[remaining.index(after: atIndex)...])
-        }
-
-        // Extract :port suffix (but be careful with IPv6 [host]:port)
-        if remaining.hasPrefix("[") {
-            // IPv6 format: [host]:port
-            if let closeIndex = remaining.firstIndex(of: "]") {
-                let afterClose = remaining.index(after: closeIndex)
-                if afterClose < remaining.endIndex && remaining[afterClose] == ":" {
-                    let portStr = String(remaining[remaining.index(after: afterClose)...])
-                    port = Int(portStr)
-                    remaining = String(remaining[remaining.index(after: remaining.startIndex)..<closeIndex])
-                } else {
-                    remaining = String(remaining[remaining.index(after: remaining.startIndex)..<closeIndex])
-                }
-            }
-        } else if let colonIndex = remaining.lastIndex(of: ":") {
-            // Regular host:port - but only if what follows looks like a port number
-            let portStr = String(remaining[remaining.index(after: colonIndex)...])
-            if let p = Int(portStr), p > 0, p <= 65535 {
-                port = p
-                remaining = String(remaining[..<colonIndex])
-            }
-        }
-
-        return (username, remaining.isEmpty ? nil : remaining, port)
+        return chain
     }
 
     /// Find an SSH key by identity file path
     /// Matches the filename against key names in the key manager
-    static func findKeyByIdentityPath(_ path: String) -> UUID? {
+    static func findKeyByIdentityPath(_ path: String, exactOnly: Bool = false) -> UUID? {
         // Extract filename from path
         let filename = (path as NSString).lastPathComponent
         // Remove common extensions
@@ -564,6 +309,8 @@ struct SSHCommandParser {
             logger.info("Found exact key match for identity '\(baseName)': \(key.name)")
             return key.id
         }
+
+        guard !exactOnly else { return nil }
 
         // Try prefix match
         if let key = keys.first(where: { $0.name.lowercased().hasPrefix(baseName.lowercased()) }) {
@@ -582,7 +329,7 @@ struct SSHCommandParser {
     }
 
     /// Find a matching key from connection history or default key
-    private static func findMatchingKey(for username: String, host: String, identityHint: String?) -> UUID? {
+    private static func findMatchingKey(for username: String, host: String, batch: Bool) -> UUID? {
         let historyManager = SSHConnectionHistoryManager.shared
         let keyManager = SSHKeyManager.shared
 
@@ -592,9 +339,10 @@ struct SSHCommandParser {
                entry.username.lowercased() == username.lowercased() {
                 if case .key(let keyID, let fingerprint) = entry.authType {
                     // Verify key still exists (use resolveKey for cross-device support)
-                    if keyManager.resolveKey(id: keyID, fingerprint: fingerprint) != nil {
+                    if let key = keyManager.resolveKey(id: keyID, fingerprint: fingerprint),
+                       !batch || !keyManager.mayRequireInteraction(key) {
                         logger.info("Found key from history for \(username)@\(host): \(keyID)")
-                        return keyID
+                        return key.id
                     }
                 }
             }

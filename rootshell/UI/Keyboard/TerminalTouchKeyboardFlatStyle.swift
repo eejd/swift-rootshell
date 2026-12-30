@@ -4,6 +4,11 @@ import UIKit
 final class TerminalTouchFlatKeycap: TerminalTouchKeycap {
     private let lockIndicator = UIView()
     private let toolbarKey: Bool
+    /// The toolbar plate can be themed even when the keys use system colors.
+    /// A nil surface lets the contrast calculation account for clear glass.
+    var toolbarSurface: UIColor? = TerminalTouchKeyboardAppearance.toolbar {
+        didSet { if toolbarSurface != oldValue { updateColor() } }
+    }
     override var palette: TerminalTouchKeyboardPalette? { didSet { updateColor() } }
     override var locked: Bool { didSet { lockIndicator.isHidden = !locked } }
     override var pressed: Bool { didSet { updateColor() } }
@@ -35,6 +40,11 @@ final class TerminalTouchFlatKeycap: TerminalTouchKeycap {
         lockIndicator.isHidden = true
         plate.addSubview(lockIndicator)
         setSymbol(key.symbol)
+        if key.glyphColor != nil {
+            registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: TerminalTouchFlatKeycap, _: UITraitCollection) in
+                self.updateColor()
+            }
+        }
         updateColor()
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -51,10 +61,12 @@ final class TerminalTouchFlatKeycap: TerminalTouchKeycap {
             let preferred: CGFloat = key.title.count <= 4 ? 17 : 13
             let size = max(10, (preferred * iconSize.height / 23).rounded())
             if label.font.pointSize != size { label.font = .systemFont(ofSize: size, weight: .medium) }
+        } else if key.title.count == 1 {
+            let size = 25 * legendScale, weight = legendWeight(.regular)
+            if label.font.pointSize != size { label.font = .systemFont(ofSize: size, weight: weight) }
         }
     }
     override func updateColor() {
-        let character: Bool = { if case .text = key.action { return true }; return false }()
         let selected = self.selected, pressed = self.pressed, toolbarKey = self.toolbarKey
         // A keyboard can acquire its final appearance after attachment. Do not
         // mix a light-only background with a dynamically changing .label color.
@@ -63,27 +75,25 @@ final class TerminalTouchFlatKeycap: TerminalTouchKeycap {
                 return pressed ? UIColor.label.resolvedColor(with: traits).withAlphaComponent(0.12) : .clear
             }
             let colors = TerminalTouchKeyboardModel.keyColors(dark: traits.userInterfaceStyle == .dark,
-                character: character, pressed: pressed, selected: selected)
+                pressed: pressed, selected: selected)
             if traits.userInterfaceStyle == .dark, !selected {
                 return UIColor(red: colors.background, green: colors.background, blue: colors.background + 4 / 255, alpha: 1)
             }
             return UIColor(white: colors.background, alpha: 1)
         }
-        let ink = UIColor { traits in
+        var ink = UIColor { traits in
             let colors = TerminalTouchKeyboardModel.keyColors(dark: traits.userInterfaceStyle == .dark,
-                character: character, pressed: pressed, selected: selected)
+                pressed: pressed, selected: selected)
             return UIColor(white: colors.ink, alpha: 1)
         }
+        if let palette {
+            ink = selected ? palette.key : (toolbarKey ? palette.toolbarInk : (pressed ? palette.pressedInk : palette.ink))
+            plate.backgroundColor = selected ? palette.ink : (toolbarKey ? (pressed ? palette.toolbarInk.withAlphaComponent(0.12) : .clear) : (pressed ? palette.pressedKey : palette.key))
+        }
+        ink = legendInk(ink, selected: selected, on: toolbarSurface)
         label.textColor = ink
         icon.tintColor = ink
         lockIndicator.backgroundColor = ink
-        if let palette {
-            let themedInk = selected ? palette.key : (toolbarKey ? palette.toolbarInk : (pressed ? palette.pressedInk : palette.ink))
-            plate.backgroundColor = selected ? palette.ink : (toolbarKey ? (pressed ? palette.toolbarInk.withAlphaComponent(0.12) : .clear) : (pressed ? palette.pressedKey : palette.key))
-            label.textColor = themedInk
-            icon.tintColor = themedInk
-            lockIndicator.backgroundColor = themedInk
-        }
         plate.layer.shadowOpacity = toolbarKey || traitCollection.userInterfaceStyle == .dark ? 0 : 0.12
         plate.layer.borderWidth = UIAccessibility.isDarkerSystemColorsEnabled && (!toolbarKey || selected) ? 1 : 0
         plate.layer.borderColor = UIColor.label.cgColor
@@ -106,7 +116,6 @@ final class TerminalTouchFlatKeyPreview: TerminalTouchKeyPreview {
         layer.cornerRadius = 10
         clipsToBounds = true
         label.textAlignment = .center
-        label.font = .systemFont(ofSize: 32)
         addSubview(label)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -184,13 +193,21 @@ final class TerminalTouchFlatDrawerButton: TerminalTouchDrawerButton {
         let key = keycap.key
         let subtitle = self.subtitle
         let palette = keycap.palette
-        // Recreate the base style too: following a theme uses a filled button,
-        // while system colors use UIKit's tinted treatment.
-        var config = palette == nil ? UIButton.Configuration.tinted() : UIButton.Configuration.filled()
+        var config = UIButton.Configuration.filled()
         config.title = key.title
         config.subtitle = subtitle
-        config.baseForegroundColor = palette?.ink ?? .label
-        config.baseBackgroundColor = palette?.key ?? .secondaryLabel
+        if let palette {
+            config.baseForegroundColor = palette.ink
+            config.baseBackgroundColor = palette.key
+        } else {
+            // Solid in the system keyboard's key colors, like the main keys.
+            func systemKey(_ traits: UITraitCollection) -> (background: Double, ink: Double) {
+                TerminalTouchKeyboardModel.keyColors(dark: traits.userInterfaceStyle == .dark,
+                                                     pressed: false, selected: false)
+            }
+            config.baseBackgroundColor = UIColor { UIColor(white: systemKey($0).background, alpha: 1) }
+            config.baseForegroundColor = UIColor { UIColor(white: systemKey($0).ink, alpha: 1) }
+        }
         config.cornerStyle = .medium
         config.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 3, bottom: 2, trailing: 3)
         config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { input in

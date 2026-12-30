@@ -11,6 +11,7 @@ import SwiftUI
 struct ReconnectionOverlayView: View {
     let state: Ghostty.TerminalView.RestorationState
     let connectionConfig: ConnectionConfig
+    var bottomClearance: CGFloat = 0
     let onReconnect: () -> Void
     let onEnterPassword: (String) -> Void
     let onClose: () -> Void
@@ -19,6 +20,7 @@ struct ReconnectionOverlayView: View {
         ReconnectPromptCard(
             title: stateTitle,
             subtitle: connectionConfig.displayName,
+            bottomClearance: bottomClearance,
             icon: { stateIcon },
             content: { stateContent }
         )
@@ -35,11 +37,10 @@ struct ReconnectionOverlayView: View {
         case .connectingFromRestore:
             ProgressView()
                 .scaleEffect(1.5)
-        case .needsPassword:
+        case .needsPassword, .needsAuthentication:
             Image(systemName: "key.fill")
-                .font(.system(size: 48))
-                .foregroundColor(.orange)
-                .symbolEffect(.wiggle, isActive: true)
+                .font(.system(size: 32))
+                .themedForeground(.orange, minimum: 3)
         case .failed:
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 48))
@@ -58,6 +59,8 @@ struct ReconnectionOverlayView: View {
             return String(localized: "Reconnecting...", comment: "Reconnection overlay: in progress")
         case .needsPassword:
             return String(localized: "Password Required", comment: "Reconnection overlay: needs auth")
+        case .needsAuthentication:
+            return SSHConnectionFailure.authentication.title
         case .failed:
             return String(localized: "Reconnection Failed", comment: "Reconnection overlay: failed")
         case .none:
@@ -73,7 +76,7 @@ struct ReconnectionOverlayView: View {
                 Button(action: onReconnect) {
                     Label("Reconnect", systemImage: "arrow.clockwise")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.readableProminent)
 
                 Button(role: .destructive, action: onClose) {
                     Label("Close Tab", systemImage: "xmark")
@@ -88,15 +91,25 @@ struct ReconnectionOverlayView: View {
 
         case .needsPassword(let config):
             ReconnectPasswordSection(
-                prompt: passwordPrompt(for: config),
-                onSubmit: { password, _ in onEnterPassword(password) }
+                prompt: jumpHostPrompt(for: config),
+                onSubmit: { password, _ in onEnterPassword(password) },
+                onClose: onClose
             )
+            // The next hop's prompt starts with an empty field.
+            .id(config)
+
+        case .needsAuthentication:
+            Button(action: onReconnect) {
+                Label("Edit & Retry", systemImage: "pencil")
+            }
+            .buttonStyle(.readableProminent)
+            Button("Close Pane", role: .destructive, action: onClose)
 
         case .failed(let errorMessage):
             VStack(spacing: 16) {
                 Text(errorMessage)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
+                    .font(.subheadline)
+                    .themedDetail()
                     .multilineTextAlignment(.center)
                     .frame(maxWidth: 280)
 
@@ -118,16 +131,13 @@ struct ReconnectionOverlayView: View {
         }
     }
 
-    private func passwordPrompt(for config: SSHConfig) -> String {
-        // Check if it's jump host or target that needs password
-        if let jump = config.jumpHost,
-           case .password(let pwd) = jump.authMethod,
-           pwd.isEmpty {
+    /// Nil when the target itself needs the password: the subtitle names it.
+    private func jumpHostPrompt(for config: SSHConfig) -> String? {
+        if let jump = config.jumpChain.first(where: { if case .password(let pwd) = $0.authMethod { return pwd.isEmpty }; return false }) {
             let userHost = "\(jump.username)@\(jump.host)"
             return String(localized: "Enter password for jump host \(userHost)", comment: "Password prompt for jump host reconnection")
         }
-        let userHost = "\(config.username)@\(config.host)"
-        return String(localized: "Enter password for \(userHost)", comment: "Password prompt for reconnection")
+        return nil
     }
 }
 
@@ -179,4 +189,49 @@ extension View {
         onEnterPassword: { _ in },
         onClose: {}
     )
+}
+
+enum SSHRetryAction {
+    case retry, edit
+}
+
+/// Initial SSH failures can be corrected without leaving the failed pane.
+struct SSHFailureOverlay: View {
+    let failure: SSHConnectionFailure
+    let config: SSHConfig
+    var bottomClearance: CGFloat = 0
+    let onRetry: (SSHRetryAction) -> Void
+    let onClose: () -> Void
+
+    private var endpoint: String {
+        let host = config.host.contains(":") ? "[\(config.host)]" : config.host
+        return "\(config.username)@\(host):\(config.port)"
+    }
+
+    var body: some View {
+        ReconnectPromptCard(title: failure.title, subtitle: endpoint, bottomClearance: bottomClearance) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.largeTitle)
+                .foregroundStyle(.orange)
+        } content: {
+            VStack(spacing: 16) {
+                Text(failure.guidance)
+                    .font(.subheadline)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 300)
+                HStack(spacing: 12) {
+                    Button { onRetry(.retry) } label: {
+                        Label("Retry", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    Button { onRetry(.edit) } label: {
+                        Label("Edit & Retry", systemImage: "pencil")
+                    }
+                    .buttonStyle(.readableProminent)
+                }
+                Button("Close Pane", role: .destructive, action: onClose)
+            }
+        }
+    }
 }

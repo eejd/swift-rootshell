@@ -34,6 +34,8 @@ struct FileManagerView: View {
     let onClose: () -> Void
     /// Switches between presentations; nil where only one presentation exists.
     let onSwitchPresentation: ((PanelPresentation) -> Void)?
+    /// A side rail carries the touch actions: the window's rail, or the sheet's own.
+    var actionsInRail = false
 
     @State private var highlightsShortcutsTip = false
     @Environment(\.sheetThemeColors) private var sheetThemeColors
@@ -45,22 +47,53 @@ struct FileManagerView: View {
         GeometryReader { geometry in
             let dual = geometry.size.width >= Self.dualPaneMinWidth
             let paneWidth = dual ? geometry.size.width / 2 : geometry.size.width
+            let chrome = self.chrome
+            let editor = manager.focusedEditor
             VStack(spacing: 0) {
-                header
-                Divider()
-                if dual {
-                    HStack(spacing: 0) {
-                        paneView(.left, width: paneWidth)
-                        Divider()
-                        paneView(.right, width: paneWidth)
-                    }
-                } else {
-                    paneSwitcher
+                if chrome == .pointer {
+                    header(dual: dual || editor != nil)
                     Divider()
-                    paneView(manager.activeSide, width: paneWidth)
+                } else if editor != nil ? chrome == .touch : !(dual && chrome == .rail) {
+                    // The rail holds every header action; one pane still needs its switcher.
+                    touchHeader(dual: dual || editor != nil, chrome: chrome)
+                    Divider()
                 }
-                TransferQueueView(manager: manager)
-                hintBar
+                if !manager.editors.isEmpty {
+                    RemoteFileEditorTabStrip(manager: manager, touchSized: chrome != .pointer)
+                    Divider()
+                }
+                ZStack {
+                    // Every open file stays mounted, so its undo history and scroll
+                    // survive switching tabs or visiting the file list.
+                    ForEach(manager.editors) { document in
+                        let shown = document.id == editor?.id
+                        editorView(document, chrome: chrome, isActive: shown)
+                            .opacity(shown ? 1 : 0)
+                            .allowsHitTesting(shown)
+                            .accessibilityHidden(!shown)
+                    }
+                    if editor == nil {
+                        VStack(spacing: 0) {
+                            if dual {
+                                HStack(spacing: 0) {
+                                    paneView(.left, width: paneWidth, chrome: chrome, dual: true)
+                                    Divider()
+                                    paneView(.right, width: paneWidth, chrome: chrome, dual: true)
+                                }
+                            } else {
+                                paneView(manager.activeSide, width: paneWidth, chrome: chrome, dual: false)
+                            }
+                            ActiveEditsBarView(manager: manager)
+                            TransferQueueView(manager: manager)
+                            if chrome == .touch && !dual {
+                                Divider()
+                                FileManagerTouchBar(manager: manager)
+                            } else if chrome == .pointer || KeyboardTracker.shared.isHardwareKeyboard {
+                                hintBar
+                            }
+                        }
+                    }
+                }
             }
         }
         // The sidebar paints its own themed fill; the iPhone sheet needs one here.
@@ -68,8 +101,7 @@ struct FileManagerView: View {
         .sheet(item: sheetBinding) { sheet in sheetContent(sheet).themedSubSheet(sheetThemeColors) }
         .confirmationDialog(deleteTitle, isPresented: deleteBinding, titleVisibility: .visible) {
             Button(String(localized: "Delete", comment: "File manager: confirm delete"), role: .destructive) {
-                if case .confirmDelete(let entries) = manager.sheet { manager.delete(entries) }
-                manager.sheet = nil
+                manager.confirmDelete()
             }
             .keyboardShortcut(.defaultAction)
             Button(String(localized: "Cancel", comment: "Cancel button"), role: .cancel) { manager.sheet = nil }
@@ -88,6 +120,35 @@ struct FileManagerView: View {
                     TransferConflictSheet(question: question)
                         .themedSubSheet(sheetThemeColors)
                 }
+            Color.clear
+                .sheet(item: externalExportBinding) { request in
+                    ExternalEditExportPicker(
+                        stagedURL: request.stagedURL,
+                        onPicked: { url in manager.completeExternalExport(request, destinationURL: url) },
+                        onCancel: { manager.cancelExternalExport(request) }
+                    )
+                }
+            Color.clear
+                .sheet(item: activityShareBinding) { request in
+                    ExternalFileActivitySheet(urls: request.urls)
+                }
+            #if targetEnvironment(macCatalyst)
+            Color.clear
+                .sheet(item: externalAppPickerBinding) { request in
+                    ExternalAppPickerSheet(
+                        onPicked: { appURL in
+                            manager.externalAppPickerRequest = nil
+                            switch request {
+                            case .openFile(let entry, let endpoint):
+                                manager.editExternally(entry, on: endpoint, appURL: appURL)
+                            case .setDefault:
+                                ExternalEditorBridge.setPreferredEditorApp(appURL)
+                            }
+                        },
+                        onCancel: { manager.externalAppPickerRequest = nil }
+                    )
+                }
+            #endif
         }
         .hostKeyPromptAlerts(manager.prompts.hostKey)
         .quickLookPreview(previewBinding)
@@ -97,34 +158,103 @@ struct FileManagerView: View {
             Text(manager.errorMessage ?? "")
         }
         .onAppear(perform: appeared)
+        .onChange(of: chrome == .pointer, initial: true) { _, pointer in
+            // The keyboard layout has no Done; a held Select mode would eat every click.
+            guard pointer else { return }
+            manager.left.isSelecting = false
+            manager.right.isSelecting = false
+        }
+        .onChange(of: FileTransferCenter.shared.jobs.isEmpty) { _, isEmpty in
+            // The queue is gone from view; the arrows go back to the files.
+            if isEmpty { manager.queueFocused = false }
+        }
         .onChange(of: manager.sheet == nil) { _, dismissed in
             // Hand the keyboard back to the list after any sheet closes.
             if dismissed { manager.requestFocus() }
         }
     }
 
-    private func paneView(_ side: FilePaneModel.Side, width: CGFloat) -> some View {
+    private var hasPresentedSheet: Bool {
+        #if targetEnvironment(macCatalyst)
+        if manager.externalAppPickerRequest != nil { return true }
+        #endif
+        return manager.sheet != nil
+            || manager.externalExportRequest != nil
+            || manager.activityShareRequest != nil
+    }
+
+    /// Not the delete confirmation: a popover, answered through the filter field.
+    private var isCoveredBySheet: Bool {
+        (hasPresentedSheet && !manager.isConfirmingDelete)
+            || manager.prompts.current != nil
+            || FileTransferCenter.shared.pendingConflict != nil
+    }
+
+    private var chrome: FileManagerChrome {
+        if actionsInRail { return .rail }
+        return FileManagerInput.usesPointerSemantics ? .pointer : .touch
+    }
+
+    private func paneView(_ side: FilePaneModel.Side, width: CGFloat, chrome: FileManagerChrome, dual: Bool) -> some View {
         FilePaneView(
             pane: manager.pane(side),
             manager: manager,
             isActive: manager.activeSide == side,
-            canFocus: canFocus && manager.sheet == nil,
+            canFocus: canFocus && !hasPresentedSheet,
+            isCovered: isCoveredBySheet,
             columns: width >= Self.detailedColumnsMinPaneWidth ? .detailed : .compact,
             otherPaneName: manager.pane(side.other).endpoint.displayName,
+            chrome: chrome,
+            // A single pane names its location in the switcher above it.
+            showsEndpoint: dual,
+            // Side by side, each pane carries its own bar so it is clear which one it moves.
+            showsTouchBar: dual && chrome == .touch,
             onClose: onClose
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .contentShape(Rectangle())
-        .simultaneousGesture(TapGesture().onEnded { manager.activeSide = side })
+        .simultaneousGesture(TapGesture().onEnded {
+            manager.activeSide = side
+            manager.queueFocused = false
+        })
+    }
+
+    // MARK: - Editor
+
+    private func editorView(_ document: RemoteFileEditorDocument, chrome: FileManagerChrome, isActive: Bool) -> some View {
+        RemoteFileEditorView(
+            document: document,
+            manager: manager,
+            zoom: editorZoom,
+            focusRequestID: isActive && canFocus && !hasPresentedSheet ? manager.focusRequestID : 0,
+            isActive: isActive,
+            touchSized: chrome != .pointer,
+            actionsInRail: chrome == .rail
+        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Full size and back for the editor; the sheet has nowhere else to go.
+    private var editorZoom: RemoteFileEditorView.Zoom? {
+        guard let onSwitchPresentation, let current = style.presentation else { return nil }
+        let zoomed = current == .full
+        return RemoteFileEditorView.Zoom(isZoomed: zoomed) {
+            onSwitchPresentation(manager.zoomTarget(from: current))
+        }
     }
 
     // MARK: - Header
 
-    private var header: some View {
+    /// One pane's switcher doubles as the title row, as on touch.
+    private func header(dual: Bool) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: "folder.badge.gearshape").foregroundStyle(Color.accentColor)
-            Text("Files").font(.headline)
-            Spacer()
+            if dual {
+                Image(systemName: "folder.badge.gearshape").themedForeground(Color.accentColor)
+                Text("Files").font(.headline)
+                Spacer()
+            } else {
+                paneSwitcher(height: 28)
+            }
             if let onSwitchPresentation, let current = style.presentation {
                 PanelPresentationMenu(current: current, onSwitch: onSwitchPresentation)
                     .equatable()
@@ -132,7 +262,7 @@ struct FileManagerView: View {
             FileManagerMoreMenu(manager: manager)
                 .equatable()
             Button(action: onClose) {
-                Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(.secondary)
+                Image(systemName: "xmark.circle.fill").font(.title3).themedDetail()
             }
             .help(String(localized: "Close (esc)", comment: "File manager close button tooltip"))
             .accessibilityLabel(String(localized: "Close File Manager", comment: "File manager close button"))
@@ -142,33 +272,83 @@ struct FileManagerView: View {
         .padding(.vertical, 8)
     }
 
-    // MARK: - Single-pane switcher
+    /// Touch: one pane's switcher doubles as the title row. Buttons get 44pt hit areas.
+    private func touchHeader(dual: Bool, chrome: FileManagerChrome) -> some View {
+        HStack(spacing: 2) {
+            if dual {
+                Image(systemName: "folder.badge.gearshape").themedForeground(Color.accentColor)
+                    .padding(.trailing, 6)
+                Text("Files").font(.headline)
+                Spacer(minLength: 4)
+            } else {
+                paneSwitcher(height: 34)
+                    .padding(.vertical, 5)
+            }
+            if chrome == .touch {
+                if let onSwitchPresentation, let current = style.presentation {
+                    PanelPresentationMenu(current: current, onSwitch: onSwitchPresentation, touchSized: true)
+                        .equatable()
+                }
+                FileManagerMoreMenu(manager: manager, touchSized: true)
+                    .equatable()
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill").font(.title3).themedDetail()
+                        .panelTouchTarget()
+                }
+                .accessibilityLabel(String(localized: "Close File Manager", comment: "File manager close button"))
+            }
+        }
+        .buttonStyle(.borderless)
+        .padding(.leading, dual ? 14 : 10)
+        .padding(.trailing, chrome == .touch ? 4 : 10)
+        .padding(.vertical, chrome == .touch ? 0 : 2)
+    }
 
-    private var paneSwitcher: some View {
+    /// Tapping the other pane switches to it; tapping the current one picks its location.
+    private func paneSwitcher(height: CGFloat) -> some View {
         HStack(spacing: 6) {
             ForEach(FilePaneModel.Side.allCases, id: \.self) { side in
                 let pane = manager.pane(side)
+                let isActive = manager.activeSide == side
                 Button {
-                    manager.activeSide = side
-                    manager.requestFocus()
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(side == .left ? "A" : "B").font(.caption2.weight(.bold)).foregroundStyle(.secondary)
-                        Text(pane.endpoint.displayName).lineLimit(1)
-                        if pane.isBusy { ProgressView().controlSize(.mini) }
+                    if isActive {
+                        manager.sheet = .connect(side)
+                    } else {
+                        manager.activeSide = side
+                        manager.requestFocus()
                     }
-                    .font(.callout)
+                } label: {
+                    HStack(spacing: 5) {
+                        if let domain = pane.endpoint.faviconDomain {
+                            FaviconIcon(domain: domain, fallbackSymbol: pane.endpoint.symbol, size: 14, tint: nil)
+                        } else {
+                            Image(systemName: pane.endpoint.symbol)
+                                .font(.footnote)
+                                .themedForeground(isActive ? Color.accentColor : .secondary)
+                        }
+                        Text(pane.endpoint.displayName).lineLimit(1).truncationMode(.middle)
+                        if pane.isBusy { ProgressView().controlSize(.mini) }
+                        if isActive {
+                            Image(systemName: "chevron.down").font(.caption2.weight(.semibold)).themedDetail()
+                        }
+                    }
+                    .font(.callout.weight(isActive ? .semibold : .regular))
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .frame(maxWidth: .infinity)
-                    .background(manager.activeSide == side ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05),
-                                in: RoundedRectangle(cornerRadius: 7))
+                    .frame(maxWidth: .infinity, minHeight: height)
+                    .themedSurface(isActive ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                    .background(isActive ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05),
+                                in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(isActive ? FileManagerShortcut.shortcut(for: .connect).helpText : FileManagerShortcut.shortcut(for: .switchPane).helpText)
+                .accessibilityLabel(pane.endpoint.displayName)
+                .accessibilityHint(isActive
+                    ? String(localized: "Chooses this pane's location", comment: "File manager pane switcher hint")
+                    : String(localized: "Shows this pane", comment: "File manager pane switcher hint"))
+                .accessibilityAddTraits(isActive ? .isSelected : [])
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
         .accessibilityElement(children: .contain)
         .accessibilityLabel(String(localized: "Panes", comment: "File manager pane switcher"))
     }
@@ -185,17 +365,19 @@ struct FileManagerView: View {
             let all = FileManagerShortcut.shortcut(for: .showShortcuts)
             ViewThatFits(in: .horizontal) {
                 hintRow(hints, all: all, count: hints.count)
+                hintRow(hints, all: all, count: 5)
                 hintRow(hints, all: all, count: 3)
                 hintRow(hints, all: all, count: 1)
                 hintRow(hints, all: all, count: 0)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
+            .themedSurface(.primary.opacity(0.03))
             .background(.primary.opacity(0.03))
         } else {
             Text(String(localized: "Long-press for actions · Select to pick several", comment: "File manager touch hint"))
                 .font(.caption2)
-                .foregroundStyle(.tertiary)
+                .themedDetail(tertiary: true)
                 .padding(.vertical, 6)
                 .frame(maxWidth: .infinity)
         }
@@ -204,11 +386,11 @@ struct FileManagerView: View {
     private func hintRow(_ hints: [FileManagerShortcut], all: FileManagerShortcut, count: Int) -> some View {
         HStack(spacing: 14) {
             ForEach(Array(hints.prefix(count).enumerated()), id: \.offset) { _, hint in
-                KeyHintBadge(key: hint.glyph, label: hint.title, compact: true)
+                KeyHintBadge(key: hint.hintGlyph, label: hint.title, compact: true, labelStyle: .secondary)
             }
             Spacer(minLength: 0)
             Button { manager.sheet = .shortcuts } label: {
-                KeyHintBadge(key: all.glyph, label: all.title, compact: true)
+                KeyHintBadge(key: all.glyph, label: all.title, compact: true, labelStyle: .secondary)
                     .padding(.horizontal, 4)
                     .background(highlightsShortcutsTip ? Color.accentColor.opacity(0.25) : .clear, in: Capsule())
             }
@@ -249,6 +431,27 @@ struct FileManagerView: View {
     private var conflictBinding: Binding<FileTransferCenter.ConflictQuestion?> {
         Binding(get: { FileTransferCenter.shared.pendingConflict }, set: { if $0 == nil { FileTransferCenter.shared.cancelConflict() } })
     }
+
+    private var externalExportBinding: Binding<FileManagerModel.ExternalExportRequest?> {
+        Binding(
+            get: { manager.externalExportRequest },
+            set: { newValue in
+                if newValue == nil, let existing = manager.externalExportRequest {
+                    manager.cancelExternalExport(existing)
+                }
+            }
+        )
+    }
+
+    private var activityShareBinding: Binding<FileManagerModel.ActivityShareRequest?> {
+        Binding(get: { manager.activityShareRequest }, set: { manager.activityShareRequest = $0 })
+    }
+
+    #if targetEnvironment(macCatalyst)
+    private var externalAppPickerBinding: Binding<FileManagerModel.ExternalAppPickerRequest?> {
+        Binding(get: { manager.externalAppPickerRequest }, set: { manager.externalAppPickerRequest = $0 })
+    }
+    #endif
 
     private var previewBinding: Binding<URL?> {
         Binding(get: { manager.previewRequest?.url }, set: { if $0 == nil { manager.previewRequest = nil } })
@@ -345,18 +548,22 @@ struct FileManagerView: View {
 
 /// Equatable owner for the overflow menu, same contract as the presentation
 /// menu. The items read live pane/transfer state in their own child scope.
-private struct FileManagerMoreMenu: View, Equatable {
+struct FileManagerMoreMenu: View, Equatable {
     let manager: FileManagerModel
+    var touchSized = false
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.manager === rhs.manager
+        lhs.manager === rhs.manager && lhs.touchSized == rhs.touchSized
     }
 
     var body: some View {
-        Menu {
+        MenuWithIcons {
             FileManagerMoreMenuItems(manager: manager)
         } label: {
-            Image(systemName: "ellipsis.circle")
+            // Titled, so the rail's overflow can name it.
+            Label(String(localized: "More", comment: "File manager overflow menu"), systemImage: "ellipsis.circle")
+                .labelStyle(.iconOnly)
+                .panelTouchTarget(touchSized)
         }
         .accessibilityLabel(String(localized: "More", comment: "File manager overflow menu"))
     }
@@ -396,6 +603,45 @@ struct FileManagerMoreMenuItems: View {
             Text("Kind").tag(RFSortOrder.typeAsc)
         } label: {
             Label(String(localized: "Sort By", comment: "File manager sort menu"), systemImage: "arrow.up.arrow.down")
+        }
+        Menu {
+            Picker(selection: Binding(
+                get: {
+                    let stored = SettingsStore.shared.value(Settings.Transfer.fileManagerEditorPreference)
+                    #if targetEnvironment(macCatalyst)
+                    return stored.resolved(isMacCatalyst: true)
+                    #else
+                    return stored.resolved(isMacCatalyst: false)
+                    #endif
+                },
+                set: { SettingsStore.shared.set(Settings.Transfer.fileManagerEditorPreference, $0) }
+            )) {
+                ForEach(FileManagerEditorPreference.platformCases, id: \.self) { pref in
+                    Text(pref.title).tag(pref)
+                }
+            } label: {
+                Text("Open Text Files In", comment: "File manager editor preference menu")
+            }
+            #if targetEnvironment(macCatalyst)
+            Divider()
+            let currentApp = ExternalEditorBridge.preferredEditorApp
+            Button {
+                manager.externalAppPickerRequest = .setDefault
+            } label: {
+                if let currentApp {
+                    Label(String(localized: "External Editor: \(currentApp.name)…", comment: "File manager choose external editor"), systemImage: "app.badge")
+                } else {
+                    Label(String(localized: "Choose External Editor…", comment: "File manager choose external editor"), systemImage: "app.badge")
+                }
+            }
+            if currentApp != nil {
+                Button(String(localized: "Use Default Text Editor", comment: "File manager reset external editor")) {
+                    ExternalEditorBridge.setPreferredEditorApp(nil)
+                }
+            }
+            #endif
+        } label: {
+            Label(String(localized: "Editor", comment: "File manager editor settings submenu"), systemImage: "square.and.pencil")
         }
         Divider()
         if pane.endpoint.canUseSudo {

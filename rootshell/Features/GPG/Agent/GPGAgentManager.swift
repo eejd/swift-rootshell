@@ -29,28 +29,6 @@ import Combine
 import Crypto
 import os.log
 
-// MARK: - AsyncBytePipe protocol
-
-/// Duplex byte stream abstraction supplied by whichever SSH transport
-/// accepted the forwarded Unix-socket connection.
-///
-/// Both ``CitadelSSHSession`` (via the Citadel streamlocal extension)
-/// and ``TrzszSession`` (via the iosbridge streamlocal callback)
-/// adapt their native channel types to this protocol — the agent
-/// manager itself stays transport-agnostic so the Assuan logic lives
-/// in exactly one place.
-nonisolated protocol AsyncBytePipe: Sendable {
-    /// Read up to `maxBytes` from the channel. Returns `nil` when the
-    /// peer has cleanly closed; throws on transport error.
-    func read(maxBytes: Int) async throws -> Data?
-
-    /// Write all of `data` to the channel.
-    func write(_ data: Data) async throws
-
-    /// Close the channel. Idempotent.
-    func close() async
-}
-
 // MARK: - Manager
 
 @MainActor
@@ -182,12 +160,14 @@ final class GPGAgentManager: ObservableObject {
                     case .ecdsaP256: return .ecdsaP256
                     case .ecdsaP384: return .ecdsaP384
                     case .ed25519: return .ed25519
+                    // No OpenPGP mapping; unreachable like the software ML-DSA case below.
+                    case .mldsa44, .mldsa65, .mldsa87, .hybrid87, .hybrid44, .nativeHybrid44: return .rsa
                     }
                 }
                 switch key.keyType {
                 case .ed25519: return .ed25519
                 case .ecdsaP256, .secureEnclaveP256: return .ecdsaP256
-                case .ecdsaP384: return .ecdsaP384
+                case .ecdsaP384, .secureEnclaveP384: return .ecdsaP384
                 case .ecdsaP521: return .ecdsaP521
                 case .rsa: return .rsa
                 // FIDO2 / unannotated PIV: GPG forwarding doesn't
@@ -196,14 +176,15 @@ final class GPGAgentManager: ObservableObject {
                 // load path). Returning .rsa is a no-op label — the
                 // gate downstream will mark the digest "OK" for RSA,
                 // then the actual signer rejects the operation.
-                case .yubiKeyPIV, .yubiKeyFIDO2, .appleFIDO2, .applePasskey: return .rsa
+                case .yubiKeyPIV, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey: return .rsa
                 // External-agent keys are never advertised to GPG (the
                 // ssh-agent protocol can't produce GPG's raw signatures);
                 // same no-op label as the FIDO2 cases above.
                 case .externalAgent: return .rsa
                 // Composite PQ keys have no OpenPGP mapping (keygrip is
                 // nil), so this label is unreachable — same no-op.
-                case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87: return .rsa
+                case .mldsa44Ed25519, .mldsa87P384, .secureEnclaveMLDSA87P384,
+                     .mldsa44, .mldsa65, .mldsa87: return .rsa
                 }
             }
         }

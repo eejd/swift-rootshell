@@ -130,8 +130,9 @@ enum BackupImporter {
         if let backupDefaults = backup.defaultKeyIDs, !backupDefaults.isEmpty,
            keyManager.defaultKeyIDs.isEmpty {
             // Build fingerprint → new UUID lookup from current state
+            // Fingerprints can repeat (e.g. a software key kept beside its YubiKey copy).
             let fingerprintToNewID: [String: UUID] = Dictionary(
-                uniqueKeysWithValues: keyManager.savedKeys.map { ($0.fingerprint, $0.id) }
+                firstWins: keyManager.savedKeys.map { ($0.fingerprint, $0.id) }
             )
 
             // Map old default UUIDs → fingerprints → new UUIDs, preserving order
@@ -155,16 +156,17 @@ enum BackupImporter {
         var skipped = 0
         var errors: [String] = []
 
-        let existingKeys = Set(passwordManager.savedPasswords.map(\.connectionKey))
+        var existingItems = Set(passwordManager.savedPasswords.map(\.keychainItem))
+        var restoredConnections: Set<String> = []
 
         for entry in backup.entries {
-            if existingKeys.contains(entry.metadata.connectionKey) {
+            if existingItems.contains(entry.metadata.keychainItem) {
                 skipped += 1
                 continue
             }
 
             do {
-                try passwordManager.savePassword(
+                let saved = try passwordManager.savePassword(
                     entry.password,
                     host: entry.metadata.host,
                     port: entry.metadata.port,
@@ -173,10 +175,16 @@ enum BackupImporter {
                     authRequirement: entry.metadata.authRequirement,
                     refreshVPNProfiles: false
                 )
+                existingItems.insert(saved.keychainItem)
+                restoredConnections.insert(saved.connectionKey)
                 restored += 1
             } catch {
                 errors.append("Failed to restore password for \(entry.metadata.displayName): \(error.localizedDescription)")
             }
+        }
+
+        if !restoredConnections.isEmpty {
+            ConnectionProfileManager.shared.refreshVPNSharedProfiles(changedPasswords: restoredConnections)
         }
 
         return RestoreSummary.CategoryResult(restored: restored, skipped: skipped, errors: errors)
@@ -238,9 +246,18 @@ enum BackupImporter {
         let existingNames = Set(themeManager.customThemes.map { $0.name.lowercased() })
         var restored = 0
         var skipped = 0
-        let errors: [String] = []
+        var errors: [String] = []
 
         for entry in backup.themes {
+            // Same rule the editor and import sheet enforce; the name is a file name.
+            switch themeManager.validateName(entry.theme.name) {
+            case .empty, .containsPathSeparator:
+                errors.append("Theme \"\(entry.theme.name)\": invalid name")
+                continue
+            default:
+                break
+            }
+
             if existingNames.contains(entry.theme.name.lowercased()) {
                 skipped += 1
                 continue
@@ -254,6 +271,12 @@ enum BackupImporter {
     }
 
     // MARK: - Custom Fonts
+
+    /// A backup's font filename must name one file directly inside the fonts directory.
+    nonisolated static func isSafeFontFilename(_ name: String) -> Bool {
+        !name.isEmpty && name != "." && name != ".."
+            && !name.contains(where: { $0 == "/" || $0 == "\\" || $0 == "\0" })
+    }
 
     @MainActor
     static func restoreCustomFonts(_ backup: CustomFontsBackup) -> RestoreSummary.CategoryResult {
@@ -272,6 +295,13 @@ enum BackupImporter {
         for entry in backup.families {
             if existingConfigNames.contains(entry.family.configName) {
                 skipped += 1
+                continue
+            }
+
+            // FontManager later loads and deletes the family's filenames, so both lists must stay in fontsDir.
+            let filenames = entry.fontFiles.map(\.filename) + entry.family.fontFiles.map(\.filename)
+            guard filenames.allSatisfy(isSafeFontFilename) else {
+                errors.append("Skipped font family '\(entry.family.displayName)': invalid font filename")
                 continue
             }
 
@@ -518,14 +548,9 @@ enum BackupImporter {
         }
 
         // Restore AI settings (fill-only)
-        for (key, value) in backup.settings {
-            if UserDefaults.standard.object(forKey: key) == nil {
-                UserDefaults.standard.set(value.anyValue, forKey: key)
-                restored += 1
-            } else {
-                skipped += 1
-            }
-        }
+        let filled = fillUserDefaults(backup.settings)
+        restored += filled.restored
+        skipped += filled.skipped
 
         // Refresh in-memory state to reflect restored keys and settings
         credManager.reloadFromDefaults()
@@ -538,10 +563,24 @@ enum BackupImporter {
 
     @MainActor
     static func restoreAppPreferences(_ prefs: [String: CodableValue]) -> RestoreSummary.CategoryResult {
+        let filled = fillUserDefaults(prefs)
+        return RestoreSummary.CategoryResult(restored: filled.restored, skipped: filled.skipped, errors: [])
+    }
+
+    /// Fill-only write. Registered keys must pass their type and range check; unregistered ones pass through.
+    private static func fillUserDefaults(_ values: [String: CodableValue]) -> (restored: Int, skipped: Int) {
         var restored = 0
         var skipped = 0
-
-        for (key, value) in prefs {
+        for (key, value) in values {
+            var value = value
+            if let def = SettingsRegistry.shared.definition(for: key), let type = def.valueType {
+                value = value.coercedFromLegacyString(to: type)
+                guard def.validate(value) else {
+                    logger.warning("Skipping invalid backup value for \(key, privacy: .public)")
+                    skipped += 1
+                    continue
+                }
+            }
             if UserDefaults.standard.object(forKey: key) == nil {
                 UserDefaults.standard.set(value.anyValue, forKey: key)
                 restored += 1
@@ -549,8 +588,7 @@ enum BackupImporter {
                 skipped += 1
             }
         }
-
-        return RestoreSummary.CategoryResult(restored: restored, skipped: skipped, errors: [])
+        return (restored, skipped)
     }
 
     // MARK: - WiFi AP Manual Entries
@@ -682,6 +720,24 @@ enum BackupImporter {
         }
         if UserDefaults.standard.object(forKey: "cursorHeight") != nil {
             cursor.cursorHeight = UserDefaults.standard.integer(forKey: "cursorHeight")
+        }
+        if UserDefaults.standard.object(forKey: "cursorCornerRadius") != nil {
+            cursor.cursorCornerRadius = UserDefaults.standard.double(forKey: "cursorCornerRadius")
+        }
+        if UserDefaults.standard.object(forKey: "cursorAllowShapeChange") != nil {
+            cursor.cursorAllowShapeChange = UserDefaults.standard.bool(forKey: "cursorAllowShapeChange")
+        }
+        if let inactiveRaw = UserDefaults.standard.string(forKey: "cursorInactiveStyle") {
+            cursor.cursorInactiveStyle = CursorInactiveStyle(rawValue: inactiveRaw) ?? .hollow
+        }
+        if UserDefaults.standard.object(forKey: "cursorLine") != nil {
+            cursor.cursorLine = UserDefaults.standard.bool(forKey: "cursorLine")
+        }
+        if UserDefaults.standard.object(forKey: "cursorShadow") != nil {
+            cursor.cursorShadow = UserDefaults.standard.bool(forKey: "cursorShadow")
+        }
+        if UserDefaults.standard.object(forKey: "cursorAutoContrast") != nil {
+            cursor.cursorAutoContrast = UserDefaults.standard.bool(forKey: "cursorAutoContrast")
         }
 
         // Transparency

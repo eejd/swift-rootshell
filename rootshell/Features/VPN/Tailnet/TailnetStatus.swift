@@ -22,9 +22,22 @@ nonisolated struct TailnetStatus: Decodable, Sendable, Equatable {
         /// Stable node ID, used to pick an exit node.
         var nodeID: String?
         var exitNodeOption: Bool?
+        /// Tailscale release, like "1.106.3".
+        var version: String?
+        /// Handshakes with this peer are hybrid post-quantum. Nil from an
+        /// engine too old to say.
+        var hybrid: Bool?
+        /// Tailscale capability version; always sent, unlike `version`.
+        var capVersion: Int?
+        /// Last completed WireGuard handshake, in Unix seconds.
+        var lastHandshake: TimeInterval?
+        /// "direct", "peerRelay" or "derp" (in `relay`'s region).
+        var path: String?
+        var relay: String?
 
         enum CodingKeys: String, CodingKey {
             case name, dnsName, os, ips, online, exitNodeOption
+            case version, hybrid, capVersion, lastHandshake, path, relay
             case nodeID = "id"
         }
 
@@ -38,11 +51,33 @@ nonisolated struct TailnetStatus: Decodable, Sendable, Equatable {
         var state: String
         var host: String?
         var error: String?
+
+        /// True when SSH egress is inactive (e.g. "idle", "off", or empty).
+        var isOff: Bool {
+            switch state {
+            case "connected", "connecting", "waitingForTailnet", "failed":
+                return false
+            default:
+                return true
+            }
+        }
+
+        var localizedStateText: String {
+            switch state {
+            case "connected": return String(localized: "Connected", comment: "Tailscale SSH egress state")
+            case "connecting": return String(localized: "Connecting…", comment: "Tailscale SSH egress state")
+            case "waitingForTailnet": return String(localized: "Waiting for Tailscale", comment: "Tailscale SSH egress state")
+            case "failed": return error ?? String(localized: "Failed", comment: "Tailscale SSH egress state")
+            default: return String(localized: "Off", comment: "Tailscale SSH egress state")
+            }
+        }
     }
 
     var state: String
     var authURL: String?
     var error: String?
+    /// The server accepted this device, even if it can't reach peers yet.
+    var registered: Bool?
     var tailnet: String?
     var magicDNSSuffix: String?
     var selfNode: Peer?
@@ -53,10 +88,12 @@ nonisolated struct TailnetStatus: Decodable, Sendable, Equatable {
     var exitNodeOnline: Bool?
     /// Bumps on every node-state write (keys, profile).
     var stateVersion: Int?
+    /// This device's Tailscale release.
+    var version: String?
 
     enum CodingKeys: String, CodingKey {
-        case state, authURL, error, tailnet, magicDNSSuffix, peers, peersTotal, egress
-        case exitNodeID, exitNodeOnline, stateVersion
+        case state, authURL, error, registered, tailnet, magicDNSSuffix, peers, peersTotal, egress
+        case exitNodeID, exitNodeOnline, stateVersion, version
         case selfNode = "self"
     }
 
@@ -96,6 +133,7 @@ enum TailnetKeychain {
     static func deleteAll() {
         TailnetKeychainState.deleteAll()
         VPNTailnetProfile.storeLoginState(VPNTailnetLoginState())
+        VPNStartController.reloadWidgetTimelines()
     }
 }
 

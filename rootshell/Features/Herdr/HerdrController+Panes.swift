@@ -84,7 +84,7 @@ extension HerdrController {
         // Still mark them automatic: the server's grace window admits an
         // outstanding reply from before the handoff without claiming input.
         let auto: Bool? = automaticReply && capabilities.supports(.autoInput) ? true : nil
-        Task { await channel.sendInput(attachId: attachId, bytes: data, auto: auto) }
+        channel.sendInput(attachId: attachId, bytes: data, auto: auto)
     }
 
     // MARK: - Attach queue
@@ -501,15 +501,34 @@ extension HerdrController {
 
     func scheduleGeometryPush(from view: Ghostty.TerminalView) {
         reconcileActivation()
+        defer { reconcileReturnToLive() }
         guard let binding = view.herdrPaneBinding, let tab = tabs[binding.tabId],
               let channel, let size = tabGeometry(from: view) else { return }
         let tabId = binding.tabId
         guard maySizeTab(tab, claiming: tabGeometryStates[tabId]?.hasPendingClaim == true) else { return }
         tabGeometryStates[tabId, default: .init()].update(size)
-        guard geometryTasks[tabId] == nil,
-              tabGeometryStates[tabId]?.isConfirmed == false || claimGeneration(for: tabId) != nil else { return }
+        // The first size after a keyboard change is that change's final size
+        // and skips the settle tick. Any other size in the window (a live
+        // drag) keeps the debounce.
+        let keyboardGeneration = KeyboardTracker.shared.keyboardGeometryGeneration
+        if KeyboardTracker.shared.keyboardGeometryChangedRecently,
+           keyboardSettledGenerations[tabId] != keyboardGeneration {
+            keyboardSettledGenerations[tabId] = keyboardGeneration
+            keyboardSettledGeometry[tabId] = size
+        } else if keyboardSettledGeometry[tabId] != size {
+            keyboardSettledGeometry[tabId] = nil
+        }
+        guard geometryTasks[tabId] == nil else { return }
+        // No push follows: the marker must not outlive the size it describes.
+        guard tabGeometryStates[tabId]?.isConfirmed == false || claimGeneration(for: tabId) != nil else {
+            keyboardSettledGeometry[tabId] = nil
+            return
+        }
         // A protocol 1 server always claims; only send its size when we may.
-        guard capabilities.supportsSharedViewing || tabGeometryStates[tabId]?.mayClaim != false else { return }
+        guard capabilities.supportsSharedViewing || tabGeometryStates[tabId]?.mayClaim != false else {
+            keyboardSettledGeometry[tabId] = nil
+            return
+        }
         let generation = streamGeneration
         geometryTasks[tabId] = Task { @MainActor [weak self, weak tab] in
             guard let self, let tab else { return }
@@ -517,8 +536,10 @@ extension HerdrController {
                 if self.streamGeneration == generation, self.tabs[tabId] === tab {
                     self.geometryTasks.removeValue(forKey: tabId)
                 }
+                self.keyboardSettledGeometry[tabId] = nil
             }
             var failures = 0
+            var claimAttemptGeneration: UUID?
             var movingSince: ContinuousClock.Instant?
             while !Task.isCancelled, self.streamGeneration == generation,
                   self.channel === channel, self.tabs[tabId] === tab {
@@ -530,7 +551,10 @@ extension HerdrController {
                 // the settle: it rarely changes the size.
                 let desired = self.tabGeometryStates[tabId]?.desired
                 var overdue = false
-                if self.tabGeometryStates[tabId]?.hasRequested == true, self.claimGeneration(for: tabId) == nil {
+                let settled = desired != nil && self.keyboardSettledGeometry[tabId] == desired
+                self.keyboardSettledGeometry[tabId] = nil
+                if !settled, self.tabGeometryStates[tabId]?.hasRequested == true,
+                   self.claimGeneration(for: tabId) == nil {
                     do { try await Task.sleep(for: .milliseconds(100)) }
                     catch { return }
                     if self.tabGeometryStates[tabId]?.desired != desired {
@@ -562,7 +586,16 @@ extension HerdrController {
                 let claims = request.claim
                 // Consume intent when sent. Retrying after an ambiguous
                 // response must not take the tab back from a newer owner.
-                if let claim { self.activation.claimed(generation: claim) }
+                if let claim {
+                    if claimAttemptGeneration != claim {
+                        failures = 0
+                    }
+                    claimAttemptGeneration = claim
+                    self.activation.claimed(generation: claim)
+                } else if self.activation.tabID == tabId, !self.activation.needsClaim {
+                    claimAttemptGeneration = self.activation.generation
+                }
+                let attemptActivationGeneration = claimAttemptGeneration
                 var params = HerdrControl.TabGeometryParams(
                     tab_id: tabId, cols: size.cols, rows: size.rows,
                     cell_width_px: size.cellWidth, cell_height_px: size.cellHeight
@@ -591,7 +624,18 @@ extension HerdrController {
                     // A failed background preparation must not require a tab
                     // switch to retry, nor endlessly hammer a rejecting server.
                     failures += 1
-                    guard failures < 3 else { return }
+                    guard failures < 3 else {
+                        if let attemptActivationGeneration {
+                            self.activation.cancelTab(tabId, generation: attemptActivationGeneration)
+                        }
+                        // A newer tab activation arrived while this attempt was
+                        // in flight; let the loop service its fresh claim.
+                        if self.claimGeneration(for: tabId) != nil {
+                            failures = 0
+                            continue
+                        }
+                        return
+                    }
                     do { try await Task.sleep(for: .milliseconds(500)) }
                     catch { return }
                 }
@@ -606,7 +650,7 @@ extension HerdrController {
     private func tabGeometry(from view: Ghostty.TerminalView) -> HerdrTabGeometryState.Size? {
         guard mode == .raw, isActive, !didEnd,
               !view.suppressPTYSizeUpdates,
-              !KeyboardTracker.shared.isKeyboardAnimating,
+              !KeyboardTracker.shared.isHoldingResizesForKeyboard,
               !KeyboardTracker.shared.isPreservingKeyboardForOverlay(in: view.window),
               let binding = view.herdrPaneBinding, binding.gatewayUUID == gatewayUUID,
               let tab = tabs[binding.tabId], tab.id == view.containingTabID,

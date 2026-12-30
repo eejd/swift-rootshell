@@ -4,7 +4,7 @@ import Foundation
 
 /// Parser for ping/ping6 command-line arguments
 /// Follows the SSHCommandParser pattern with tokenization and flag parsing
-struct PingCommandParser {
+nonisolated struct PingCommandParser {
     private static let maxPatternHexLength = 1024
 
     /// Parsed ping configuration
@@ -54,7 +54,10 @@ struct PingCommandParser {
     /// - Parameter command: Full command string (e.g., "ping -c 3 google.com")
     /// - Returns: ParseResult with success, help, or error
     static func parse(command: String) -> ParseResult {
-        let tokens = tokenize(command)
+        parse(argv: tokenize(command))
+    }
+
+    static func parse(argv tokens: [String]) -> ParseResult {
 
         guard !tokens.isEmpty else {
             return .error("Empty command")

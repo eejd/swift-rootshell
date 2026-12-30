@@ -176,7 +176,7 @@ enum BackupExporter {
 
         for saved in passwordManager.savedPasswords {
             do {
-                let password = try await passwordManager.loadPassword(connectionKey: saved.connectionKey)
+                let password = try passwordManager.loadPassword(id: saved.id)
                 entries.append(SSHPasswordBackupEntry(metadata: saved, password: password))
             } catch {
                 logger.warning("Skipping password for \(saved.connectionKey): \(error.localizedDescription)")
@@ -451,7 +451,14 @@ enum BackupExporter {
 
     private static func readUserDefaultsValue(key: String) -> CodableValue? {
         let defaults = UserDefaults.standard
-        guard defaults.object(forKey: key) != nil else { return nil }
+        guard let raw = defaults.object(forKey: key) else { return nil }
+        // Registered keys export as their declared type; string(forKey:) would turn numbers into strings.
+        if let def = SettingsRegistry.shared.definition(for: key), let type = def.valueType {
+            let value = def.read(raw) ?? (raw as? String).map { CodableValue.string($0).coercedFromLegacyString(to: type) }
+            // Non-finite doubles would fail the whole JSON encode; out-of-range ones are refused on restore anyway.
+            guard let value, def.validate(value) else { return nil }
+            return value
+        }
 
         if let s = defaults.string(forKey: key) {
             return .string(s)

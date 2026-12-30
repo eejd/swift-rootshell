@@ -7,12 +7,15 @@ ENABLE_HARDENED_RUNTIME = YES
 // App Store entitlements (platform-specific)
 // iOS/iPadOS/visionOS: includes NFC for YubiKey PIV
 // Mac Catalyst: excludes NFC (not supported on macOS)
-CODE_SIGN_ENTITLEMENTS = rootshell/Entitlements/AppStore$(ROOTSHELL_APP_ENTITLEMENTS_SUFFIX).entitlements
+// Neither asks for com.apple.developer.networking.multicast: the shipped iOS
+// app must not be able to send multicast or broadcast traffic.
+CODE_SIGN_ENTITLEMENTS = rootshell/Entitlements/AppStore.entitlements
 CODE_SIGN_ENTITLEMENTS[sdk=macosx*] = rootshell/Entitlements/AppStore-MacCatalyst.entitlements
 
 // Exclude the bundled rootshell-helper app for App Store builds.
 // Also exclude UpdateManager.swift (Sparkle integration - Standalone only)
-EXCLUDED_SOURCE_FILE_NAMES = rootshell-helper.app UpdateManager.swift rootshellvpn.app
+// and omit the Wasm resources when both WASM build flags are off (see Base.xcconfig).
+EXCLUDED_SOURCE_FILE_NAMES = rootshell-helper.app UpdateManager.swift rootshellvpn.app $(ROOTSHELL_WASM_EXCLUDED_RESOURCES)
 
 // Swift conditional compilation flag
 // Keep aligned with the pinned YubiKit fork release. Restoring Lightning requires
@@ -24,3 +27,6 @@ OTHER_SWIFT_FLAGS = $(inherited) -D APPSTORE -D DISABLE_MFI_LIGHTNING
 // is broken on the current SDK so we forward-declare the C entry points in
 // InputSourceCarbonShim.swift instead of importing Carbon.HIToolbox.
 OTHER_LDFLAGS[sdk=macosx*] = $(inherited) -framework Carbon
+
+// Reviewed developer tools only. The generic WASM command stays disabled.
+ROOTSHELL_ENABLE_DEVTOOLS[sdk=iphone*] = YES

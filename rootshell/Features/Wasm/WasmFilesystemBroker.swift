@@ -1,3 +1,5 @@
+#if ENABLE_WASM || (ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst))
+
 import Foundation
 import OSLog
 
@@ -20,6 +22,26 @@ final class WasmFilesystemBroker {
         }
 
         let sandbox = WasmPathSandbox(root: proc.sandboxRoot, cwd: proc.cwd)
+        #if !ENABLE_WASM
+        // Reject symlinks, including dangling links, for every tool path
+        // operand. A compiler has no reason to traverse into app storage.
+        for key in ["path", "oldPath", "newPath"] {
+            guard let path = dict[key] as? String else { continue }
+            let fdKey = key == "path" ? "dirfd" : key == "oldPath" ? "oldDirfd" : "newDirfd"
+            let fd = (dict[fdKey] as? NSNumber)?.int32Value ?? 3
+            var base = path.hasPrefix("/") ? sandbox.root : proc.fsHandles[fd]?.url ?? sandbox.root
+            for component in path.split(separator: "/") {
+                base.appendPathComponent(String(component))
+                var st = stat()
+                if component == ".." || component == "~" ||
+                    (lstat(base.path, &st) == 0 && ((st.st_mode & S_IFMT) == S_IFLNK ||
+                        ((st.st_mode & S_IFMT) == S_IFREG && st.st_nlink > 1))) {
+                    runtime.replyToJS(callID: callID, payload: ["errno": Errno.EACCES])
+                    return
+                }
+            }
+        }
+        #endif
 
         switch op {
         case "path_open":
@@ -187,7 +209,8 @@ final class WasmFilesystemBroker {
                         try handle?.seekToEnd()
                     }
                 } else {
-                    handle = try FileHandle(forUpdating: url)
+                    // Files without write permission still open for reading.
+                    handle = try (try? FileHandle(forUpdating: url)) ?? FileHandle(forReadingFrom: url)
                 }
             } catch {
                 runtime.replyToJS(callID: callID, payload: ["errno": Errno.EIO])
@@ -320,16 +343,24 @@ final class WasmFilesystemBroker {
             case 0: // SET
                 try handle.seek(toOffset: UInt64(max(0, offset)))
                 new = UInt64(max(0, offset))
-            case 1: // CUR
-                let cur = try handle.offset()
-                let target = Int64(cur) + offset
-                let safe = UInt64(max(0, target))
-                try handle.seek(toOffset: safe)
-                new = safe
-            case 2: // END
-                try handle.seekToEnd()
-                let end = try handle.offset()
-                let target = Int64(end) + offset
+            case 1, 2: // CUR, END
+                var base = try handle.offset()
+                if whence == 2 {
+                    // Read EOF and step back, so every failure below leaves the position untouched.
+                    let cur = base
+                    base = try handle.seekToEnd()
+                    try handle.seek(toOffset: cur)
+                }
+                // Guest-supplied offset: overflow is EOVERFLOW, as lseek(2), not a trap.
+                guard let baseSigned = Int64(exactly: base) else {
+                    runtime.replyToJS(callID: callID, payload: ["errno": Errno.EOVERFLOW])
+                    return
+                }
+                let (target, overflow) = baseSigned.addingReportingOverflow(offset)
+                if overflow {
+                    runtime.replyToJS(callID: callID, payload: ["errno": Errno.EOVERFLOW])
+                    return
+                }
                 let safe = UInt64(max(0, target))
                 try handle.seek(toOffset: safe)
                 new = safe
@@ -477,16 +508,27 @@ final class WasmFilesystemBroker {
             runtime.replyToJS(callID: callID, payload: ["errno": Errno.ENOTDIR])
             return
         }
-        let contents = (try? FileManager.default.contentsOfDirectory(at: entry.url, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? []
-        let names: [[String: Any]] = contents.map { url in
-            var isDir: ObjCBool = false
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-            return [
-                "name": url.lastPathComponent,
-                "isDir": isDir.boolValue
-            ]
+        let cookie = max(0, (dict["cookie"] as? NSNumber)?.intValue ?? 0)
+        let bufLen = max(0, (dict["bufLen"] as? NSNumber)?.intValue ?? 0)
+        if cookie == 0 || entry.dirEntries == nil {
+            let contents = (try? FileManager.default.contentsOfDirectory(at: entry.url, includingPropertiesForKeys: [.isDirectoryKey], options: [])) ?? []
+            entry.dirEntries = contents.map { url in
+                (url.lastPathComponent, (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false)
+            }
         }
-        runtime.replyToJS(callID: callID, payload: ["errno": 0, "entries": names])
+        let all = entry.dirEntries ?? []
+        // Pages of 24-byte dirent header + name keep the JSON reply inside
+        // the 64 KB reply buffer; the worker pages until its buffer is full.
+        let budget = min(bufLen, 8 * 1024)
+        var page: [[String: Any]] = []
+        var used = 0
+        var i = cookie
+        while i < all.count, used < budget || page.isEmpty {
+            page.append(["name": all[i].name, "isDir": all[i].isDir])
+            used += 24 + all[i].name.utf8.count
+            i += 1
+        }
+        runtime.replyToJS(callID: callID, payload: ["errno": 0, "entries": page])
     }
 
     private func fdPrestatGet(_ dict: [String: Any],
@@ -538,14 +580,18 @@ final class WasmFilesystemBroker {
         }
         let size = (attrs?[.size] as? NSNumber)?.uint64Value ?? 0
         let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        // WASI timestamps are unsigned ns: pre-1970 and NaN clamp to 0; nextDown is the largest Double below 2^64.
+        let mtimeNs = mtime * 1_000_000_000
+        let mtimeWire: UInt64 = mtimeNs > 0 ? UInt64(min(mtimeNs, Double(UInt64.max).nextDown)) : 0
         let isDir: Bool = {
             if let hint = isDirectoryHint { return hint }
             return (attrs?[.type] as? FileAttributeType) == .typeDirectory
         }()
         runtime.replyToJS(callID: callID, payload: [
             "errno": 0,
+            "ino": (attrs?[.systemFileNumber] as? NSNumber)?.stringValue ?? "1",
             "size": NSNumber(value: size),
-            "mtime": NSNumber(value: UInt64(mtime * 1_000_000_000)),
+            "mtime": NSNumber(value: mtimeWire),
             "type": isDir ? 3 : 4   // WASI: 3 = dir, 4 = regular file
         ])
     }
@@ -755,7 +801,7 @@ final class WasmFilesystemBroker {
 
 // MARK: - WASI flags + errno
 
-enum Errno {
+nonisolated enum Errno {
     static let EPERM:  Int32 = 63
     static let ENOENT: Int32 = 44
     static let EIO:    Int32 = 29
@@ -764,15 +810,39 @@ enum Errno {
     static let EEXIST: Int32 = 20
     static let ENOTDIR: Int32 = 54
     static let EINVAL: Int32 = 28
+    static let EOVERFLOW: Int32 = 61
     static let ENOSYS: Int32 = 52
     static let EAGAIN: Int32 = 6
-    static let EADDRINUSE: Int32 = 1
+    static let EADDRINUSE: Int32 = 3
     static let ECONNREFUSED: Int32 = 14
-    static let ENETUNREACH: Int32 = 50
+    static let ENETUNREACH: Int32 = 40
     static let ETIMEDOUT: Int32 = 73
     static let EINTR:  Int32 = 27
     static let EFAULT: Int32 = 21
     static let ENOMEM: Int32 = 48
+    static let EISCONN: Int32 = 30
+    static let EMSGSIZE: Int32 = 35
+    static let ENOBUFS: Int32 = 42
+    static let EPIPE: Int32 = 64
+
+    /// Maps a Darwin errno from a socket call onto its WASI number.
+    static func fromPOSIX(_ code: Int32) -> Int32 {
+        switch code {
+        case Darwin.EACCES, Darwin.EPERM:            return EACCES
+        case Darwin.EADDRINUSE, Darwin.EADDRNOTAVAIL: return EADDRINUSE
+        case Darwin.ECONNREFUSED:                    return ECONNREFUSED
+        case Darwin.EHOSTUNREACH, Darwin.ENETUNREACH, Darwin.ENETDOWN, Darwin.EHOSTDOWN:
+            return ENETUNREACH
+        case Darwin.EMSGSIZE:                        return EMSGSIZE
+        case Darwin.ENOBUFS:                         return ENOBUFS
+        case Darwin.EAGAIN:                          return EAGAIN
+        case Darwin.EISCONN:                         return EISCONN
+        case Darwin.EPIPE:                           return EPIPE
+        case Darwin.EINVAL, Darwin.EAFNOSUPPORT:     return EINVAL
+        case Darwin.EMFILE, Darwin.ENFILE:           return ENOMEM
+        default:                                     return EIO
+        }
+    }
 }
 
 struct OFlags: OptionSet {
@@ -791,3 +861,5 @@ struct FdFlags: OptionSet {
     static let rsync = FdFlags(rawValue: 1 << 3)
     static let sync = FdFlags(rawValue: 1 << 4)
 }
+
+#endif

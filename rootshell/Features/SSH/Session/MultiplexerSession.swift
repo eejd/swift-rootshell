@@ -26,8 +26,22 @@ struct MultiplexerSession: Identifiable, Equatable, Sendable {
     /// herdr only: whether the host's herdr offers control streams. nil
     /// when unknown; false means control mode runs degraded.
     var supportsControlStream: Bool? = nil
+    /// Rex only: the session's id on its server. Labels can repeat.
+    var rexSessionID: String? = nil
+    var rexKind: RexServerKind = .rex
+    var rexSocketPath: String? = nil
+    var rexInstanceID: String? = nil
+    var rexHostLabel: String? = nil
 
-    var id: String { "\(type.rawValue):\(name)" }
+    var displayType: String { type == .rex ? rexKind.name : type.rawValue }
+
+    var pickerName: String { rexHostLabel.map { "\($0) / \(name)" } ?? name }
+
+    var id: String {
+        guard let rexSessionID else { return "\(type.rawValue):\(name)" }
+        let server = rexInstanceID.flatMap { $0.isEmpty ? nil : $0 } ?? rexSocketPath ?? ""
+        return "\(rexKind.rawValue):\(server.utf8.count):\(server):\(rexSessionID)"
+    }
 }
 
 // MARK: - Factory: from TmuxSessionInfo
@@ -104,6 +118,48 @@ extension MultiplexerSession {
             subtitle: subtitle.isEmpty ? nil : subtitle,
             workingDirectory: session.cwd,
             capturedContent: session.capturedContent,
+            isExited: false
+        )
+    }
+}
+
+// MARK: - Factory: from RexSessionInfo
+
+extension MultiplexerSession {
+    static func from(rex session: RexSessionInfo) -> MultiplexerSession {
+        MultiplexerSession(
+            type: .rex,
+            name: session.label.isEmpty ? session.id : session.label,
+            isAttached: session.isAttached,
+            detail: "",
+            subtitle: nil,
+            // Each block has its own directory, known once it is showing.
+            workingDirectory: nil,
+            capturedContent: session.capturedContent,
+            isExited: false,
+            rexSessionID: session.id,
+            rexKind: session.kind,
+            rexSocketPath: session.socketPath,
+            rexInstanceID: session.instanceID,
+            rexHostLabel: session.hostLabel
+        )
+    }
+}
+
+// MARK: - Factory: herdr-core
+
+extension MultiplexerSession {
+    /// herdr-core is installed on the host. Its terminals are listed once
+    /// the gateway connects, since listing would start a stopped core.
+    static func herdrCore() -> MultiplexerSession {
+        MultiplexerSession(
+            type: .herdrCore,
+            name: "herdr-core",
+            isAttached: false,
+            detail: String(localized: "Terminals", comment: "herdr-core discovery row detail"),
+            subtitle: String(localized: "Persistent terminals and agents", comment: "herdr-core discovery row subtitle"),
+            workingDirectory: nil,
+            capturedContent: nil,
             isExited: false
         )
     }

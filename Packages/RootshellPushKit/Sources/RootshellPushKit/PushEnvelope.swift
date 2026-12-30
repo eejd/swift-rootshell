@@ -11,10 +11,11 @@ public enum PushProtocol {
     public static let version = 1
     public static let info = Data("rootshell-push/v1".utf8)
     public static let maxHeaderBytes = 1600
-    static let eventIDPattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9._:-]{1,64}$")
+    static let eventIDPattern = try! NSRegularExpression(pattern: #"\A[A-Za-z0-9._:-]{1,64}\z"#)
 
     public static func isValidEventID(_ eid: String) -> Bool {
-        eventIDPattern.firstMatch(in: eid, range: NSRange(eid.startIndex..., in: eid)) != nil
+        guard eid != ".", eid != ".." else { return false }
+        return eventIDPattern.firstMatch(in: eid, range: NSRange(eid.startIndex..., in: eid)) != nil
     }
 
     static func aad(eid: String) -> Data { Data("eid:\(eid)".utf8) }
@@ -28,6 +29,7 @@ public struct PushRoute: Codable, Sendable, Equatable {
     public var herdrServer: String?
     public var herdrTerminal: String?
     public var herdrPane: String?
+    public var rexBlock: String?
     public var host: String?
     public var cwd: String?
 
@@ -39,20 +41,26 @@ public struct PushRoute: Codable, Sendable, Equatable {
         case herdrServer = "herdr_server"
         case herdrTerminal = "herdr_terminal"
         case herdrPane = "herdr_pane"
+        case rexBlock = "rex_block"
     }
 
     public init(pane: String? = nil, tmuxPane: String? = nil, tmuxServer: String? = nil,
                 tmuxSession: String? = nil, host: String? = nil, cwd: String? = nil,
-                herdrServer: String? = nil, herdrTerminal: String? = nil, herdrPane: String? = nil) {
+                herdrServer: String? = nil, herdrTerminal: String? = nil, herdrPane: String? = nil,
+                rexBlock: String? = nil) {
         self.pane = pane; self.tmuxPane = tmuxPane; self.tmuxServer = tmuxServer
         self.tmuxSession = tmuxSession; self.host = host; self.cwd = cwd
         self.herdrServer = herdrServer; self.herdrTerminal = herdrTerminal; self.herdrPane = herdrPane
+        self.rexBlock = rexBlock
     }
 
     /// An incomplete herdr route must not select an inherited gateway/tmux pane.
     public var hasHerdrRoute: Bool {
         herdrServer != nil || herdrTerminal != nil || herdrPane != nil
     }
+
+    /// `$REX_BLOCK`: a globally unique block ID, exact on its own.
+    public var hasRexRoute: Bool { rexBlock?.isEmpty == false }
 }
 
 public struct PushHeader: Codable, Sendable, Equatable {

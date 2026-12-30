@@ -67,9 +67,12 @@ extension MainView {
         for tab in terminals {
             // herdr control-mode tabs are rebuilt from the server on the next
             // attach; their panes are not sessions of their own.
-            if tab.isHerdrWindow || tab.splitTree.contains(where: { $0.asTerminal?.isHerdrPane == true }) {
+            if tab.isHerdrWindow || tab.isHerdrCoreWindow
+                || tab.splitTree.contains(where: { $0.asTerminal?.isHerdrPane == true || $0.asTerminal?.isHerdrCorePane == true }) {
                 continue
             }
+            // A Rex connection's tabs live on its server.
+            if tab.isRexWindow || tab.isRexGateway { continue }
             let hasLivePane = tab.splitTree.contains { $0.asTerminal?.tmuxPaneBinding != nil }
             if tab.isTmuxWindow || hasLivePane {
                 // `tmuxWindowId` is set once adopted; a restored-but-not-yet-
@@ -92,10 +95,13 @@ extension MainView {
                     isHiddenTmuxWindow: tab.isHiddenTmuxWindow ? true : nil
                 )))
             } else {
+                let splitTree = tab.splitTree.serialize()
+                // Only private pages: nothing of the tab may reach disk.
+                if splitTree.isEmpty { continue }
                 persisted.append((tab, SerializableTab(
                     id: tab.id,
-                    title: tab.title,
-                    splitTree: tab.splitTree.serialize(),
+                    title: Self.persistedTitle(of: tab),
+                    splitTree: splitTree,
                     focusedTerminalId: tab.focusedPane?.uuid,
                     windowId: windowId,
                     // A hidden GATEWAY tab persists its flag so the hide
@@ -114,7 +120,6 @@ extension MainView {
                 )))
             }
         }
-        guard !persisted.isEmpty else { return nil }
 
         let serializedTabs = persisted.map { $0.serialized }
 
@@ -151,9 +156,30 @@ extension MainView {
             persisted.contains { $0.serialized.splitTree.allTerminalIds.contains(selection.gatewayTerminalUUID) }
                 ? selection : nil
         }
-        let selectedId = herdrSelection.flatMap { selection in
-            persisted.first { $0.serialized.splitTree.allTerminalIds.contains(selection.gatewayTerminalUUID) }?.tab.id
-        } ?? tabsModel.selectedTabID
+        let coreSelection: SerializableHerdrCoreSelection? = {
+            if case .core(let pending) = tabsModel.pendingProjection {
+                return persisted.contains { $0.serialized.splitTree.allTerminalIds.contains(pending.gatewayTerminalUUID) }
+                    ? pending : nil
+            }
+            guard let tab = tabsModel.selectedTab, let address = tab.herdrCoreAddress,
+                  let controller = HerdrCoreController.controller(forTab: tab),
+                  let coreID = controller.hello?.core.id, !coreID.isEmpty,
+                  let terminal = controller.terminal(address), terminal.isLive,
+                  persisted.contains(where: { $0.serialized.splitTree.allTerminalIds.contains(controller.gatewayUUID) })
+            else { return nil }
+            return .init(gatewayTerminalUUID: controller.gatewayUUID, coreID: coreID,
+                         address: address, createdMilliseconds: terminal.created_ms)
+        }()
+        // A Rex window is rebuilt by its server too. When a terminal pane
+        // carries the connection, that pane's tab holds the selection until
+        // the window is back.
+        let rexGatewayTabID = tabsModel.selectedTabID
+            .flatMap { tabsModel.tab(withID: $0) }
+            .flatMap { $0.isRexWindow ? RexController.controller(forTab: $0)?.gatewayTerminal?.containingTabID : nil }
+        let herdrOwner = herdrSelection?.gatewayTerminalUUID ?? coreSelection?.gatewayTerminalUUID
+        let selectedId = herdrOwner.flatMap { owner in
+            persisted.first { $0.serialized.splitTree.allTerminalIds.contains(owner) }?.tab.id
+        } ?? rexGatewayTabID ?? tabsModel.selectedTabID
         let remappedSelectedIndex = selectedId
             .flatMap { id in persisted.firstIndex(where: { $0.tab.id == id }) } ?? 0
 
@@ -179,13 +205,35 @@ extension MainView {
         let savedFrame: CGRect? = nil
         #endif
 
+        // Rex tabs are not saved: each connection is, in the order of its
+        // tabs, and its server rebuilds them.
+        let selectedTab = tabsModel.selectedTabID.flatMap { tabsModel.tab(withID: $0) }
+        // A connection lives on its status pane or on the terminal pane
+        // whose connection carries it. One still waiting for its pane to
+        // reconnect is kept as it was saved.
+        let rexConnections = terminals.flatMap { tab in
+            tab.splitTree.compactMap { pane -> SerializableRexConnection? in
+                if let controller = RexController.controller(forGateway: pane.uuid),
+                   controller.tabsModel === tabsModel {
+                    return controller.connectionForPersistence(selected: selectedTab)
+                }
+                var pending = RexController.pendingRestore(forGateway: pane.uuid)
+                pending?.selectedWindowID = tabsModel.pendingRexWindow(for: pane.uuid)
+                return pending
+            }
+        }
+
+        // A window containing only Rex/Rootplex has no serialized terminal tabs.
+        guard !persisted.isEmpty || !rexConnections.isEmpty else { return nil }
         return SerializableWindow(
             id: windowId,
             tabs: serializedTabs,
             selectedTabIndex: remappedSelectedIndex,
             herdrSelection: herdrSelection,
+            herdrCoreSelection: coreSelection,
             themeOverride: windowTheme,
             tabThemeOverrides: tabThemes,
+            dockedTabSidebarVisible: tabSidebarPinned ? dockedTabSidebarVisible : nil,
             tabGroupingEnabled: tabsModel.isGroupedModeEnabled ? true : nil,
             activeTabGroupID: tabsModel.activeGroupID,
             tabGroupOverrides: groupOverrides.filter { persistedIDs.contains($0.key) }.isEmpty
@@ -198,13 +246,14 @@ extension MainView {
             frameOriginX: savedFrame.map { Double($0.origin.x) },
             frameOriginY: savedFrame.map { Double($0.origin.y) },
             frameWidth: savedFrame.map { Double($0.size.width) },
-            frameHeight: savedFrame.map { Double($0.size.height) }
+            frameHeight: savedFrame.map { Double($0.size.height) },
+            rexConnections: rexConnections.isEmpty ? nil : rexConnections
         )
     }
 
     /// Restore window state from saved data
     func restoreWindowState(_ state: SerializableWindow) {
-        tabsModel.pendingHerdrSelection = nil
+        tabsModel.pendingProjection = nil
         // Restore theme overrides first
         if let windowTheme = state.themeOverride {
             themeOverrideManager.setWindowTheme(windowId: windowId, themeName: windowTheme)
@@ -233,7 +282,6 @@ extension MainView {
             tabsModel.tabGroupOverrides = [:]
         }
         tabsModel.activeGroupID = state.activeTabGroupID
-        tabsModel.isGroupedModeEnabled = state.tabGroupingEnabled ?? false
         tabsModel.sidebarGroupOrder = state.tabGroupOrder ?? []
         tabsModel.sidebarGroupTabOrders = remapOrderBuckets(
             state.tabGroupTabOrders ?? [:],
@@ -257,27 +305,72 @@ extension MainView {
 
         // Resolve the saved selection by identity after filtering skipped
         // tabs. The saved index indexes state.tabs, not the shorter live list.
-        if state.tabs.indices.contains(state.selectedTabIndex),
-           let restoredID = restoredTabIDsBySavedID[state.tabs[state.selectedTabIndex].id],
-           tabsModel.tab(withID: restoredID) != nil {
-            tabsModel.selectedTabID = restoredID
-        }
+        // Resolve the destination before enabling grouped navigation. Group
+        // normalization otherwise selects the first member of a temporary group.
+        let connections = state.rexConnections ?? []
         if let selection = state.herdrSelection,
-           let gatewayTab = terminals.first(where: { tab in
+           let gateway = terminals.first(where: { tab in
                tab.splitTree.terminalLeaves.contains { $0.uuid == selection.gatewayTerminalUUID }
            }) {
-            // Pending first: the selection's didSet keeps it (the gateway is in
-            // this tab) and holds the gateway off screen until its saved tab
-            // returns. Re-sync explicitly in case the saved index already
-            // chose the gateway and the didSet does not fire.
-            tabsModel.pendingHerdrSelection = selection
-            tabsModel.selectedTabID = gatewayTab.id
-            tabsModel.syncDisplayedTab()
+            tabsModel.pendingProjection = .herdr(selection)
+            tabsModel.selectedTabID = gateway.id
+        } else if !connections.contains(where: {
+            $0.gatewayTerminalUUID == nil && ($0.selectedWindowID != nil || $0.selectedGateway == true)
+        }),
+                  state.tabs.indices.contains(state.selectedTabIndex),
+                  let id = restoredTabIDsBySavedID[state.tabs[state.selectedTabIndex].id],
+                  let tab = tabsModel.tab(withID: id), !tab.isHiddenTmuxWindow {
+            if let core = state.herdrCoreSelection,
+               let view = tab.splitTree.terminalLeaves.first(where: { $0.uuid == core.gatewayTerminalUUID }),
+               !view.herdrCoreAutoAttachSuppressed, view.allowsHerdrControlDiscoveryAttach,
+               let config = view.connectionConfig.sshConfigForHistory, config.herdrCoreAutoEnable,
+               config.remoteCommand?.isEmpty != false {
+                tabsModel.pendingProjection = .core(core)
+            } else if let saved = connections.first(where: { saved in
+                guard let owner = saved.gatewayTerminalUUID, saved.selectedWindowID != nil else { return false }
+                return tab.splitTree.contains { $0.uuid == owner }
+            }), let owner = saved.gatewayTerminalUUID, let window = saved.selectedWindowID {
+                tabsModel.pendingProjection = .rex(owner, windowID: window)
+            }
+            tabsModel.selectedTabID = id
+        }
+
+        // Rex connections open again and rebuild their tabs from their
+        // servers. One whose server this build cannot reach is left out.
+        for saved in connections {
+            // One carried by a terminal pane opens when that pane's session
+            // is ready again; its tab already holds the saved selection.
+            if let gateway = saved.gatewayTerminalUUID {
+                if terminals.contains(where: { $0.splitTree.contains(where: { $0.uuid == gateway }) }) {
+                    RexController.setPendingRestore(saved, forGateway: gateway)
+                }
+                continue
+            }
+            guard let endpoint = try? JSONDecoder().decode(RexEndpoint.self, from: saved.endpointJSON),
+                  endpoint.isAvailable else { continue }
+            connectRex(endpoint: endpoint, restoring: saved)
+        }
+
+        // A Rex-only window can lose every endpoint or share its server
+        // with another scene. Use the normal first-window experience.
+        if terminals.isEmpty, state.tabs.isEmpty, !connections.isEmpty {
+            #if targetEnvironment(macCatalyst)
+            // The visor already awaited the helper and needs a synchronous
+            // result from ensureVisorHasTerminal.
+            if !isVisorWindow { checkHelperAndCreateInitialTab() }
+            #else
+            if UIDevice.current.userInterfaceIdiom == .pad, ghosttyApp.app != nil {
+                createLocalShellTabInternal()
+            } else if !deferConnectionSheetForKeyboardChooser() {
+                addNewTab()
+            }
+            #endif
         }
 
         // The saved selected tab may no longer be restorable. Repair
         // so the displayed-tab reveal has a valid selection to follow
         // (a nil selection would keep every tab at opacity 0).
+        tabsModel.isGroupedModeEnabled = state.tabGroupingEnabled ?? false
         tabsModel.repairSelectionIfNeeded()
 
         // Restored pane views default to visible before their Ghostty surfaces
@@ -287,10 +380,7 @@ extension MainView {
         // restored selection remains at its initial tab.
         if let selectedID = tabsModel.selectedTabID {
             for tab in terminals {
-                let isSelected = tab.id == selectedID
-                for pane in tab.splitTree {
-                    pane.setOcclusion(isSelected)
-                }
+                tab.splitTree.setOcclusion(visible: tab.id == selectedID)
             }
         }
 
@@ -298,8 +388,7 @@ extension MainView {
         // Seed this before the restored views join the window: the selection
         // observer may not have run yet, and becomeFirstResponder() cannot
         // succeed until the view is attached.
-        if terminals.indices.contains(selectedTabIndex),
-           let focusedPane = terminals[selectedTabIndex].focusedPane {
+        if let focusedPane = tabsModel.selectedTab?.focusedPane {
             focusedPane.isLogicallyFocused = true
             Ghostty.logger.info("Set isLogicallyFocused=true on restored terminal \(focusedPane.uuid.uuidString.prefix(8))")
         }
@@ -394,26 +483,42 @@ extension MainView {
             return tab
         }
 
-        guard let rootNode = savedTab.splitTree.root else {
+        // Build the split tree with pending-connection panes
+        var allPanes: [SplitPaneView] = []
+        var liveRoot: SplitTree<SplitPaneView>.Node?
+        if let rootNode = savedTab.splitTree.root {
+            liveRoot = buildNode(from: rootNode, paneViews: &allPanes)
+        }
+
+        let zoomed = savedTab.splitTree.zoomedPath.flatMap { path in
+            liveRoot?.node(at: .init(path: path.map { $0 == .left ? .left : .right }))
+        }
+        var splitTree = SplitTree<SplitPaneView>(root: liveRoot, zoomed: zoomed)
+        for saved in savedTab.splitTree.floating ?? [] {
+            guard saved.frame.count == 4, let node = buildNode(from: saved.node, paneViews: &allPanes) else { continue }
+            let f = saved.frame.map { CGFloat($0) }
+            let layer = SplitTree<SplitPaneView>.Floating(
+                id: saved.id, frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), node: node,
+                title: saved.title ?? "")
+            if saved.isMinimized {
+                splitTree.minimized.append(.init(id: saved.id, title: saved.title ?? FloatingPanes.untitled,
+                                                 mark: node.leaves().first.flatMap { FloatingPanes.mark(of: $0) }, layer: layer))
+            } else {
+                splitTree.floating.append(layer)
+            }
+        }
+
+        // A layout whose tiled panes weren't saved (private pages) takes a
+        // floating group as its layout rather than losing the tab.
+        splitTree = LocalFloatingPanes.settled(splitTree)
+        guard splitTree.root != nil else {
             Ghostty.logger.warning("Skipping empty tab during restoration")
             return nil
         }
 
-        // Build the split tree with pending-connection panes
-        var allPanes: [SplitPaneView] = []
-        guard let liveRoot = buildNode(from: rootNode, paneViews: &allPanes) else {
-            Ghostty.logger.warning("Failed to build split tree for tab \(savedTab.id)")
-            return nil
-        }
-
-        let splitTree = SplitTree<SplitPaneView>(root: liveRoot, zoomed: nil)
-
-        let focused: SplitPaneView?
-        if let focusedId = savedTab.focusedTerminalId {
-            focused = allPanes.first { $0.uuid == focusedId } ?? allPanes.first
-        } else {
-            focused = allPanes.first
-        }
+        // A pane restored minimized waits out of sight; focus one on screen.
+        let shown = splitTree.shownLeaves
+        let focused = savedTab.focusedTerminalId.flatMap { id in shown.first { $0.uuid == id } } ?? shown.first
 
         // Use the restoration initializer so the saved title survives:
         // the initializer calls startObserving(preserveExistingTitle: true)
@@ -456,7 +561,18 @@ extension MainView {
         switch node {
         case .leaf(let leafData):
             // Convert connection config
+            // A pane kind a newer build saved: drop it and keep the rest.
+            if leafData.connectionConfig.type == .unrecognized, leafData.connectionConfig.browserConfig == nil { return nil }
             var connectionConfig = leafData.connectionConfig.toConnectionConfig()
+
+            // Browser pane: no surface; the page loads when the pane is first shown.
+            if case .browser(let browserConfig) = connectionConfig {
+                ResumeDebugLogger.shared.log("buildNode leaf: uuid=\(leafData.terminalId.uuidString.prefix(8)), config=browser")
+                let pane = makeBrowserPane(config: browserConfig, uuid: leafData.terminalId, logicallyFocused: false)
+                pane.userOverrideTitle = leafData.userOverrideTitle
+                paneViews.append(pane)
+                return .leaf(view: pane)
+            }
 
             // Screen Sharing pane: no Ghostty surface. The shared factory
             // wires host-key prompts; `didMoveToWindow` → `connectIfNeeded()`
@@ -466,7 +582,20 @@ extension MainView {
                 let pane = makeVNCPane(
                     config: vncConfig,
                     sourceProfileID: leafData.sourceProfileID,
-                    password: nil,
+                    uuid: leafData.terminalId,
+                    logicallyFocused: false
+                )
+                pane.userOverrideTitle = leafData.userOverrideTitle
+                pane.restorationState = .pendingReconnect
+                paneViews.append(pane)
+                return .leaf(view: pane)
+            }
+
+            if case .kvm(let kvmConfig) = connectionConfig {
+                ResumeDebugLogger.shared.log("buildNode leaf: uuid=\(leafData.terminalId.uuidString.prefix(8)), config=kvm")
+                let pane = makeKVMPane(
+                    config: kvmConfig,
+                    sourceProfileID: leafData.sourceProfileID,
                     uuid: leafData.terminalId,
                     logicallyFocused: false
                 )
@@ -496,6 +625,8 @@ extension MainView {
             case .ec2Console: "ec2Console"
             case .trzszTransfer: "trzszTransfer"
             case .vnc: "vnc"
+            case .kvm: "kvm"
+            case .browser: "browser"
             }
             ResumeDebugLogger.shared.log("buildNode leaf: uuid=\(leafData.terminalId.uuidString.prefix(8)), config=\(configType)")
 
@@ -515,6 +646,7 @@ extension MainView {
             terminalView.setWindowActive(isWindowFocused)
             terminalView.userOverrideTitle = leafData.userOverrideTitle
             terminalView.restoredTrzszLastConnectedAt = leafData.trzszLastConnectedAt
+            terminalView.muxAutoStartFallback = .init(saved: leafData.muxAutoStartFellBack)
             // Remember if this leaf was a live tmux -CC gateway so the session
             // resume path can re-enter control mode (maybeResumeTmuxControlMode).
             terminalView.restoredWasTmuxGateway = (leafData.wasTmuxGateway ?? false) && connectionConfig.isTrzsz
@@ -546,10 +678,10 @@ extension MainView {
             return .leaf(view: terminalView)
 
         case .split(let splitData):
-            guard let leftNode = buildNode(from: splitData.left, paneViews: &paneViews),
-                  let rightNode = buildNode(from: splitData.right, paneViews: &paneViews) else {
-                return nil
-            }
+            let left = buildNode(from: splitData.left, paneViews: &paneViews)
+            let right = buildNode(from: splitData.right, paneViews: &paneViews)
+            // A side that can't be rebuilt collapses the split to the other.
+            guard let leftNode = left, let rightNode = right else { return left ?? right }
 
             let direction: SplitTree<SplitPaneView>.Direction =
                 splitData.direction == .horizontal ? .horizontal : .vertical
@@ -660,9 +792,10 @@ extension MainView {
         geometryRestorePending = false
         let savedFrame = pendingRestoreFrame
         let isFirst = isFirstRestoredWindow
-        // Small settle margin so the stale initial layout is in place before we
-        // drive the change that re-triggers layout.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        // Once the NSWindow is on screen, or as it is ordered in: the stale
+        // layout is in place, and the change lands before or as the window
+        // first shows instead of after. The fallback is the old settle margin.
+        CatalystSceneDelegate.whenWindowOnScreen(scene, fallback: 0.1) {
             Self.applyGeometry(
                 to: scene, savedFrame: savedFrame,
                 isFirstWindow: isFirst, windowId: capturedWindowId)
@@ -702,38 +835,87 @@ extension MainView {
             // restore size only if it differs (no nudge, no flash).
             guard !target.equalTo(current) else { return }
             Ghostty.logger.info("Restored window geometry: \(Int(target.width))x\(Int(target.height))")
-            requestWindowGeometry(scene, target)
+            CatalystSceneDelegate.requestGeometry(target, for: scene)
             return
         }
 
-        // Secondary window: guaranteed two-step ending at the target — restores
-        // size AND reliably triggers the skipped layout pass.
-        //
-        // Prime by nudging the height 1pt *away from the minimum*: shrink only
-        // when there's room below the target, otherwise grow. A naive `height-1`
-        // would drop below Catalyst's minimum (CatalystSceneDelegate.minWindowSize)
-        // for a window already at the minimum height — that request is rejected,
-        // the window never moves, and the final request equals the current frame,
-        // so no layout-triggering change occurs and the blank window stays blank.
-        let minHeight = CatalystSceneDelegate.minWindowSize.height
-        let primedHeight = target.height - 1 >= minHeight ? target.height - 1 : target.height + 1
-        let primed = CGRect(
-            x: target.origin.x, y: target.origin.y,
-            width: target.width, height: primedHeight
-        )
+        // Secondary window: the two-step request restores size AND reliably
+        // triggers the skipped layout pass.
         Ghostty.logger.info("Restored window geometry: \(Int(target.width))x\(Int(target.height))")
-        requestWindowGeometry(scene, primed)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            requestWindowGeometry(scene, target)
-        }
-    }
-
-    private static func requestWindowGeometry(_ scene: UIWindowScene, _ frame: CGRect) {
-        let prefs = UIWindowScene.GeometryPreferences.Mac(systemFrame: frame)
-        scene.requestGeometryUpdate(prefs) { error in
-            Ghostty.logger.warning("Window geometry update failed: \(error.localizedDescription)")
-        }
+        CatalystSceneDelegate.requestGeometry(target, for: scene, forcingLayout: true)
     }
     #endif
 
+}
+
+#if targetEnvironment(macCatalyst)
+extension MainView {
+    /// The whole tab must be local. Reopening a mixed tab could reconnect to
+    /// a remote host, and a projected pane belongs to its server.
+    func canReopenLocalTab(_ tab: TerminalTab) -> Bool {
+        guard !tab.isTmuxGateway, !tab.isTmuxWindow,
+              !tab.isHerdrGateway, !tab.isHerdrWindow,
+              !tab.isHerdrCoreGateway, !tab.isHerdrCoreWindow,
+              !tab.isRexGateway, !tab.isRexWindow, !tab.splitTree.isEmpty else { return false }
+        return tab.splitTree.allSatisfy { pane in
+            guard let terminal = pane.asTerminal, case .local = terminal.connectionConfig else { return false }
+            return !terminal.isMultiplexerPane && !terminal.isHerdrCorePane && !terminal.isRexPane
+                && terminal.localMultiplexerAttachmentForPersistence == nil
+        }
+    }
+
+    func rememberClosedLocalTab(_ tab: TerminalTab) {
+        guard canReopenLocalTab(tab) else { return }
+        let saved = SerializableTab(id: tab.id, title: tab.title, splitTree: tab.splitTree.serialize(),
+                                    focusedTerminalId: tab.focusedPane?.uuid, windowId: windowId)
+        guard saved.terminalCount == tab.splitTree.count else { return }
+        var scrollback: [UUID: Data] = [:]
+        for terminal in tab.splitTree.terminalLeaves {
+            scrollback[terminal.uuid] = ScrollbackPersistenceManager.captureForReopening(terminal)
+        }
+        ClosedLocalTabs.shared.push(.init(tab: saved, scrollback: scrollback,
+                                          theme: themeOverrideManager.getTabTheme(tabId: tab.id),
+                                          group: tabsModel.tabGroupOverrides[tab.id]))
+    }
+
+    @discardableResult
+    func reopenClosedTab() -> Bool {
+        guard let entry = ClosedLocalTabs.shared.last, let tab = restoreTab(entry.tab) else { return false }
+        ClosedLocalTabs.shared.didReopen()
+        for terminal in tab.splitTree.terminalLeaves {
+            terminal.reopenedScrollback = entry.scrollback[terminal.uuid]
+        }
+        if let theme = entry.theme {
+            themeOverrideManager.setTabTheme(tabId: tab.id, themeName: theme)
+        }
+        showConnectionSidebar = false
+        tab.focusedPane?.isLogicallyFocused = true
+        let index = min(selectedTabIndex + 1, terminals.count)
+        terminals.insert(tab, at: index)
+        tabsModel.tabGroupOverrides[tab.id] = entry.group
+        tabsModel.pendingScrollToTabID = tab.id
+        selectedTabIndex = index
+        if let pane = tab.focusedPane { setFocusedPane(pane, inTab: index) }
+        WindowStateManager.shared.markPopulatedStateMaterialized()
+        return true
+    }
+}
+#endif
+
+extension MainView {
+    /// The tab's title, unless it comes from a page that isn't saved: then a
+    /// saved pane's, so a private page's title never reaches disk.
+    static func persistedTitle(of tab: TabModel) -> String {
+        guard let focused = tab.focusedPane as? any ConnectionPane, focused.persistableConnectionConfig == nil else {
+            return tab.title
+        }
+        for pane in tab.splitTree {
+            if let connection = pane as? any ConnectionPane {
+                if connection.persistableConnectionConfig != nil { return connection.paneDisplayName }
+            } else if let terminal = pane.asTerminal {
+                return terminal.userOverrideTitle ?? FloatingPanes.title(of: terminal) ?? terminal.connectionConfig.displayName
+            }
+        }
+        return ""
+    }
 }

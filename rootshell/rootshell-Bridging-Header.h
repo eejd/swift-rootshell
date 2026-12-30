@@ -16,6 +16,33 @@
 // directly would ask for submodules the module map doesn't declare.
 #if !TARGET_OS_MACCATALYST
 #import <ios_system/ios_system.h>
+#if TARGET_OS_IOS
+#include <nvim/SharedGrammars.h>
+#endif
+// Exported by ios_system. Its ios_error.h declaration also remaps libc
+// calls for ported C commands, so don't import that header into Swift.
+bool ios_command_path_allowed(const char *path);
+
+// Exported by the pinned ios_system, declared in its non-umbrella
+// ios_session_manager.h. Borrow the opaque session only while waking it.
+struct _ios_session_ref;
+struct _sessionParameters;
+struct _ios_session_ref *ios_session_get(const void *key);
+struct _sessionParameters *ios_session_get_params(struct _ios_session_ref *ref);
+int ios_session_request_cancel(struct _sessionParameters *session);
+void ios_session_release(struct _ios_session_ref *ref);
+
+static inline void rootshell_cancel_command(ios_command_t *command, const void *key) {
+    // Sets the handle's stop bit, including while waiting to acquire cwd.
+    // A concurrent consumer can own and clear the session root thread
+    // before this producer exits. In that case wake the session directly.
+    if (ios_command_kill(command) == 0) return;
+    struct _ios_session_ref *ref = ios_session_get(key);
+    if (ref) {
+        ios_session_request_cancel(ios_session_get_params(ref));
+        ios_session_release(ref);
+    }
+}
 #endif
 
 // Import Helix editor FFI (iOS/visionOS only, not Catalyst)
@@ -28,17 +55,19 @@
 #if !TARGET_OS_MACCATALYST
 #include <libgit2/git2.h>
 #include <libgit2/git2/sys/errors.h>
+#include <libgit2/git2/sys/config.h>
 #include "Features/Git/GitSSHTransportBridge.h"
 #include "Features/Git/GitTailnetStream.h"
 #endif
 
 // CoreWLAN plugin protocol for Mac Catalyst WiFi info
 #import "Core/Networking/CoreWLANPluginProtocol.h"
+#if TARGET_OS_MACCATALYST
+#import "Features/Browser/Network/BrowserIdentityProvider.h"
+#endif
 
 // DNS resolver for AS number lookups.
-// res_query is a macro in resolv.h and doesn't bridge to Swift properly,
-// so we declare res_9_query directly. Available on all Apple platforms via libresolv.
-int res_9_query(const char *, int, int, unsigned char *, int);
+#include <resolv.h>
 
 // Accessor for ios_system's thread-local FILE* streams.
 // Swift cannot access C __thread variables directly, so we provide inline wrappers.
@@ -129,10 +158,31 @@ void ghostty_surface_set_bottom_inset(ghostty_surface_t surface, double px);
 /// endpoint of the current selection. Returns false if there is no selection.
 bool ghostty_surface_selection_handle_drag_begin(ghostty_surface_t surface, bool dragging_start);
 
-/// Report whether each endpoint of the current selection is within the viewport.
-/// Lets the touch UI show only the visible endpoint's handle for a selection
-/// that spans more than one screen. Returns false if there is no selection.
-bool ghostty_surface_selection_viewport_visibility(ghostty_surface_t surface, bool* start_visible, bool* end_visible);
+static inline uint64_t rootshell_receipt_ring_queued_count(const ghostty_prediction_receipt_ring_s* ring) {
+    return __atomic_load_n(&ring->queued_count, __ATOMIC_SEQ_CST);
+}
+
+static inline uint64_t rootshell_receipt_ring_written_count(const ghostty_prediction_receipt_ring_s* ring) {
+    return __atomic_load_n(&ring->written_count, __ATOMIC_SEQ_CST);
+}
+
+static inline bool rootshell_receipt_ring_read_entry(
+    const ghostty_prediction_receipt_ring_s* ring,
+    uint64_t index,
+    uint64_t* out_target_bytes,
+    uint64_t* out_noted_ns
+) {
+    uint64_t idx = index % GHOSTTY_PREDICTION_RECEIPT_RING_CAP;
+    uint64_t target = __atomic_load_n(&ring->target_bytes[idx], __ATOMIC_SEQ_CST);
+    uint64_t noted = __atomic_load_n(&ring->noted_ns[idx], __ATOMIC_SEQ_CST);
+    uint64_t begin = __atomic_load_n(&ring->write_begin, __ATOMIC_SEQ_CST);
+    if (begin - index > GHOSTTY_PREDICTION_RECEIPT_RING_CAP) {
+        return false;
+    }
+    *out_target_bytes = target;
+    *out_noted_ns = noted;
+    return true;
+}
 
 #ifdef __cplusplus
 }

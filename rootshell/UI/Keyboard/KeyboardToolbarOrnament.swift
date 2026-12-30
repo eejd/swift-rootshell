@@ -19,12 +19,15 @@ extension Notification.Name {
 
 struct KeyboardToolbarOrnament: View {
     let focusedTerminal: Ghostty.TerminalView?
+    /// Any pane kind, including Screen Sharing; routes window-scoped pane actions.
+    let focusedPane: SplitPaneView?
     @Binding var isVisible: Bool
     @State private var toolbarHeight: CGFloat = KeyboardSizes.iPad.toolbar.height
 
     var body: some View {
         KeyboardToolbarRepresentable(
             focusedTerminal: focusedTerminal,
+            focusedPane: focusedPane,
             onDismiss: { isVisible = false },
             onHeightChanged: { newHeight in
                 withAnimation(.easeInOut(duration: 0.25)) {
@@ -40,7 +43,9 @@ struct KeyboardToolbarOrnament: View {
 // MARK: - UIViewRepresentable
 
 struct KeyboardToolbarRepresentable: UIViewRepresentable {
+    @Setting(Settings.Dictation.enabled) private var dictationEnabled
     let focusedTerminal: Ghostty.TerminalView?
+    let focusedPane: SplitPaneView?
     let onDismiss: () -> Void
     let onHeightChanged: (CGFloat) -> Void
 
@@ -75,12 +80,32 @@ struct KeyboardToolbarRepresentable: UIViewRepresentable {
             coordinator?.focusedTerminal?.paste(nil)
         }
 
+        toolbar.onDictationRequested = { [weak coordinator] in
+            coordinator?.focusedTerminal?.menuToggleDictation(nil)
+        }
+
         toolbar.onToggleFullScreenRequested = { [weak toolbar] in
             NotificationCenter.default.post(name: .toggleFullScreen, object: toolbar)
         }
 
         toolbar.onToggleTabBarRequested = { [weak toolbar] in
             NotificationCenter.default.post(name: .toggleTabBar, object: toolbar)
+        }
+
+        toolbar.onChoosePaneToZoomRequested = { [weak coordinator] in
+            // The pane, not the toolbar, identifies the window with several open.
+            guard let pane = coordinator?.focusedPane else { return }
+            NotificationCenter.default.post(name: .choosePaneToZoom, object: pane)
+        }
+
+        toolbar.onTogglePaneZoomRequested = { [weak coordinator] in
+            guard let pane = coordinator?.focusedPane else { return }
+            NotificationCenter.default.post(name: .togglePaneZoom, object: pane)
+        }
+
+        toolbar.onEqualizePanesRequested = { [weak coordinator] in
+            guard let pane = coordinator?.focusedPane else { return }
+            NotificationCenter.default.post(name: .equalizeSplits, object: pane)
         }
 
         toolbar.onNewConnectionRequested = { [weak toolbar] in
@@ -92,16 +117,15 @@ struct KeyboardToolbarRepresentable: UIViewRepresentable {
         }
 
         toolbar.onComposeRequested = { [weak coordinator] in
-            guard let terminal = coordinator?.focusedTerminal else { return }
-            if terminal.showComposeOverlay {
-                terminal.becomeFirstResponder()
-            }
-            terminal.showComposeOverlay.toggle()
-            NotificationCenter.default.post(name: .ghosttyComposeStateChanged, object: terminal)
+            coordinator?.focusedTerminal?.toggleComposeOverlay()
         }
 
         toolbar.onToggleMouseCaptureRequested = { [weak coordinator] in
             coordinator?.focusedTerminal?.toggleMouseReporting()
+        }
+
+        toolbar.onTrackpadCursorRequested = { [weak coordinator] in
+            coordinator?.focusedTerminal?.toggleTrackpadCursor()
         }
 
         toolbar.onAIAgentRequested = { [weak toolbar] in
@@ -118,6 +142,14 @@ struct KeyboardToolbarRepresentable: UIViewRepresentable {
 
         toolbar.onHTTPCaptureRequested = { [weak toolbar] in
             NotificationCenter.default.post(name: .toggleHTTPCapture, object: toolbar)
+        }
+
+        toolbar.onGitDiffRequested = { [weak toolbar] in
+            NotificationCenter.default.post(name: .toggleGitDiff, object: toolbar)
+        }
+
+        toolbar.onImageGalleryRequested = { [weak coordinator] in
+            coordinator?.focusedTerminal?.toggleImageGallery()
         }
 
         toolbar.onModifiersChanged = { [weak coordinator] modifiers in
@@ -146,15 +178,24 @@ struct KeyboardToolbarRepresentable: UIViewRepresentable {
 
         // Update delegate target when focused terminal changes
         coordinator.focusedTerminal = terminal
+        coordinator.focusedPane = focusedPane
+        toolbar.context = (focusedPane as? any RemoteScreenPane)?.keyboardToolbarContext ?? .terminal
+        if coordinator.dictationEnabled != dictationEnabled {
+            coordinator.dictationEnabled = dictationEnabled
+            toolbar.rebuildForCurrentWidth()
+        }
 
         // Give the terminal a back-reference for clearOneShotModifiers
         terminal?.externalToolbar = toolbar
+        toolbar.setMouseCaptureOverrideActive(terminal?.mouseCaptureOverrideActive ?? false)
     }
 
     // MARK: - Coordinator
 
     class Coordinator: KeyboardButtonDelegate {
+        var dictationEnabled: Bool?
         weak var focusedTerminal: Ghostty.TerminalView?
+        weak var focusedPane: SplitPaneView?
         weak var toolbar: KeyboardToolbarView?
         var onHeightChanged: ((CGFloat) -> Void)?
         private var layoutChangeObserver: NSObjectProtocol?
@@ -188,6 +229,16 @@ struct KeyboardToolbarRepresentable: UIViewRepresentable {
 
         func sendRawData(_ data: Data) {
             focusedTerminal?.sendRawData(data)
+        }
+
+        func sendKeyCombo(_ combo: SequenceStep.KeyCombo) -> Bool {
+            focusedTerminal?.sendKeyCombo(combo) ?? false
+        }
+
+        var pasteIsLate: Bool { focusedTerminal?.pasteIsLate ?? false }
+
+        func sendSequenceData(_ data: Data) {
+            focusedTerminal?.sendSequenceData(data)
         }
     }
 }

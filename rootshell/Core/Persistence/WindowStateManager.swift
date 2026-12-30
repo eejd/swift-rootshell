@@ -208,7 +208,7 @@ final class WindowStateManager {
     // MARK: - Saving State
 
     /// Save all window states to disk
-    func saveAllState() {
+    func saveAllState(skipUnchanged: Bool = false) {
         // Check if session persistence is enabled
         guard Self.isSessionPersistenceEnabled else {
             Self.logger.debug("Session persistence disabled, skipping save")
@@ -278,7 +278,7 @@ final class WindowStateManager {
         // use MainViewLifecycle's explicit background task; autosave must not ask
         // UIKit for one during scene updates.
         Task.detached(priority: .utility) {
-            let didWrite = Self.writeStateToDisk(state)
+            let didWrite = Self.writeStateToDisk(state, skipUnchanged: skipUnchanged)
 
             // Only advance the debounce timestamp after a successful write,
             // so a transient I/O failure lets the next save retry immediately
@@ -313,6 +313,7 @@ final class WindowStateManager {
             // Reset to distantPast would let them through; Date() ensures
             // only snapshots gathered after this clear can write.
             Self._lastWrittenAt = Date()
+            Self._lastPersistedState = nil
 
             do {
                 if FileManager.default.fileExists(atPath: url.path) {
@@ -335,6 +336,7 @@ final class WindowStateManager {
         Self.writeQueue.sync {
             // Advance high-water mark so in-flight saves don't resurrect the file.
             Self._lastWrittenAt = Date()
+            Self._lastPersistedState = nil
 
             guard FileManager.default.fileExists(atPath: url.path) else {
                 Self.logger.info("No state file to quarantine")
@@ -367,6 +369,15 @@ final class WindowStateManager {
         guard !hasAttemptedLoad else { return }
         hasAttemptedLoad = true
         _ = loadSavedState()
+        #if targetEnvironment(macCatalyst)
+        // The undo stack lasts one process. Preserve even long-idle panes
+        // from saved windows, including ones that have yet to be created.
+        let keepHistory = Self.isSessionPersistenceEnabled && SettingsStore.shared.value(Settings.SessionRestore.localShellHistory)
+        if !keepHistory || hasAttemptedLoad {
+            let ids = keepHistory ? pendingRestoration?.allTerminalIds ?? [] : []
+            LocalShellHistory.removeOrphans(keeping: ids)
+        }
+        #endif
     }
 
     /// Load saved state from disk (call once at app launch)
@@ -395,11 +406,22 @@ final class WindowStateManager {
             }
             KeychainManager.shared.cleanupOrphanedTrzszSessions(activeTerminalIds: [])
             ScrollbackPersistenceManager.shared.cleanupOrphanedFiles(activeTerminalIds: [])
+            BrowserStateStore.cleanupOrphanedFiles(activeTerminalIds: [])
+            return nil
+        }
+
+        // Unreadable (protected data while locked) is not corruption: keep the
+        // file, scrollback, and resume credentials, and let a later call retry.
+        let data: Data
+        do {
+            data = try Data(contentsOf: stateFileURL)
+        } catch {
+            Self.logger.error("Saved state unreadable, keeping it for a retry: \(error.localizedDescription)")
+            hasAttemptedLoad = false
             return nil
         }
 
         do {
-            let data = try Data(contentsOf: stateFileURL)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             let state = try decoder.decode(AppWindowState.self, from: data)
@@ -412,6 +434,7 @@ final class WindowStateManager {
                 KeychainManager.shared.cleanupOrphanedMoshSessions(activeTerminalIds: [])
                 KeychainManager.shared.cleanupOrphanedTrzszSessions(activeTerminalIds: [])
                 ScrollbackPersistenceManager.shared.cleanupOrphanedFiles(activeTerminalIds: [])
+                BrowserStateStore.cleanupOrphanedFiles(activeTerminalIds: [])
                 return nil
             }
 
@@ -424,6 +447,7 @@ final class WindowStateManager {
                 KeychainManager.shared.cleanupOrphanedMoshSessions(activeTerminalIds: [])
                 KeychainManager.shared.cleanupOrphanedTrzszSessions(activeTerminalIds: [])
                 ScrollbackPersistenceManager.shared.cleanupOrphanedFiles(activeTerminalIds: [])
+                BrowserStateStore.cleanupOrphanedFiles(activeTerminalIds: [])
                 return nil
             }
 
@@ -437,6 +461,7 @@ final class WindowStateManager {
 
             // Clean up orphaned scrollback files (terminals not in saved state)
             ScrollbackPersistenceManager.shared.cleanupOrphanedFiles(activeTerminalIds: activeTerminalIds)
+            BrowserStateStore.cleanupOrphanedFiles(activeTerminalIds: activeTerminalIds)
 
             Self.logger.info("Loaded saved state: \(state.summary), saved \(self.formatAge(state.savedAt)) ago")
 
@@ -448,6 +473,9 @@ final class WindowStateManager {
             requestedRegularRestorationWindowCount = 0
             regularRestorationActivationRetryCount = 0
             restoreFrameConnectIndex = 0
+            #if !CHINA_BUILD
+            TailnetInAppEngine.shared.prewarmIfNeeded(for: state)
+            #endif
             return state
 
         } catch {
@@ -457,6 +485,7 @@ final class WindowStateManager {
             KeychainManager.shared.cleanupOrphanedMoshSessions(activeTerminalIds: [])
             KeychainManager.shared.cleanupOrphanedTrzszSessions(activeTerminalIds: [])
             ScrollbackPersistenceManager.shared.cleanupOrphanedFiles(activeTerminalIds: [])
+            BrowserStateStore.cleanupOrphanedFiles(activeTerminalIds: [])
             return nil
         }
     }
@@ -485,6 +514,7 @@ final class WindowStateManager {
         guard Self.isSessionPersistenceEnabled else {
             Self.logger.debug("Session persistence disabled, skipping restoration")
             ScrollbackPersistenceManager.shared.cleanupOrphanedFiles(activeTerminalIds: [])
+            BrowserStateStore.cleanupOrphanedFiles(activeTerminalIds: [])
             return nil
         }
 
@@ -651,7 +681,7 @@ final class WindowStateManager {
             guard let self = self else { return }
             guard UIApplication.shared.applicationState == .active else { return }
             Task { @MainActor in
-                self.saveAllState()
+                self.saveAllState(skipUnchanged: true)
             }
         }
     }
@@ -774,14 +804,17 @@ extension WindowStateManager {
     /// is serialized through writeQueue — never accessed from the main actor.
     nonisolated(unsafe) private static var _lastWrittenAt = Date.distantPast
 
+    /// Last successful disk write on writeQueue, excluding skipped snapshots.
+    nonisolated(unsafe) private static var _lastPersistedState: AppWindowState?
+
     /// Write pre-gathered state to disk. Can be called from any thread.
     /// Serialized: stale-check + write + high-water update are atomic with respect
     /// to concurrent callers, so out-of-order detached tasks cannot overwrite fresher state.
     /// Returns `true` if the snapshot was persisted (or intentionally skipped due to
-    /// staleness); returns `false` on a caught I/O error so callers can
+    /// staleness or unchanged content); returns `false` on a caught I/O error so callers can
     /// avoid advancing a retry-debounce timer on failure.
     @discardableResult
-    nonisolated static func writeStateToDisk(_ state: AppWindowState) -> Bool {
+    nonisolated static func writeStateToDisk(_ state: AppWindowState, skipUnchanged: Bool = false) -> Bool {
         writeQueue.sync { () -> Bool in
             if state.savedAt <= _lastWrittenAt {
                 logger.debug("Skipping stale background state write (savedAt already superseded)")
@@ -790,6 +823,17 @@ extension WindowStateManager {
 
             let fileURL = GhosttyStorageLocation.url(forRelativePath: "window_state.json")
             let ghosttyDir = fileURL.deletingLastPathComponent()
+
+            // Bound the lag in savedAt after a crash to one 15-minute refresh
+            // interval during normal autosaving. Lifecycle saves refresh immediately.
+            if skipUnchanged, let previous = _lastPersistedState,
+               state.savedAt.timeIntervalSince(previous.savedAt) < 15 * 60,
+               state.version == previous.version, state.windows == previous.windows,
+               FileManager.default.fileExists(atPath: fileURL.path) {
+                // Reject older in-flight changes even when this snapshot needs no write.
+                _lastWrittenAt = state.savedAt
+                return true
+            }
 
             do {
                 let encoder = JSONEncoder()
@@ -802,6 +846,7 @@ extension WindowStateManager {
 
                 // Advance only after successful write so a failure leaves room for fallback.
                 _lastWrittenAt = state.savedAt
+                _lastPersistedState = state
 
                 logger.info("Background state save completed: \(state.summary)")
                 return true

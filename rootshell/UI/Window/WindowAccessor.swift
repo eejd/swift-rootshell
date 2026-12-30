@@ -31,16 +31,7 @@ extension WindowAccessor {
     @MainActor
     static func keyState(forSceneSessionId sceneSessionId: String) -> Bool? {
         guard !sceneSessionId.isEmpty else { return nil }
-        guard let nsAppClass = NSClassFromString("NSApplication") as? NSObject.Type,
-              let sharedApp = nsAppClass.value(forKey: "sharedApplication") as? NSObject,
-              let windows = sharedApp.value(forKey: "windows") as? [NSObject] else {
-            return nil
-        }
-
-        guard let nsWindow = windows.first(where: { WindowAccessor.sceneSessionId(for: $0) == sceneSessionId }) else {
-            return nil
-        }
-
+        guard let nsWindow = nsWindow(forSceneSessionId: sceneSessionId) else { return nil }
         return (nsWindow.value(forKey: "isKeyWindow") as? Bool) == true
     }
 
@@ -55,6 +46,59 @@ extension WindowAccessor {
     /// re-claim their true windows.
     static func clearSceneSessionClaim(for nsWindow: NSObject) {
         objc_setAssociatedObject(nsWindow, &sceneSessionIdKey, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    /// Tags an NSWindow for a scene that has no `WindowAccessor` of its own
+    /// (the Settings window), so the lookups above resolve it and terminal
+    /// windows' accessors leave it alone.
+    static func setSceneSessionClaim(_ sceneSessionId: String, for nsWindow: NSObject) {
+        objc_setAssociatedObject(nsWindow, &sceneSessionIdKey, sceneSessionId, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    @MainActor
+    static func nsWindow(forSceneSessionId sceneSessionId: String) -> NSObject? {
+        guard !sceneSessionId.isEmpty else { return nil }
+        return applicationWindows().first { WindowAccessor.sceneSessionId(for: $0) == sceneSessionId }
+    }
+
+    @MainActor
+    static func applicationWindows() -> [NSObject] {
+        guard let nsAppClass = NSClassFromString("NSApplication") as? NSObject.Type,
+              let sharedApp = nsAppClass.value(forKey: "sharedApplication") as? NSObject,
+              let windows = sharedApp.value(forKey: "windows") as? [NSObject] else {
+            return []
+        }
+        return windows
+    }
+
+    /// Full-frame match (x, y, width, height) between an NSWindow and a
+    /// scene's `systemFrame`. x and size compare directly; y goes through the
+    /// bottom-left/top-left flip of the primary screen, and fails closed when
+    /// that screen can't be resolved so a same-sized window at another height
+    /// never matches.
+    static func frameMatches(_ window: NSObject, systemFrame: CGRect) -> Bool {
+        guard let frame = (window.value(forKey: "frame") as? NSValue)?.cgRectValue else {
+            return false
+        }
+        let tolerance: CGFloat = 1.5
+        guard abs(frame.width - systemFrame.width) <= tolerance,
+              abs(frame.height - systemFrame.height) <= tolerance,
+              abs(frame.origin.x - systemFrame.origin.x) <= tolerance,
+              let screenHeight = primaryScreenHeight() else {
+            return false
+        }
+        let expectedY = screenHeight - systemFrame.maxY
+        return abs(frame.origin.y - expectedY) <= tolerance
+    }
+
+    private static func primaryScreenHeight() -> CGFloat? {
+        guard let nsScreenClass = NSClassFromString("NSScreen") as? NSObject.Type,
+              let screens = nsScreenClass.value(forKey: "screens") as? [NSObject],
+              let primary = screens.first,
+              let frame = (primary.value(forKey: "frame") as? NSValue)?.cgRectValue else {
+            return nil
+        }
+        return frame.height
     }
 }
 
@@ -75,6 +119,7 @@ private struct WindowConfigSignature: Equatable {
     var tabCount: Int
     var tabsInTitlebar: Bool
     var tabBarHidden: Bool
+    var tabBarPosition: TabBarPosition
     var hideTitleBar: Bool
     var topTabStyle: TopTabStyle
 }
@@ -91,14 +136,7 @@ struct WindowAccessor: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        #if targetEnvironment(macCatalyst)
-        (uiView as? TransparentWindowView)?.updateWindowTitle(windowTitle)
-        #else
-        if let transparentView = uiView as? TransparentWindowView {
-            transparentView.pendingSceneTitle = windowTitle
-            transparentView.applySceneTitle()
-        }
-        #endif
+        (uiView as? TransparentWindowView)?.setWindowTitle(windowTitle)
     }
 }
 
@@ -115,6 +153,45 @@ private class TransparentWindowView: UIView {
     /// runs on every SwiftUI update of the accessor, and the OS-side write
     /// (FrontBoard scene settings / AppKit titlebar) is far from free.
     private var lastAppliedTitle: String?
+
+    /// The OS-level title shows only in the app switcher, dock menu and
+    /// Mission Control, never in the window, so a title that keeps changing
+    /// (a spinner) is written through at most this often.
+    private static let osTitleInterval: TimeInterval = 1
+    private var lastOSTitleWriteUptime: TimeInterval = 0
+    private var osTitleTask: Task<Void, Never>?
+
+    /// Title from SwiftUI. The first change is written at once; changes
+    /// inside the interval land together when it ends.
+    func setWindowTitle(_ title: String) {
+        #if targetEnvironment(macCatalyst)
+        pendingWindowTitle = title
+        #else
+        pendingSceneTitle = title
+        #endif
+        guard title != lastAppliedTitle, osTitleTask == nil else { return }
+        let wait = Self.osTitleInterval
+            - (ProcessInfo.processInfo.systemUptime - lastOSTitleWriteUptime)
+        guard wait > 0 else {
+            writePendingWindowTitle()
+            return
+        }
+        osTitleTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(wait))
+            guard let self, !Task.isCancelled else { return }
+            self.osTitleTask = nil
+            self.writePendingWindowTitle()
+        }
+    }
+
+    private func writePendingWindowTitle() {
+        lastOSTitleWriteUptime = ProcessInfo.processInfo.systemUptime
+        #if targetEnvironment(macCatalyst)
+        if let title = pendingWindowTitle { updateWindowTitle(title) }
+        #else
+        applySceneTitle()
+        #endif
+    }
 
     #if targetEnvironment(macCatalyst)
     /// Window title to apply once the view is in a window (macCatalyst)
@@ -457,6 +534,7 @@ private class TransparentWindowView: UIView {
             tabCount: SessionTracker.shared.tabCount(forSceneSessionId: sceneSessionId),
             tabsInTitlebar: store.get(Settings.Window.tabsInTitlebar),
             tabBarHidden: store.get(Settings.Tabs.barHidden),
+            tabBarPosition: store.get(Settings.Tabs.barPosition),
             hideTitleBar: store.get(Settings.Window.hideTitleBar),
             topTabStyle: store.get(Settings.Tabs.topTabStyle)
         )
@@ -548,6 +626,10 @@ private class TransparentWindowView: UIView {
         // configuring that dead window left reopened windows opaque (#279).
         // Drop the claim from an invisible window and fall through to claim
         // the live one.
+        #if targetEnvironment(macCatalyst)
+        // Settings tags its own window first, so no path below takes it.
+        SettingsWindowController.shared.claimWindowIfNeeded()
+        #endif
         var claimedWindow = windows.first(where: { window in
             let storedId = objc_getAssociatedObject(window, &sceneSessionIdKey) as? String
             return storedId == sceneSessionId
@@ -574,6 +656,11 @@ private class TransparentWindowView: UIView {
                 Self.logger.debug("Only NSWindow is the visor's; waiting to claim")
                 return
             }
+            #endif
+            #if targetEnvironment(macCatalyst)
+            // Nor the Settings window, when it is the only one open as a
+            // terminal window connects.
+            if SettingsWindowController.shared.ownsWindow(candidate) { return }
             #endif
             nsWindow = candidate
             objc_setAssociatedObject(nsWindow, &sceneSessionIdKey, sceneSessionId, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
@@ -1364,7 +1451,8 @@ private class TransparentWindowView: UIView {
 
         // Configure window dragging behavior
         let tabsInTitlebar = store.get(Settings.Window.tabsInTitlebar)
-        let tabBarHidden = store.get(Settings.Tabs.barHidden)
+        // A bottom tab bar leaves the titlebar as bare as a hidden one.
+        let tabBarHidden = store.get(Settings.Tabs.barHidden) || store.get(Settings.Tabs.barPosition) == .bottom
         let topTabStyle = store.get(Settings.Tabs.topTabStyle)
         configureTitlebarSeparator(
             for: window,

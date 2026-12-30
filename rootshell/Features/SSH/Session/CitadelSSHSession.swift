@@ -18,7 +18,7 @@ import os.log
 /// SSH session that uses Citadel's high-level API for connections
 /// Supports jump host (ProxyJump) functionality via Citadel's jump() method
 @MainActor
-final class CitadelSSHSession: SSHTerminalSession {
+final class CitadelSSHSession: SSHTerminalSession, MainChannelReplacing {
     private nonisolated static let logger = Logger(subsystem: "com.rootshell", category: "CitadelSSHSession")
 
     /// Overall connection timeout for Citadel connections
@@ -29,21 +29,47 @@ final class CitadelSSHSession: SSHTerminalSession {
     let pty: TerminalPTY
     let config: SSHConfig
 
-    private(set) var isRunning: Bool = false
+    private(set) var isRunning: Bool = false {
+        didSet { directInput.setRunning(isRunning) }
+    }
     private(set) var client: SSHClient?
     private var jumpClient: SSHClient? // Keep reference to jump client for cleanup
     private var sessionTask: Task<Void, Never>?
-    private var stdinWriter: TTYStdinWriter?
+    private var silenceCheckTask: Task<Void, Never>?
+    /// When the connection last delivered anything, on any channel.
+    private let receiveClock = ReceiveClock()
+    /// Last measured round trip in seconds, if health monitoring is on.
+    private(set) var roundTrip: TimeInterval?
+    /// Drops a connection attempt whose server goes silent. Set for
+    /// reconnects of a multiplexer's gateway, whose panes wait for it; the
+    /// login budget alone would let one hang for minutes.
+    var limitsHandshakeSilence = false
+    private static let handshakeSilence: Duration = .seconds(15)
+    /// Once a login is under way the silence may be a security key waiting
+    /// for a touch.
+    private static let loginSilence: Duration = .seconds(60)
+    private var handshake: SSHHandshakeProgress?
+    /// Questions now waiting for the user.
+    private var openPrompts = 0
+    // Citadel exposes bidirectional exec, but its shell writer can only
+    // close the entire session. Retain the transport for a plain shell request.
+    private var shellTransport: Channel?
+    private var needsShellChannel: Bool { config.shellOptions.noTTY && config.effectiveExecCommand == nil }
+    private var execInput: Channel?
+    private var stdinWriter: TTYStdinWriter? {
+        didSet { directInput.setWriter(stdinWriter) }
+    }
 
-    /// Ordered stdin pipeline: `sendInput` yields into this stream and a
-    /// single task performs the writes sequentially (mirrors SSHSession's
-    /// stdin AsyncStream). One unstructured Task per write raced: MainActor
-    /// serializes task STARTS, but `TTYStdinWriter.write` is a nonisolated
-    /// async function (hops off the actor), so once task A suspended at the
-    /// write, task B could start and both writes raced to the NIO event loop
-    /// — large pastes could reach the channel out of order.
-    private var stdinStreamContinuation: AsyncStream<ByteBuffer>.Continuation?
-    private var stdinWriterTask: Task<Void, Never>?
+    /// Lock-protected outbound stdin + escape-filter state shared between
+    /// `MainActor` (`sendInput`) and off-main fast paths (`TerminalResponsePipeline`
+    /// on `readQueue`). Calls `TTYStdinWriter.writeImmediate(_:)` directly onto the
+    /// channel's `.userInteractive` NIO event loop, eliminating `AsyncStream`,
+    /// `Task.detached`, `EventLoopPromise`, and `.contentProcessed` blocking.
+    private let directInput = CitadelSSHDirectInputState()
+
+    /// Tracks the live channel's inbound output state so `adoptReplacement` and
+    /// `cleanup` can suppress late closing bytes synchronously.
+    private var activeOutputState: DirectChannelOutputState?
 
     /// Window changes had the same race as stdin: a Task per `setSize` could
     /// deliver the keyboard-up grid after the dismissed-keyboard grid, leaving
@@ -57,6 +83,8 @@ final class CitadelSSHSession: SSHTerminalSession {
 
     // Agent forwarding
     private var agentManager: SSHAgentManager?
+    /// Pump for `agentManager.approvalRequests`; the stream never finishes, so cancel in cleanup().
+    private var agentApprovalTask: Task<Void, Never>?
 
     // GPG agent forwarding (Unix-socket forward via Citadel streamlocal)
     private var gpgAgentManager: GPGAgentManager?
@@ -84,6 +112,22 @@ final class CitadelSSHSession: SSHTerminalSession {
 
     // Port forwarding
     private var portForwardManager: PortForwardManager?
+
+    /// Created on demand when the remote-port status bar starts a forward and
+    /// the connection has no configured forwards to reuse.
+    private var adHocPortForwardManager: PortForwardManager?
+
+    /// Status-bar forwards reuse the configured manager when there is one, so
+    /// both kinds share the same SSH client and teardown. An on-demand manager
+    /// that already exists wins, so its forwards stay findable.
+    func adHocForwarding(create: Bool) -> AdHocForwarding? {
+        if let adHocPortForwardManager { return adHocPortForwardManager }
+        if let portForwardManager { return portForwardManager }
+        guard create, let client else { return nil }
+        let manager = PortForwardManager(client: client, config: .none)
+        adHocPortForwardManager = manager
+        return manager
+    }
 
     // Connection health monitoring
     private var healthMonitor: ConnectionHealthMonitor?
@@ -158,6 +202,11 @@ final class CitadelSSHSession: SSHTerminalSession {
     var onBell: (() -> Void)?
     var onSessionEnd: (() -> Void)?
     var onReady: (() -> Void)?
+    var onClientDiagnostic: ((String) -> Void)?
+
+    /// A target can reject authentication after every jump succeeded.
+    /// Track the hop being dialed until we start the target handshake.
+    private var connectingJumpHost: String?
 
     // Error callback for connection issues
     var onError: ((Error) -> Void)?
@@ -198,18 +247,24 @@ final class CitadelSSHSession: SSHTerminalSession {
             hostKeyAlgorithm: negotiatedHostKey,
             cipherAlgorithm: negotiatedCipher,
             macAlgorithm: negotiatedMac,
-            agentForwardingEnabled: config.agentConfig.enabled
+            agentForwardingEnabled: config.agentConfig.enabled,
+            extraJumpHops: (config.extraJumpHosts ?? []).map { "\($0.host):\($0.port)" }
         ))
     }
 
     /// Flag to track if stop() was called by user action (vs unexpected disconnect)
     private var userInitiatedStop: Bool = false
 
-    /// Flag to track if we received an exit status from the shell (indicates normal exit vs network failure)
-    private var receivedExitStatus: Bool = false
+    /// A missing status distinguishes transport failure from a remote command exit.
+    private(set) var remoteExitStatus: Int32?
 
-    // OpenSSH-style escape-character filter (~. disconnect, ~? help, etc.)
-    private let escapeFilter = SSHEscapeFilter()
+    /// The PTY channel that owns stdin and output. An adopted replacement
+    /// takes over its own generation, so an older channel cannot end the session.
+    private var mainChannelGeneration = 0
+    /// Last generation handed out; every swap attempt gets a fresh one, so an
+    /// abandoned attempt that finishes late never matches the live channel.
+    private var lastMainChannelGeneration = 0
+    private var pendingChannelSwap: MainChannelSwap?
 
     /// Ensures onSessionEnd fires at most once. Set by `fireSessionEnd()`.
     private var didFireSessionEnd: Bool = false
@@ -258,30 +313,35 @@ final class CitadelSSHSession: SSHTerminalSession {
     }
 
     private func wireEscapeFilter() {
-        escapeFilter.onEcho = { [weak self] text in
-            self?.onOutput?(text)
-        }
-        escapeFilter.onDisconnect = { [weak self] in
-            // Defer the teardown to the next main-actor turn so sendInput unwinds
-            // cleanly before stop() starts tearing down the transport.
-            Task { @MainActor in
-                self?.stop()
+        let sink = outputSink
+        directInput.configureHandlers(
+            onEcho: { text in
+                sink.emit(Data(text.utf8))
+            },
+            onDisconnect: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.stop()
+                }
+            },
+            onShowConnectionInfo: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.onOutput?(self.formatConnectionInfoForEcho())
+                }
+            },
+            onListForwards: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.onOutput?(self.formatForwardsForEcho())
+                }
             }
-        }
-        escapeFilter.onShowConnectionInfo = { [weak self] in
-            guard let self else { return }
-            self.onOutput?(self.formatConnectionInfoForEcho())
-        }
-        escapeFilter.onListForwards = { [weak self] in
-            guard let self else { return }
-            self.onOutput?(self.formatForwardsForEcho())
-        }
+        )
     }
 
     private func formatConnectionInfoForEcho() -> String {
         var lines: [String] = []
         lines.append("\(config.username)@\(config.host):\(config.port)")
-        if let jump = config.jumpHost {
+        for jump in config.jumpChain {
             lines.append("via: \(jump.username)@\(jump.host):\(jump.port)")
         }
         if let kex = negotiatedKeyExchange { lines.append("kex:    \(kex)") }
@@ -311,16 +371,16 @@ final class CitadelSSHSession: SSHTerminalSession {
         guard !isRunning else { return }
 
         // Reset flags for new session
-        receivedExitStatus = false
+        remoteExitStatus = nil
         userInitiatedStop = false
         didFireSessionEnd = false
-        escapeFilter.reset()
+        directInput.resetEscapeFilter()
 
         Self.logger.info("Starting Citadel SSH connection to \(self.config.displayName)")
         SSHDebugLogger.shared.logMarker(
             "SSH START host=\(config.host) port=\(config.port) user=\(config.username) (Citadel path)"
         )
-        if let jump = config.jumpHost {
+        for jump in config.jumpChain {
             SSHDebugLogger.shared.event(
                 "CONN",
                 "jump host configured: \(jump.username)@\(jump.host):\(jump.port)"
@@ -385,22 +445,28 @@ final class CitadelSSHSession: SSHTerminalSession {
             self.client = finalClient
             self.connectionStartTime = Date()
 
-            // Query negotiated algorithms from Citadel client
-            do {
-                if let algos = try await finalClient.getNegotiatedAlgorithms() {
-                    self.negotiatedKeyExchange = algos.keyExchange
-                    self.negotiatedHostKey = algos.hostKey
-                    self.negotiatedCipher = algos.cipher
-                    self.negotiatedMac = algos.mac
-                    Self.logger.info("Negotiated algorithms - KEX: \(algos.keyExchange), HostKey: \(algos.hostKey), Cipher: \(algos.cipher), MAC: \(algos.mac ?? "none")")
-                    SSHDebugLogger.shared.event(
-                        "KEX",
-                        "negotiated kex=\(algos.keyExchange) hostKey=\(algos.hostKey) cipher=\(algos.cipher) mac=\(algos.mac ?? "none")"
-                    )
+            // Read negotiated algorithms synchronously from the cached snapshot
+            // captured at auth completion (avoids an extra event-loop round-trip
+            // before opening the PTY). Fall back to the async query only if nil.
+            var negotiatedAlgos = finalClient.negotiatedAlgorithms
+            if negotiatedAlgos == nil {
+                do {
+                    negotiatedAlgos = try await finalClient.getNegotiatedAlgorithms()
+                } catch {
+                    Self.logger.warning("Could not query negotiated algorithms: \(error.localizedDescription)")
+                    SSHDebugLogger.shared.event("KEX", "query failed: \(error.localizedDescription)")
                 }
-            } catch {
-                Self.logger.warning("Could not query negotiated algorithms: \(error.localizedDescription)")
-                SSHDebugLogger.shared.event("KEX", "query failed: \(error.localizedDescription)")
+            }
+            if let algos = negotiatedAlgos {
+                self.negotiatedKeyExchange = algos.keyExchange
+                self.negotiatedHostKey = algos.hostKey
+                self.negotiatedCipher = algos.cipher
+                self.negotiatedMac = algos.mac
+                Self.logger.info("Negotiated algorithms - KEX: \(algos.keyExchange), HostKey: \(algos.hostKey), Cipher: \(algos.cipher), MAC: \(algos.mac ?? "none")")
+                SSHDebugLogger.shared.event(
+                    "KEX",
+                    "negotiated kex=\(algos.keyExchange) hostKey=\(algos.hostKey) cipher=\(algos.cipher) mac=\(algos.mac ?? "none")"
+                )
             }
 
             // Second race-window check: getNegotiatedAlgorithms() above is an
@@ -422,8 +488,22 @@ final class CitadelSSHSession: SSHTerminalSession {
 
             isRunning = true
 
-            // Start PTY session
-            startPTYSession()
+            if config.shellOptions.noSession {
+                // -N keeps just the transport and forwards alive, without
+                // requesting a session channel or starting a remote shell.
+                finalClient.onDisconnect { [weak self] in
+                    Task { @MainActor [weak self] in self?.stop() }
+                }
+                if let manager = startConnectionServices() {
+                    try await manager.waitForActiveForward()
+                }
+                try Task.checkCancellation()
+                guard isRunning, finalClient.isConnected else { stop(); return }
+                transition(to: .running)
+                onReady?()
+            } else {
+                startPTYSession()
+            }
 
         } catch is CancellationError {
             // Bootstrap was cancelled. Three paths reach here:
@@ -517,6 +597,7 @@ final class CitadelSSHSession: SSHTerminalSession {
             )
 
             // Signal connecting to jump host
+            connectingJumpHost = jumpConfig.host
             transition(to: .connecting(host: jumpConfig.host, isJumpHost: true))
 
             // Step 1: Connect to jump host
@@ -549,32 +630,23 @@ final class CitadelSSHSession: SSHTerminalSession {
             let jumpChannel = try await MPTCPBootstrap.connectPlainChannel(
                 host: jumpConnectHost,
                 port: jumpConfig.port,
-                timeout: min(timeout, Self.tcpConnectTimeoutCap)
+                timeout: min(timeout, Self.tcpConnectTimeoutCap),
+                interactive: true
             )
             if Task.isCancelled {
                 try? await jumpChannel.close()
                 throw CancellationError()
             }
-            var jumpSettings = SSHClientSettings(
-                host: jumpConnectHost,
-                port: jumpConfig.port,
-                authenticationMethod: { jumpAuth },
-                hostKeyValidator: jumpHostKeyValidator
-            )
-            jumpSettings.algorithms = .all
-            // Generous fixed budget — must cover human OTP / host-key entry.
-            // The per-attempt `timeout` bounds only TCP connect (above).
-            jumpSettings.loginTimeout = SSHTimeoutConfig.citadelLoginTimeout
-            jumpSettings.protocolOptions = SSHConnectionHelper.hostCertificateProtocolOptions(forHost: jumpConfig.host)
-            jumpSettings.onUserAuthBanner = { [authBannerBuffer = self.authBannerBuffer, jumpHost = jumpConfig.host] message, _ in
-                authBannerBuffer.append(message, source: jumpHost)
-            }
+            try? await jumpChannel.pipeline.addHandler(receiveClock.makeHandler(), position: .first)
+            let jumpSettings = loginSettings(
+                for: jumpConfig.host, dialing: jumpConnectHost, port: jumpConfig.port,
+                auth: jumpAuth, hostKeyValidator: jumpHostKeyValidator, bannerSource: jumpConfig.host)
             let jumpChannelBox = CancellationChannelBox(jumpChannel)
             let jumpClientConnection: SSHClient
             do {
-                jumpClientConnection = try await withTaskCancellationHandler {
-                    try await SSHClient.connect(on: jumpChannel, settings: jumpSettings)
-                } onCancel: {
+                jumpClientConnection = try await logIn {
+                    try await jumpAuth.connect(on: jumpChannel, settings: jumpSettings)
+                } abandon: {
                     _ = jumpChannelBox.channel.close()
                 }
             } catch {
@@ -604,6 +676,20 @@ final class CitadelSSHSession: SSHTerminalSession {
             // Signal jump host connected, now connecting to target
             transition(to: .authenticating(host: jumpConfig.host, isJumpHost: true))
 
+            // Later hops ride child channels of the first; closing it tears them all down.
+            let lastHop = try await SSHConnectionHelper.jumpThrough(
+                config.extraJumpHosts ?? [], from: jumpClientConnection,
+                auth: { hop in
+                    self.connectingJumpHost = hop.host
+                    self.transition(to: .connecting(host: hop.host, isJumpHost: true))
+                    SSHDebugLogger.shared.event("CONN", "dialing jump host \(hop.username)@\(hop.host):\(hop.port)")
+                    return try await self.buildAuthMethod(for: hop)
+                },
+                hostKeyValidator: { hop, hopNumber in
+                    self.buildHostKeyValidator(for: hop.host, port: hop.port, label: "[Jump Host \(hopNumber)]")
+                }
+            ).last ?? jumpClientConnection
+
             Self.logger.info("Jump host connected, creating tunnel to target")
             SSHDebugLogger.shared.event(
                 "CONN",
@@ -612,6 +698,7 @@ final class CitadelSSHSession: SSHTerminalSession {
 
             // Step 2: Jump to target host through the tunnel
             // Signal connecting to target
+            connectingJumpHost = nil
             transition(to: .connectingToTarget(host: config.host))
 
             let targetAuth = try await buildAuthMethod(for: config)
@@ -621,19 +708,9 @@ final class CitadelSSHSession: SSHTerminalSession {
                 label: "[Target]"
             )
 
-            var targetSettings = SSHClientSettings(
-                host: config.host,
-                port: config.port,
-                authenticationMethod: { targetAuth },
-                hostKeyValidator: targetHostKeyValidator
-            )
-            targetSettings.algorithms = .all
-            // See jump branch: human-inclusive login budget, not the TCP cap.
-            targetSettings.loginTimeout = SSHTimeoutConfig.citadelLoginTimeout
-            targetSettings.protocolOptions = SSHConnectionHelper.hostCertificateProtocolOptions(forHost: config.host)
-            targetSettings.onUserAuthBanner = { [authBannerBuffer = self.authBannerBuffer] message, _ in
-                authBannerBuffer.append(message)
-            }
+            let targetSettings = loginSettings(
+                for: config.host, dialing: config.host, port: config.port,
+                auth: targetAuth, hostKeyValidator: targetHostKeyValidator)
 
             try Task.checkCancellation()
             // Citadel's `jump(to:)` creates a DirectTCPIP child channel on the
@@ -645,9 +722,30 @@ final class CitadelSSHSession: SSHTerminalSession {
             // in-flight DirectTCPIP child — failing the inner await fast.
             let jumpClientBox = CancellationSSHClientBox(jumpClientConnection)
             do {
-                finalClient = try await withTaskCancellationHandler {
-                    try await jumpClientConnection.jump(to: targetSettings)
-                } onCancel: {
+                finalClient = try await logIn {
+                    guard self.needsShellChannel else {
+                        return try await targetAuth.jump(from: lastHop, settings: targetSettings)
+                    }
+                    // Keep the final hop's channel for the shell request. Pause
+                    // reads until connect(on:) has installed its SSH handlers.
+                    guard (1...65535).contains(targetSettings.port) else { throw CitadelError.invalidPort }
+                    let channel = try await lastHop.createDirectTCPIPChannel(using: .init(
+                        targetHost: targetSettings.host, targetPort: targetSettings.port,
+                        originatorAddress: try SocketAddress(ipAddress: "::1", port: 0)
+                    )) { channel in
+                        channel.setOption(ChannelOptions.autoRead, value: false).flatMap {
+                            channel.pipeline.addHandler(JumpHandshakeRead())
+                        }
+                    }
+                    do {
+                        let target = try await targetAuth.connect(on: channel, settings: targetSettings)
+                        self.shellTransport = channel
+                        return target
+                    } catch {
+                        channel.close(promise: nil)
+                        throw error
+                    }
+                } abandon: {
                     Task { try? await jumpClientBox.client.close() }
                 }
             } catch {
@@ -680,83 +778,49 @@ final class CitadelSSHSession: SSHTerminalSession {
             // Signal connecting state
             transition(to: .connecting(host: config.host, isJumpHost: false))
 
-            // Determine the host to connect to, with special handling for .local and CGNAT
-            let connectHost: String
-
-            if config.host.hasSuffix(".local") {
-                // For .local hostnames, pre-resolve to get routable IPv4
-                // Runs on background thread with timeout to avoid blocking main thread
-                Self.logger.info("Pre-resolving .local hostname: \(self.config.host)")
-
-                if let ipv4 = await NetworkAddressUtils.resolveToRoutableIPv4(hostname: config.host) {
-                    // Connect using the resolved IPv4
-                    Self.logger.info("Resolved \(self.config.host) to IPv4: \(ipv4)")
-                    connectHost = ipv4
-                    self.resolvedIPAddress = ipv4
-                    SSHDebugLogger.shared.event("CONN", "resolve mode=local ip=\(ipv4)")
-                } else if let cachedIP = config.cachedIP {
-                    // Resolution failed, try cached IP
-                    Self.logger.info("Failed to resolve \(self.config.host), trying cached IP \(cachedIP)")
-                    connectHost = cachedIP
-                    self.resolvedIPAddress = cachedIP
-                    SSHDebugLogger.shared.event("CONN", "resolve mode=cached ip=\(cachedIP)")
-                } else {
-                    // No cached IP available, try connecting with hostname as last resort
-                    Self.logger.warning("No routable IPv4 or cached IP for \(self.config.host), trying hostname")
-                    connectHost = config.host
-                    SSHDebugLogger.shared.event("CONN", "resolve mode=fallback host=\(config.host)")
-                }
-            } else if let cgnatIP = await NetworkAddressUtils.resolveToCGNATIPv4(hostname: config.host) {
-                // Check for CGNAT address - force IPv4 if detected
-                Self.logger.info("Detected CGNAT for \(self.config.host), forcing IPv4: \(cgnatIP)")
-                connectHost = cgnatIP
-                self.resolvedIPAddress = cgnatIP
-                SSHDebugLogger.shared.event("CONN", "resolve mode=cgnat ip=\(cgnatIP)")
-            } else {
-                connectHost = config.host
-                SSHDebugLogger.shared.event("CONN", "resolve mode=fallback host=\(config.host)")
-            }
-
-            let auth = try await buildAuthMethod(for: config)
             let hostKeyValidator = buildHostKeyValidator(
                 for: config.host,
                 port: config.port,
                 label: nil
             )
 
-            try Task.checkCancellation()
             // See jump-host branch above — always route through
             // MPTCPBootstrap.connectPlainChannel so we hold a Channel handle
             // for both MPTCP and non-MPTCP. Citadel's `connect(to:)` hides the
             // channel and its NIO→async bridge ignores Swift cancellation, so
             // Ctrl-C during handshake/auth would otherwise leak for loginTimeout.
-            let directChannel = try await MPTCPBootstrap.connectPlainChannel(
-                host: connectHost,
-                port: config.port,
-                timeout: min(timeout, Self.tcpConnectTimeoutCap)
+            let (connection, auth) = try await SSHConnectionHelper.dial(
+                buildingAuth: { try await self.buildAuthMethod(for: self.config) },
+                prepareAuthFirst: SSHConnectionHelper.shouldPrepareAuthBeforeDialing(for: config),
+                dial: {
+                    let connectHost = try await SSHConnectionHelper.resolveDirectConnectHost(for: self.config)
+                    if connectHost != self.config.host { self.resolvedIPAddress = connectHost }
+                    try Task.checkCancellation()
+                    let channel = try await MPTCPBootstrap.connectPlainChannel(
+                        host: connectHost,
+                        port: self.config.port,
+                        timeout: min(timeout, Self.tcpConnectTimeoutCap),
+                        interactive: true
+                    )
+                    return (channel: channel, host: connectHost)
+                },
+                discard: { try? await $0.channel.close() }
             )
+            let directChannel = connection.channel
+            let connectHost = connection.host
             if Task.isCancelled {
                 try? await directChannel.close()
                 throw CancellationError()
             }
-            var settings = SSHClientSettings(
-                host: connectHost,
-                port: config.port,
-                authenticationMethod: { auth },
-                hostKeyValidator: hostKeyValidator
-            )
-            settings.algorithms = .all
-            // See jump branch: human-inclusive login budget, not the TCP cap.
-            settings.loginTimeout = SSHTimeoutConfig.citadelLoginTimeout
-            settings.protocolOptions = SSHConnectionHelper.hostCertificateProtocolOptions(forHost: config.host)
-            settings.onUserAuthBanner = { [authBannerBuffer = self.authBannerBuffer] message, _ in
-                authBannerBuffer.append(message)
-            }
+            try? await directChannel.pipeline.addHandler(receiveClock.makeHandler(), position: .first)
+            let settings = loginSettings(
+                for: config.host, dialing: connectHost, port: config.port,
+                auth: auth, hostKeyValidator: hostKeyValidator)
             let directChannelBox = CancellationChannelBox(directChannel)
             do {
-                finalClient = try await withTaskCancellationHandler {
-                    try await SSHClient.connect(on: directChannel, settings: settings)
-                } onCancel: {
+                finalClient = try await logIn {
+                    try await auth.connect(on: directChannel, settings: settings)
+                } abandon: {
                     _ = directChannelBox.channel.close()
                 }
             } catch {
@@ -777,6 +841,7 @@ final class CitadelSSHSession: SSHTerminalSession {
                 throw CancellationError()
             }
 
+            if needsShellChannel { shellTransport = directChannel }
             // Signal authenticating state
             transition(to: .authenticating(host: config.host, isJumpHost: false))
         }
@@ -819,35 +884,121 @@ final class CitadelSSHSession: SSHTerminalSession {
         fireSessionEnd()
     }
 
-    /// Respond to an agent approval request from the UI
-    func respondToAgentApproval(_ approved: Bool) {
-        agentManager?.respondToApproval(approved)
+    /// Without a remote line discipline, Enter must send LF and Ctrl-D
+    /// must deliver EOF. Preserve pasted CRLF as a single line break.
+    nonisolated static func nonPTYInput(_ data: Data) -> (bytes: Data, eof: Bool) {
+        var bytes = Data()
+        var previous: UInt8?
+        for byte in data {
+            if byte == 4 { return (bytes, true) }
+            if byte != 10 || previous != 13 { bytes.append(byte == 13 ? 10 : byte) }
+            previous = byte
+        }
+        return (bytes, false)
+    }
+
+    var usesPTY: Bool {
+        let options = config.shellOptions
+        return !options.noSession && !options.noTTY && !options.nullStdin
     }
 
     func sendInput(_ data: Data) {
-        guard isRunning, stdinWriter != nil, let continuation = stdinStreamContinuation else {
-            Self.logger.warning("Cannot send input: session not ready")
+        if !usesPTY {
+            let options = config.shellOptions
+            if data.contains(0x03) {
+                remoteExitStatus = 130
+                stop()
+                return
+            }
+            guard !options.noSession, !options.nullStdin, let execInput else { return }
+            let input = Self.nonPTYInput(data)
+            if !input.bytes.isEmpty {
+                execInput.writeAndFlush(SSHChannelData(type: .channel, data: .byteBuffer(ByteBuffer(bytes: input.bytes))), promise: nil)
+            }
+            if input.eof {
+                execInput.close(mode: .output, promise: nil)
+                self.execInput = nil
+            }
             return
         }
+        directInput.send(data, fromMainActor: true, receiptSentBefore: nil)
+    }
 
-        // Apply OpenSSH-style escape-character filtering (~. ~? ~# ~I ~~).
-        // Unknown and unsupported escapes fall through as literal bytes.
-        let filtered = escapeFilter.filter(data)
-        guard !filtered.isEmpty else { return }
+    func sendResponseInput(_ data: Data, receiptSentBefore: UInt64?) {
+        // Ghostty encodes Enter and other special keys through the response
+        // pipe. They must follow the same non-PTY rules as text input.
+        guard usesPTY else { sendInput(data); return }
+        directInput.send(data, fromMainActor: false, receiptSentBefore: receiptSentBefore)
+    }
 
-        // AsyncStream yields are strictly FIFO and the single writer task
-        // performs the writes sequentially, so bytes reach the channel in
-        // sendInput() call order. (A Task per write only serialized task
-        // STARTS; concurrent writes raced once the first one suspended.)
-        var buffer = ByteBufferAllocator().buffer(capacity: filtered.count)
-        buffer.writeBytes(filtered)
-        continuation.yield(buffer)
+    /// Whether `startPredictionAck` can report receipts: the session is connected.
+    var canReportPredictionReceipt: Bool { client != nil && isRunning }
+
+    /// Report server receipt of typed input for typing prediction, until
+    /// `stopPredictionAck`. Requires `canReportPredictionReceipt`.
+    func startPredictionAck(
+        onAck: @escaping SSHPredictionAckProbe.AckHandler,
+        onFailure: @escaping SSHPredictionAckProbe.FailureHandler
+    ) {
+        guard let client else { return }
+        directInput.setPredictionProbe(SSHPredictionAckProbe(client: client, onAck: onAck, onFailure: onFailure))
+    }
+
+    /// Calls back once all input this session was given so far has been
+    /// written to the connection.
+    func whenInputIsWritten(_ done: @escaping @Sendable () -> Void) {
+        directInput.whenWritten(done)
+    }
+
+    /// A probe for input that reaches this connection some other way than
+    /// this session's own writes. The caller reports it with `noteSent`.
+    func makePredictionProbe(
+        onAck: @escaping SSHPredictionAckProbe.AckHandler,
+        onFailure: @escaping SSHPredictionAckProbe.FailureHandler
+    ) -> SSHPredictionAckProbe? {
+        guard let client else { return nil }
+        // The caller may outlive this connection and must not keep it.
+        let loop = client.eventLoop
+        return SSHPredictionAckProbe(
+            sendKeepalive: { [weak client] in
+                client?.keepaliveReply() ?? loop.makeFailedFuture(ChannelError.ioOnClosedChannel)
+            },
+            onAck: onAck, onFailure: onFailure)
+    }
+
+    func stopPredictionAck() {
+        directInput.setPredictionProbe(nil)
+    }
+
+    /// The next `@MainActor` direct write carries typed input noted at or before
+    /// `sentBefore`: request a receipt covering up to `sentBefore`. Response-pipe
+    /// writes carry their own `receiptSentBefore` timestamp from the pipe ring.
+    func requestPredictionReceipt(sentBefore: UInt64) {
+        directInput.requestPredictionReceipt(sentBefore: sentBefore)
+    }
+
+    /// Returns a `@Sendable` sink that runs `SSHEscapeFilter` and writes directly
+    /// onto the SSH channel's `.userInteractive` NIO event loop without hopping
+    /// through `@MainActor` or `AsyncStream`. Used by `TerminalResponsePipeline`
+    /// for Ghostty-encoded keys, terminal query replies, and tmux -CC gateways.
+    nonisolated func makeNonisolatedInputSink() -> @Sendable (Data) -> Void {
+        let input = directInput
+        return { data in
+            input.send(data, fromMainActor: false, receiptSentBefore: nil)
+        }
+    }
+
+    nonisolated func makeNonisolatedResponseInputSink() -> @Sendable (Data, UInt64?) -> Void {
+        let input = directInput
+        return { data, receiptSentBefore in
+            input.send(data, fromMainActor: false, receiptSentBefore: receiptSentBefore)
+        }
     }
 
     func setSize(_ size: TerminalPTY.TerminalSize) throws {
         pty.windowSize = size
 
-        guard stdinWriter != nil else { return }
+        guard usesPTY, stdinWriter != nil else { return }
 
         // Window-change goes out of band relative to the stdin stream
         // (matches SSHSession); resize/input relative order was never
@@ -884,6 +1035,150 @@ final class CitadelSSHSession: SSHTerminalSession {
         healthMonitor = nil
         cleanupTask?.cancel()
         cleanupTask = nil
+        // Its deadline would pass while suspended.
+        silenceCheckTask?.cancel()
+        silenceCheckTask = nil
+    }
+
+    var hasReceivedOutput: Bool { activeOutputState?.didReceiveAnyByte == true }
+
+    /// Asks the server for a sign of life and treats silence as a lost
+    /// connection. After a suspension the server may be backing off its
+    /// retransmits, so even a live connection can stay silent for a minute; a
+    /// dead one looks open for longer. Reconnecting ends whatever the channel
+    /// runs, so this is only for a channel that loses nothing by it, such as a
+    /// tmux client; `isStillSafe` says whether it still is one afterwards.
+    ///
+    /// The answer queues behind data already on its way, so the silence starts
+    /// over with the last of it. Data alone is no answer: it may have been
+    /// waiting in the socket since before the suspension.
+    func reconnectIfSilent(isStillSafe: @escaping @MainActor () -> Bool) {
+        guard isRunning, silenceCheckTask == nil, onDisconnect != nil, let client else { return }
+        // A slow link needs time to repeat what it lost, and pays the most for
+        // connecting again.
+        let seconds = min(max(3, 10 * (roundTrip ?? 0)), 15)
+        let generation = mainChannelGeneration
+        silenceCheckTask = Task { [weak self, receiveClock] in
+            // A refusal is an answer too, and a closed channel reports itself.
+            let answer = Task { _ = try? await client.sendKeepalive() }
+            var isSilent = false
+            var lastSign = ContinuousClock.now
+            while !isSilent, !Task.isCancelled {
+                let remaining = ContinuousClock.now.duration(to: lastSign.advanced(by: .seconds(seconds)))
+                do {
+                    try await withTimeout(seconds: max(0, remaining / .seconds(1))) { await answer.value }
+                    break
+                } catch {
+                    if let received = receiveClock.last, received > lastSign {
+                        lastSign = received
+                    } else {
+                        isSilent = true
+                    }
+                }
+            }
+            guard let self, !Task.isCancelled else { return }
+            self.silenceCheckTask = nil
+            guard isSilent, self.client === client, self.mainChannelGeneration == generation,
+                  isStillSafe() else { return }
+            Self.logger.warning("No answer for \(seconds)s after returning")
+            self.reconnect()
+        }
+    }
+
+    // MARK: - Signs of life
+
+    /// When the connection last delivered anything, on any channel.
+    var lastReceived: ContinuousClock.Instant? { receiveClock.last }
+    /// Logged in, and not known to be lost.
+    var isEstablished: Bool { client != nil && isRunning }
+
+    /// Asks the server for any answer at all. Never called back if the
+    /// connection ends first.
+    func askForSignOfLife(answered: @escaping @MainActor () -> Void) {
+        client?.keepaliveReply().whenSuccess { Task { @MainActor in answered() } }
+    }
+
+    /// Whether an attempt to connect may be waiting for the user rather than
+    /// for the network, so that nothing should cut it short.
+    var mayAwaitUser: Bool {
+        openPrompts > 0 || handshake.map { $0.stage != .greeting } == true
+    }
+
+    /// The settings for the login to one hop, whose progress `handshake`
+    /// follows from here on. `dialing` is `host` or an address it resolved to.
+    private func loginSettings(
+        for host: String, dialing address: String, port: Int, auth: SSHAuthAttempt,
+        hostKeyValidator: SSHHostKeyValidator, bannerSource: String? = nil
+    ) -> SSHClientSettings {
+        let progress = SSHHandshakeProgress()
+        handshake = progress
+        var settings = SSHClientSettings(
+            host: address,
+            port: port,
+            authenticationMethod: { progress.observing(auth.method) },
+            hostKeyValidator: hostKeyValidator
+        )
+        settings.algorithms = .all
+        // Generous fixed budget — must cover human OTP / host-key entry.
+        // The per-attempt `timeout` bounds only TCP connect.
+        settings.loginTimeout = SSHTimeoutConfig.citadelLoginTimeout
+        settings.protocolOptions = SSHConnectionHelper.hostCertificateProtocolOptions(forHost: host)
+        settings.onUserAuthBanner = { [authBannerBuffer] message, _ in
+            progress.noteBanner(message)
+            authBannerBuffer.append(message, source: bannerSource)
+        }
+        return settings
+    }
+
+    /// Runs the login `loginSettings` prepared. `abandon` closes what it
+    /// waits on, once the attempt is cancelled or its server goes silent.
+    private func logIn(
+        _ connect: () async throws -> SSHClient, abandon: @escaping @Sendable () -> Void
+    ) async throws -> SSHClient {
+        let watch = watchHandshake(abandon: abandon)
+        defer { watch?.cancel() }
+        return try await withTaskCancellationHandler(operation: connect, onCancel: abandon)
+    }
+
+    private func watchHandshake(abandon: @escaping @Sendable () -> Void) -> Task<Void, Never>? {
+        guard limitsHandshakeSilence, let progress = handshake else { return nil }
+        return Task { [weak self, receiveClock] in
+            var quietSince = ContinuousClock.now
+            while !Task.isCancelled {
+                let slept = ContinuousClock.now
+                try? await Task.sleep(for: .seconds(1))
+                guard let self, !Task.isCancelled else { return }
+                let now = ContinuousClock.now
+                let stage = progress.stage
+                // The user is deciding, or the app was suspended.
+                if self.openPrompts > 0 || stage == .choosingCredential || progress.asksForApproval
+                    || slept.duration(to: now) > .seconds(5) { quietSince = now }
+                quietSince = max(quietSince, receiveClock.last ?? quietSince)
+                if quietSince.duration(to: now) > (stage == .greeting ? Self.handshakeSilence : Self.loginSilence) {
+                    Self.logger.warning("Server went silent during the handshake")
+                    abandon()
+                    return
+                }
+            }
+        }
+    }
+
+    private func whilePrompting<T>(_ ask: () async throws -> T) async rethrows -> T {
+        openPrompts += 1
+        defer { openPrompts -= 1 }
+        return try await ask()
+    }
+
+    /// Gives up on a connection that looks open but delivers nothing. False if
+    /// nothing would dial again (auto-reconnect off).
+    @discardableResult
+    func reconnect() -> Bool {
+        guard isRunning, !userInitiatedStop, let onDisconnect else { return false }
+        Self.logger.warning("Treating the silent connection as lost")
+        isRunning = false
+        stdinWriter = nil
+        onDisconnect(.networkLost)
+        return true
     }
 
     /// Re-arm health monitoring if the session is still running.
@@ -895,84 +1190,82 @@ final class CitadelSSHSession: SSHTerminalSession {
 
     // MARK: - Private Methods
 
-    /// Handle PTY session I/O - extracted to share between withPTY and withPTYExec.
-    ///
-    /// `nonisolated` so the output iterator drains on the generic executor rather than
-    /// competing with UI work on MainActor. Only state mutation and the one-shot setup
-    /// hop through MainActor. Output dispatch goes through `outputSink`, which is
-    /// lock-protected and honours later rebinding of `onOutput`/`onOutputData`.
-    private nonisolated func handlePTYSession(inbound: TTYOutput, outbound: TTYStdinWriter) async throws {
-        let sink = self.outputSink
-        var firstByteLogged = false
-
-        // One-shot setup on MainActor.
-        await MainActor.run {
-            self.stdinWriter = outbound
-
-            // Single ordered writer for stdin — see the property doc on
-            // `stdinStreamContinuation`. Fresh stream per PTY session; the
-            // teardown paths finish() it so the loop exits.
-            let (stdinStream, stdinContinuation) = AsyncStream.makeStream(of: ByteBuffer.self)
-            self.stdinStreamContinuation = stdinContinuation
-            self.stdinWriterTask = Task {
-                for await buffer in stdinStream {
-                    do {
-                        try await outbound.write(buffer)
-                    } catch {
-                        Self.logger.error("Failed to write to SSH: \(error.localizedDescription)")
-                    }
-                }
-            }
-
-            Self.logger.info("SSH session ready, firing onReady callback")
-            self.transition(to: .running)
-            self.onReady?()
-
-            // Start port forwarding if configured
-            if self.config.portForwardConfig.hasActiveForwards, let client = self.client {
-                let manager = PortForwardManager(client: client, config: self.config.portForwardConfig)
-                manager.onForwardError = { forward, error in
-                    Self.logger.error("Port forward \(forward.displayString) failed: \(error.localizedDescription)")
-                }
-                self.portForwardManager = manager
-
-                // Start forwards in background task (non-blocking)
-                Task {
-                    await manager.startAllForwards()
-                }
-            }
-
-            // Start health monitoring
-            self.startHealthMonitoring()
+    /// One-shot MainActor activation for the initial PTY channel.
+    /// Installs `stdinWriter`, transitions to `.running` (clearing progress spinner
+    /// and flushing auth banners), starts port forwards & health monitoring, and
+    /// then opens `outputState` so all subsequent packets stream synchronously on
+    /// the NIO event loop with zero hops.
+    private func activateInitialPTYChannel(
+        _ outbound: TTYStdinWriter,
+        generation: Int,
+        outputState: DirectChannelOutputState
+    ) {
+        guard isRunning, !userInitiatedStop, mainChannelGeneration == generation else {
+            outputState.markCancelled()
+            outbound.close()
+            return
         }
+        stdinWriter = outbound
+        activeOutputState = outputState
 
-        // Output loop runs off MainActor — dispatches each chunk through OutputSink
-        // without an actor hop, matching SSHSession's zero-hop behavior while still
-        // honouring dynamic callback rebinding.
-        for try await output in inbound {
-            switch output {
-            case .stdout(let buffer), .stderr(let buffer):
-                if !firstByteLogged {
-                    firstByteLogged = true
-                    let n = buffer.readableBytes
-                    Self.logger.info("PTY session: first inbound byte received (n=\(n) bytes)")
-                }
-                if let bytesView = buffer.getBytes(at: buffer.readerIndex, length: buffer.readableBytes) {
-                    sink.emit(Data(bytesView))
-                }
+        Self.logger.info("SSH session ready, firing onReady callback")
+        transition(to: .running)
+        onReady?()
 
-            case .exitStatus(let code):
-                // Shell exited normally - deterministic signal (user typed exit or Ctrl+D).
-                Self.logger.info("Received exit status: \(code)")
-                await MainActor.run {
-                    self.receivedExitStatus = true
-                }
-            }
+        // Open the output gate AFTER transition(to: .running) so progress clear
+        // and auth banners render before the remote shell prompt. Serialized on
+        // the channel's NIO event loop so live chunks cannot overtake buffered bytes.
+        outputState.openInitialReady(writer: outbound, sink: outputSink)
+
+        startConnectionServices()
+    }
+
+    @discardableResult
+    private func startConnectionServices() -> PortForwardManager? {
+        startHealthMonitoring()
+        guard config.portForwardConfig.hasActiveForwards, let client else { return nil }
+        let manager = PortForwardManager(client: client, config: config.portForwardConfig)
+        manager.onForwardError = { [weak self, weak manager] forward, error in
+            guard let self, let manager, self.portForwardManager === manager else { return }
+            let message = "Port forward \(forward.displayString) failed: \(error.localizedDescription)"
+            Self.logger.error("\(message)")
+            self.onClientDiagnostic?(message)
         }
-
-        if !firstByteLogged {
-            Self.logger.error("PTY session ended before any inbound bytes — pty-req or shell-req likely rejected by server")
+        portForwardManager = manager
+        let allowSharedSOCKS = !config.shellOptions.noSession && onClientDiagnostic == nil
+        Task { [weak self] in
+            guard self?.portForwardManager === manager else { return }
+            await manager.startAllForwards(allowSharedSOCKS: allowSharedSOCKS)
         }
+        return manager
+    }
+
+    /// Moves the pane onto a replacement channel that has shown its ready
+    /// marker. Returns the retired channel's output state when adopted so the
+    /// caller can serialize retiring the old channel, emitting `MainChannelReset`,
+    /// and draining the new channel's buffered bytes on the shared NIO event loop;
+    /// returns `nil` when the swap was abandoned or the session ended.
+    private func adoptReplacement(
+        _ outbound: TTYStdinWriter,
+        generation: Int,
+        swap: MainChannelSwap,
+        outputState: DirectChannelOutputState
+    ) -> (adopted: Bool, retiring: DirectChannelOutputState?) {
+        guard swap.isWaiting, isRunning, !userInitiatedStop, !Task.isCancelled else {
+            swap.finish(.failure(MainChannelSwapError.unavailable))
+            return (false, nil)
+        }
+        let previousOutputState = activeOutputState
+        stdinWriter = outbound
+        activeOutputState = outputState
+        mainChannelGeneration = generation
+        remoteExitStatus = outputState.exitStatus
+        sessionTask = swap.task
+        swap.previous?.cancel()
+        try? setSize(pty.windowSize)
+        Self.logger.info("Main PTY channel replaced (generation \(generation))")
+        swap.finish(.success(()))
+        return (true, previousOutputState)
     }
 
     private func startPTYSession() {
@@ -989,10 +1282,10 @@ final class CitadelSSHSession: SSHTerminalSession {
             self.agentManager = manager
 
             // Forward approval requests to the UI
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                for await request in manager.approvalRequestPublisher.values {
-                    self.onAgentApprovalRequest?(request)
+            agentApprovalTask?.cancel()
+            agentApprovalTask = Task { @MainActor [weak self] in
+                for await request in manager.approvalRequests {
+                    self?.onAgentApprovalRequest?(request)
                 }
             }
 
@@ -1129,9 +1422,65 @@ final class CitadelSSHSession: SSHTerminalSession {
             startAskpassForwarding(client: client)
         }
 
-        sessionTask = Task { @MainActor [weak self] in
-            guard let self = self else { return }
+        sessionTask = makeMainChannelTask(
+            client: client,
+            command: config.effectiveExecCommand,
+            agentDelegate: agentDelegate,
+            generation: mainChannelGeneration,
+            swap: nil
+        )
+    }
 
+    /// Swaps the pane's PTY channel for one running `execCommand` on this
+    /// connection. The old channel keeps the pane until the new one shows
+    /// `readyMarker`, so `fallbackCommand` is never needed here.
+    func replaceMainChannel(execCommand: String, fallbackCommand: String, readyMarker: Data) async throws {
+        guard isRunning, !userInitiatedStop, let client, pendingChannelSwap == nil else {
+            throw MainChannelSwapError.unavailable
+        }
+        let swap = MainChannelSwap(previous: sessionTask, readyMarker: readyMarker)
+        pendingChannelSwap = swap
+        defer { pendingChannelSwap = nil }
+        let deadline = Task { @MainActor in
+            try? await Task.sleep(for: mainChannelReadyTimeout)
+            guard !Task.isCancelled else { return }
+            swap.abandon()
+        }
+        defer { deadline.cancel() }
+        try await withCheckedThrowingContinuation { (ready: CheckedContinuation<Void, Error>) in
+            swap.ready = ready
+            swap.task = makeMainChannelTask(
+                client: client,
+                command: execCommand,
+                agentDelegate: agentManager?.createDelegate(),
+                generation: nextMainChannelGeneration(),
+                swap: swap
+            )
+        }
+    }
+
+    private func nextMainChannelGeneration() -> Int {
+        lastMainChannelGeneration &+= 1
+        return lastMainChannelGeneration
+    }
+
+    /// Runs one PTY channel on `client` until it ends. Only the channel of the
+    /// current `mainChannelGeneration` may end the session.
+    private func makeMainChannelTask(
+        client: SSHClient,
+        command: String?,
+        agentDelegate: SSHAgentDelegate?,
+        generation: Int,
+        swap: MainChannelSwap?
+    ) -> Task<Void, Never> {
+        Task { @MainActor [weak self] in
+            guard let self = self else {
+                swap?.finish(.failure(MainChannelSwapError.unavailable))
+                return
+            }
+
+            let outputState = DirectChannelOutputState(swapMarker: swap?.readyMarker)
+            var channelError: Error?
             do {
                 let terminalSize = self.pty.windowSize
 
@@ -1165,96 +1514,169 @@ final class CitadelSSHSession: SSHTerminalSession {
 
                 Self.logger.info("PTY session: pty-req sent, awaiting first inbound byte")
 
-                // Use PTY with exec request for remote command/tmux, or plain PTY for interactive shell
-                if let execCommand = self.config.effectiveExecCommand {
-                    try await client.withPTYExec(ptyRequest, command: execCommand, environment: envVars, agentDelegate: agentDelegate) { [weak self] inbound, outbound in
-                        guard let self = self else { return }
-                        try await self.handlePTYSession(inbound: inbound, outbound: outbound)
-                    }
-                } else {
-                    try await client.withPTY(ptyRequest, environment: envVars, agentDelegate: agentDelegate) { [weak self] inbound, outbound in
-                        guard let self = self else { return }
-                        try await self.handlePTYSession(inbound: inbound, outbound: outbound)
-                    }
-                }
+                let sink = self.outputSink
 
-                // Session ended - check if this was expected or not
-                await MainActor.run {
-                    Self.logger.info("PTY session stream ended")
-                    let wasRunning = self.isRunning
-                    self.isRunning = false
-                    self.stdinWriter = nil
-                    self.finishStdinStream()
-
-                    // Use deterministic exit status check instead of network reachability heuristics
-                    if self.userInitiatedStop {
-                        // User explicitly closed the tab/window
-                        Self.logger.info("Session ended (user-initiated stop)")
-                        self.fireSessionEnd()
-                    } else if self.receivedExitStatus {
-                        // Shell exited normally (user typed 'exit' or Ctrl+D)
-                        Self.logger.info("Session ended normally (received exit status)")
-                        self.fireSessionEnd()
-                    } else if wasRunning, let onDisconnect = self.onDisconnect {
-                        // No exit status = connection died unexpectedly → trigger reconnection
-                        Self.logger.info("Session ended without exit status - triggering reconnection")
-                        onDisconnect(.serverClosed)
-                    } else {
-                        self.fireSessionEnd()
-                    }
-                }
-
-            } catch {
-                await MainActor.run {
-                    if self.isRunning {
-                        Self.logger.error("SSH PTY error: \(error.localizedDescription)")
-
-                        // Determine error type for logging/UI purposes
-                        let isTCPShutdown = Self.isTCPShutdown(error)
-                        let isChannelEOF = Self.isChannelEOF(error)
-
-                        // Signal failed state for progress indicator (unless it's just EOF)
-                        if !isChannelEOF {
-                            self.transition(to: .failed)
-                        }
-
-                        self.isRunning = false
-                        self.stdinWriter = nil
-                        self.finishStdinStream()
-
-                        // Use deterministic exit status check instead of network reachability heuristics
-                        if self.userInitiatedStop {
-                            // User explicitly closed the tab/window
-                            Self.logger.info("Session error during user-initiated stop")
-                            self.fireSessionEnd()
-                        } else if self.receivedExitStatus {
-                            // Shell exited normally before the error (unlikely but handle it)
-                            Self.logger.info("Session error after receiving exit status - treating as normal close")
-                            self.fireSessionEnd()
-                        } else if let onDisconnect = self.onDisconnect {
-                            // No exit status = connection died unexpectedly → trigger reconnection
-                            let reason: ReconnectionManager.DisconnectReason = isTCPShutdown ? .networkLost : .serverClosed
-                            Self.logger.info("Session error without exit status - triggering reconnection: \(reason.description)")
-                            onDisconnect(reason)
+                let triggerSwapAdoption: @Sendable (Data, TTYStdinWriter) -> Void = { [weak self] held, writer in
+                    guard let swap else { return }
+                    let adoptionTask = Task<Void, Never> { @MainActor [weak self] in
+                        let result: (adopted: Bool, retiring: DirectChannelOutputState?)
+                        if let self {
+                            result = self.adoptReplacement(
+                                writer,
+                                generation: generation,
+                                swap: swap,
+                                outputState: outputState
+                            )
                         } else {
-                            // No reconnection handler - fall back to session end
-                            self.onOutput?("\r\n[Connection lost]\r\n")
-                            self.fireSessionEnd()
+                            swap.finish(.failure(MainChannelSwapError.unavailable))
+                            result = (false, nil)
                         }
+                        outputState.finishSwapAdoption(
+                            adopted: result.adopted,
+                            held: held,
+                            writer: writer,
+                            retiring: result.retiring,
+                            sink: sink
+                        )
+                    }
+                    outputState.setSwapAdoptionTask(adoptionTask)
+                }
+
+                let onReadyHandler: @Sendable (TTYStdinWriter) -> Void = { [weak self] outbound in
+                    if let deferredHeld = outputState.setWriter(outbound) {
+                        triggerSwapAdoption(deferredHeld, outbound)
+                    }
+                    guard swap == nil else { return }
+                    let activationTask = Task<Void, Never> { @MainActor [weak self] in
+                        self?.activateInitialPTYChannel(outbound, generation: generation, outputState: outputState)
+                    }
+                    outputState.setInitialActivationTask(activationTask)
+                }
+
+                let onOutputHandler: @Sendable (ExecCommandOutput) -> Void = { output in
+                    switch output {
+                    case .stdout(let buffer), .stderr(let buffer):
+                        outputState.handleBytes(
+                            buffer,
+                            sink: sink,
+                            onFirstByte: { count in
+                                Self.logger.info("PTY session: first inbound byte received (n=\(count) bytes)")
+                            },
+                            onSwapReady: triggerSwapAdoption,
+                            onSwapAbandoned: { byteCount, writer in
+                                Self.logger.error("Replacement channel sent \(byteCount) bytes without its ready marker; abandoning")
+                                writer?.close()
+                                guard let swap else { return }
+                                Task { @MainActor in
+                                    swap.abandon()
+                                }
+                            }
+                        )
+
+                    case .exitStatus(let code):
+                        // Shell exited normally - deterministic signal (user typed exit or Ctrl+D).
+                        // Recorded synchronously on the NIO event loop inside per-channel state so
+                        // channel completion on MainActor cannot race ahead of an async actor hop
+                        // and misclassify a normal exit as an unexpected disconnect.
+                        Self.logger.info("Received exit status: \(code)")
+                        outputState.recordExitStatus(code)
                     }
                 }
+
+                // Use direct event-loop PTY callbacks to eliminate per-packet
+                // AsyncThrowingStream + Swift Concurrency executor hops.
+                if swap == nil && !self.usesPTY {
+                    let stream: SSHExecReadGate.Stream
+                    if let command {
+                        stream = try await SSHExecReadGate.open(
+                            CancellationSSHClientBox(client), command: command, environment: envVars
+                        )
+                    } else {
+                        guard let transport = self.shellTransport else { throw SSHError.notConnected }
+                        stream = try await SSHExecReadGate.openShell(on: transport, environment: envVars)
+                    }
+                    let (channel, events, reads) = stream
+                    defer { self.execInput = nil; channel.close(promise: nil) }
+                    try Task.checkCancellation()
+                    self.execInput = channel
+                    if self.config.shellOptions.nullStdin { channel.close(mode: .output, promise: nil) }
+                    self.transition(to: .running)
+                    self.onReady?()
+                    self.startConnectionServices()
+                    let normalizer = LFNormalizer()
+                    for try await event in events {
+                        try Task.checkCancellation()
+                        switch event {
+                        case .stdout(let bytes), .stderr(let bytes):
+                            sink.emit(normalizer.normalize(Data(bytes.readableBytesView)))
+                            reads.consumed(bytes.readableBytes, on: channel)
+                        case .exitStatus(let code):
+                            outputState.recordExitStatus(code)
+                        }
+                    }
+                } else if let execCommand = command {
+                    try await client.withPTYExecDirect(
+                        ptyRequest,
+                        command: execCommand,
+                        environment: envVars,
+                        agentDelegate: agentDelegate,
+                        onReady: onReadyHandler,
+                        onOutput: onOutputHandler
+                    )
+                } else {
+                    try await client.withPTYDirect(
+                        ptyRequest,
+                        environment: envVars,
+                        agentDelegate: agentDelegate,
+                        onReady: onReadyHandler,
+                        onOutput: onOutputHandler
+                    )
+                }
+
+                if self.usesPTY && !outputState.didReceiveAnyByte {
+                    Self.logger.error("PTY session ended before any inbound bytes — pty-req or shell-req likely rejected by server")
+                }
+
+            } catch let failure as SSHClient.CommandFailed {
+                // Citadel can finish the stream by throwing the remote exit code.
+                outputState.recordExitStatus(failure.exitCode)
+            } catch {
+                channelError = error
+            }
+
+            // Deliver short-lived channels' buffered bytes before tearing down.
+            await outputState.waitForPendingDrainIfNeeded()
+            guard self.mainChannelGeneration == generation else {
+                swap?.finish(.failure(channelError ?? MainChannelSwapError.unavailable))
+                return
+            }
+            guard self.isRunning else { return }
+            self.isRunning = false
+            self.stdinWriter = nil
+            self.activeOutputState = nil
+            self.remoteExitStatus = outputState.exitStatus ?? self.remoteExitStatus
+
+            // A remote exit, including a nonzero command result, is definitive.
+            // Only a transport failure without a status can trigger reconnect.
+            if self.userInitiatedStop || self.remoteExitStatus != nil {
+                self.fireSessionEnd()
+                return
+            }
+            if let error = channelError {
+                Self.logger.error("SSH channel error: \(error.localizedDescription)")
+                if !Self.isChannelEOF(error) { self.transition(to: .failed) }
+            }
+            if let onDisconnect = self.onDisconnect {
+                let lost = channelError.map { Self.isTCPShutdown($0) } ?? false
+                onDisconnect(lost ? .networkLost : .serverClosed)
+            } else {
+                if let channelError {
+                    if let report = self.onClientDiagnostic { report(channelError.localizedDescription) }
+                    else { self.onOutput?("\r\n[Connection lost]\r\n") }
+                }
+                self.fireSessionEnd()
             }
         }
-    }
-
-    /// End the ordered stdin pipeline. Buffered-but-unwritten input drains
-    /// against the (now dead) writer and error-logs; the writer task then
-    /// exits its loop. Yields after finish() are silently dropped, which
-    /// preserves the escapeFilter `~.` deferred-stop contract.
-    private func finishStdinStream() {
-        stdinStreamContinuation?.finish()
-        stdinStreamContinuation = nil
-        stdinWriterTask = nil
     }
 
     // MARK: - Remote credential requests
@@ -1265,8 +1687,7 @@ final class CitadelSSHSession: SSHTerminalSession {
     private func startAskpassForwarding(client: SSHClient) {
         stopAskpassForwarding()
         let server = RemoteAskpassServer(
-            remoteHost: config.host,
-            remoteUser: config.username,
+            config: config,
             sessionName: config.displayName,
             onRequest: { [weak self] request in
                 guard let handler = self?.onAskpassRequest else { return request.completion(nil) }
@@ -1317,11 +1738,18 @@ final class CitadelSSHSession: SSHTerminalSession {
     }
 
     private func cleanup() {
+        directInput.setPredictionProbe(nil)
         sessionTask?.cancel()
         sessionTask = nil
+        activeOutputState?.markCancelled()
+        activeOutputState = nil
+        pendingChannelSwap?.abandon()
+        shellTransport = nil
+        execInput = nil
         stdinWriter = nil
         pendingResize = nil
-        finishStdinStream()
+        agentApprovalTask?.cancel()
+        agentApprovalTask = nil
         agentManager = nil
         gpgForwardTask?.cancel()
         gpgForwardTask = nil
@@ -1340,13 +1768,17 @@ final class CitadelSSHSession: SSHTerminalSession {
         // Stop health monitoring
         healthMonitor?.stop()
         healthMonitor = nil
+        silenceCheckTask?.cancel()
+        silenceCheckTask = nil
 
         // Capture references before nil'ing so the Task can use them
         let managerToStop = portForwardManager
+        let adHocManagerToStop = adHocPortForwardManager
         let clientToClose = client
         let jumpClientToClose = jumpClient
 
         portForwardManager = nil
+        adHocPortForwardManager = nil
         client = nil
         jumpClient = nil
 
@@ -1366,6 +1798,13 @@ final class CitadelSSHSession: SSHTerminalSession {
                 }
             } catch {
                 Self.logger.warning("Port forward cleanup timed out — abandoning")
+            }
+            do {
+                try await withTimeout(seconds: Self.cleanupTimeoutSeconds) {
+                    await adHocManagerToStop?.stopAllForwards()
+                }
+            } catch {
+                Self.logger.warning("Ad hoc forward cleanup timed out — abandoning")
             }
             do {
                 try await withTimeout(seconds: Self.cleanupTimeoutSeconds) {
@@ -1399,6 +1838,7 @@ final class CitadelSSHSession: SSHTerminalSession {
 
         let monitor = ConnectionHealthMonitor(client: client, pingInterval: probeInterval)
         monitor.onHealthUpdate = { [weak self] health in
+            if let milliseconds = health.rttMilliseconds { self?.roundTrip = milliseconds / 1000 }
             self?.onHealthUpdate?(health)
         }
         monitor.start()
@@ -1427,24 +1867,44 @@ final class CitadelSSHSession: SSHTerminalSession {
 
     // MARK: - Authentication Helpers (delegated to SSHConnectionHelper)
 
-    private func buildAuthMethod(for config: SSHConfig) async throws -> SSHAuthenticationMethod {
-        try await SSHConnectionHelper.buildAuthMethod(
-            for: config,
-            sessionName: config.displayName,
-            onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge
-        )
+    private func buildAuthMethod(for config: SSHConfig) async throws -> SSHAuthAttempt {
+        // Unlocking a key can ask for Face ID.
+        try await whilePrompting {
+            try await SSHConnectionHelper.buildAuthMethod(
+                for: config,
+                sessionName: config.displayName,
+                onKeyboardInteractiveChallenge: promptingForChallenge
+            )
+        }
     }
 
-    private func buildAuthMethod(for jumpConfig: SSHConfig.JumpHostConfig) async throws -> SSHAuthenticationMethod {
-        try await SSHConnectionHelper.buildAuthMethod(
-            for: jumpConfig,
-            sessionName: "[Jump Host] \(jumpConfig.displayName)",
-            onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge
-        )
+    private var promptingForChallenge: ((KeyboardInteractiveChallenge) async -> [String]?)? {
+        onKeyboardInteractiveChallenge.map { answer in
+            { [weak self] challenge in
+                guard let self else { return nil }
+                return await self.whilePrompting { await answer(challenge) }
+            }
+        }
+    }
+
+    private func buildAuthMethod(for jumpConfig: SSHConfig.JumpHostConfig) async throws -> SSHAuthAttempt {
+        try await whilePrompting {
+            try await SSHConnectionHelper.buildAuthMethod(
+                for: jumpConfig,
+                sessionName: "[Jump Host] \(jumpConfig.displayName)",
+                onKeyboardInteractiveChallenge: promptingForChallenge
+            )
+        }
     }
 
     private func buildHostKeyValidator(for host: String, port: Int, label: String?) -> SSHHostKeyValidator {
-        SSHConnectionHelper.buildHostKeyValidator(for: host, port: port, label: label, onValidation: onHostKeyValidation)
+        let ask = onHostKeyValidation.map { validate in
+            { [weak self] (request: HostKeyValidationRequest) async -> HostKeyValidationResult in
+                guard let self else { return .reject }
+                return await self.whilePrompting { await validate(request) }
+            }
+        }
+        return SSHConnectionHelper.buildHostKeyValidator(for: host, port: port, label: label, onValidation: ask)
     }
 
     /// Categorize an error into a disconnect reason for the reconnection manager
@@ -1516,15 +1976,11 @@ final class CitadelSSHSession: SSHTerminalSession {
             case .allAuthenticationOptionsFailed,
                  .unsupportedPasswordAuthentication,
                  .unsupportedPrivateKeyAuthentication,
-                 .unsupportedKeyboardInteractiveAuthentication:
+                 .unsupportedKeyboardInteractiveAuthentication,
+                 .unsupportedHostBasedAuthentication:
                 return SSHJumpError.authenticationFailed(
-                    host: config.usesJumpHost ? config.jumpHost!.host : config.host,
-                    isJumpHost: config.usesJumpHost
-                )
-            case .unsupportedHostBasedAuthentication:
-                return SSHJumpError.authenticationFailed(
-                    host: config.usesJumpHost ? config.jumpHost!.host : config.host,
-                    isJumpHost: config.usesJumpHost
+                    host: connectingJumpHost ?? config.host,
+                    isJumpHost: connectingJumpHost != nil
                 )
             case .channelCreationFailed:
                 return SSHConnectionError.sshError(host: config.host, detail: "Failed to open SSH channel")
@@ -1536,8 +1992,8 @@ final class CitadelSSHSession: SSHTerminalSession {
         // Check for host key rejection
         if error is HostKeyRejectedError || error is InvalidHostKey {
             return SSHJumpError.hostKeyRejected(
-                host: config.usesJumpHost ? config.jumpHost!.host : config.host,
-                isJumpHost: config.usesJumpHost
+                host: connectingJumpHost ?? config.host,
+                isJumpHost: connectingJumpHost != nil
             )
         }
 
@@ -1600,12 +2056,567 @@ final class CitadelSSHSession: SSHTerminalSession {
     }
 }
 
+/// Thread-safe outbound stdin + escape-filter pipeline for `CitadelSSHSession`.
+/// Runs `SSHEscapeFilter` and enqueues `TTYStdinWriter.writeImmediate(_:)` under
+/// one unfair lock so MainActor printable keystrokes and off-main Ghostty
+/// response-pipe keystrokes stay strictly FIFO with zero async hops.
+nonisolated final class CitadelSSHDirectInputState: @unchecked Sendable {
+    private static let logger = Logger(subsystem: "com.rootshell", category: "CitadelSSHSession")
+
+    struct StdinSink {
+        let write: (ByteBuffer, _ trackCompletion: Bool) -> EventLoopFuture<Void>?
+    }
+
+    private enum EscapeEffect {
+        case notReady
+        case echo(String)
+        case disconnect
+        case showConnectionInfo
+        case listForwards
+    }
+
+    private enum ProbeAction {
+        case write(probe: SSHPredictionAckProbe, sentAt: UInt64, written: EventLoopFuture<Void>)
+        case localConsume(probe: SSHPredictionAckProbe, sentAt: UInt64)
+    }
+
+    private final class EffectCollector {
+        var effects: [EscapeEffect] = []
+    }
+
+    private struct State {
+        var isRunning = false
+        var sink: StdinSink?
+        /// Set while typing prediction wants server receipts for writes.
+        var predictionProbe: SSHPredictionAckProbe?
+        /// The newest write; done once it and all before it left the channel.
+        var lastWritten: EventLoopFuture<Void>?
+        /// Timestamp of the latest `@MainActor` typed input awaiting a direct write receipt.
+        var mainActorReceiptSentBefore: UInt64?
+        let escapeFilter = SSHEscapeFilter()
+        let collector = EffectCollector()
+
+        init() {
+            let collector = self.collector
+            escapeFilter.onEcho = { text in collector.effects.append(.echo(text)) }
+            escapeFilter.onDisconnect = { collector.effects.append(.disconnect) }
+            escapeFilter.onShowConnectionInfo = { collector.effects.append(.showConnectionInfo) }
+            escapeFilter.onListForwards = { collector.effects.append(.listForwards) }
+        }
+    }
+
+    private struct Handlers {
+        var onEcho: (@Sendable (String) -> Void)?
+        var onDisconnect: (@Sendable () -> Void)?
+        var onShowConnectionInfo: (@Sendable () -> Void)?
+        var onListForwards: (@Sendable () -> Void)?
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+    private let handlers = OSAllocatedUnfairLock(initialState: Handlers())
+
+    func configureHandlers(
+        onEcho: @escaping @Sendable (String) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void,
+        onShowConnectionInfo: @escaping @Sendable () -> Void,
+        onListForwards: @escaping @Sendable () -> Void
+    ) {
+        handlers.withLock {
+            $0.onEcho = onEcho
+            $0.onDisconnect = onDisconnect
+            $0.onShowConnectionInfo = onShowConnectionInfo
+            $0.onListForwards = onListForwards
+        }
+    }
+
+    func setRunning(_ running: Bool) {
+        state.withLock { $0.isRunning = running }
+    }
+
+    func setWriter(_ writer: TTYStdinWriter?) {
+        guard let writer else {
+            setSink(nil)
+            return
+        }
+        setSink(StdinSink { buffer, trackCompletion in
+            if trackCompletion {
+                let promise = writer.eventLoop.makePromise(of: Void.self)
+                writer.writeImmediate(buffer, promise: promise)
+                return promise.futureResult
+            } else {
+                writer.writeImmediate(buffer)
+                return nil
+            }
+        })
+    }
+
+    func setSink(_ sink: StdinSink?) {
+        state.withLock {
+            $0.sink = sink
+            $0.lastWritten = nil
+        }
+    }
+
+    /// Calls back once all input given to `send` so far has left the channel.
+    func whenWritten(_ done: @escaping @Sendable () -> Void) {
+        guard let written = state.withLock({ $0.lastWritten }) else { return done() }
+        written.whenComplete { _ in done() }
+    }
+
+    func resetEscapeFilter() {
+        state.withLock { $0.escapeFilter.reset() }
+    }
+
+    func setPredictionProbe(_ probe: SSHPredictionAckProbe?) {
+        let old = state.withLock { s in
+            let old = s.predictionProbe
+            s.predictionProbe = probe
+            s.mainActorReceiptSentBefore = nil
+            return old
+        }
+        old?.stop()
+    }
+
+    func requestPredictionReceipt(sentBefore: UInt64) {
+        state.withLock { s in
+            if s.predictionProbe != nil {
+                s.mainActorReceiptSentBefore = max(s.mainActorReceiptSentBefore ?? 0, sentBefore)
+            }
+        }
+    }
+
+    func send(_ data: Data, fromMainActor: Bool = true, receiptSentBefore: UInt64? = nil) {
+        let (effects, probeAction): ([EscapeEffect], ProbeAction?) = state.withLock { s in
+            let tookMainActorSentBefore: UInt64?
+            if fromMainActor, let requested = s.mainActorReceiptSentBefore {
+                s.mainActorReceiptSentBefore = nil
+                tookMainActorSentBefore = requested
+            } else {
+                tookMainActorSentBefore = nil
+            }
+            let carrySentBefore: UInt64? = switch (receiptSentBefore, tookMainActorSentBefore) {
+            case (let a?, let b?): max(a, b)
+            case (let a?, nil): a
+            case (nil, let b?): b
+            case (nil, nil): nil
+            }
+
+            guard s.isRunning, let sink = s.sink else {
+                let fallback: ProbeAction? = if let sentAt = carrySentBefore, let probe = s.predictionProbe {
+                    .localConsume(probe: probe, sentAt: sentAt)
+                } else {
+                    nil
+                }
+                return ([.notReady], fallback)
+            }
+            s.collector.effects.removeAll(keepingCapacity: true)
+            let filtered = s.escapeFilter.filter(data)
+            var probeAction: ProbeAction?
+            if !filtered.isEmpty {
+                var buffer = ByteBufferAllocator().buffer(capacity: filtered.count)
+                buffer.writeBytes(filtered)
+                s.lastWritten = sink.write(buffer, true)
+                if let sentAt = carrySentBefore, let probe = s.predictionProbe, let written = s.lastWritten {
+                    probeAction = .write(probe: probe, sentAt: sentAt, written: written)
+                }
+            } else if let sentAt = carrySentBefore, let probe = s.predictionProbe {
+                probeAction = .localConsume(probe: probe, sentAt: sentAt)
+            }
+            guard !s.collector.effects.isEmpty else { return ([], probeAction) }
+            let collected = s.collector.effects
+            s.collector.effects.removeAll(keepingCapacity: true)
+            return (collected, probeAction)
+        }
+
+        switch probeAction {
+        case .write(let probe, let sentAt, let written):
+            probe.noteWrite(sentAt: sentAt, written: written)
+        case .localConsume(let probe, let sentAt):
+            probe.noteLocalConsume(sentAt: sentAt)
+        case nil:
+            break
+        }
+        guard !effects.isEmpty else { return }
+        let currentHandlers = handlers.withLock { $0 }
+        for effect in effects {
+            switch effect {
+            case .notReady:
+                Self.logger.warning("Cannot send input: session not ready")
+            case .echo(let text):
+                currentHandlers.onEcho?(text)
+            case .disconnect:
+                currentHandlers.onDisconnect?()
+            case .showConnectionInfo:
+                currentHandlers.onShowConnectionInfo?()
+            case .listForwards:
+                currentHandlers.onListForwards?()
+            }
+        }
+    }
+}
+
+/// How far a connection attempt has come. From the login on, a wait can be
+/// the user's rather than the network's.
+private nonisolated final class SSHHandshakeProgress: Sendable {
+    enum Stage { case greeting, choosingCredential, loggingIn }
+    private let current = OSAllocatedUnfairLock(initialState: Stage.greeting)
+
+    private let hasLink = OSAllocatedUnfairLock(initialState: false)
+
+    var stage: Stage { current.withLock { $0 } }
+    /// The server sent a login notice with a link: it may be waiting for the
+    /// user to approve the login in a browser. Any other notice is just text.
+    var asksForApproval: Bool { hasLink.withLock { $0 } }
+
+    func noteBanner(_ message: String) {
+        if message.contains("://") { hasLink.withLock { $0 = true } }
+    }
+
+    func observing(_ method: SSHAuthenticationMethod) -> SSHAuthenticationMethod {
+        .custom(Observer(method: method, progress: self))
+    }
+
+    private final class Observer: NIOSSHClientUserAuthenticationDelegate, @unchecked Sendable {
+        private let method: SSHAuthenticationMethod
+        private let progress: SSHHandshakeProgress
+
+        init(method: SSHAuthenticationMethod, progress: SSHHandshakeProgress) {
+            self.method = method
+            self.progress = progress
+        }
+
+        func nextAuthenticationType(
+            availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+            nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
+        ) {
+            progress.current.withLock { $0 = .choosingCredential }
+            nextChallengePromise.futureResult.whenComplete { [progress] _ in
+                progress.current.withLock { $0 = .loggingIn }
+            }
+            method.nextAuthenticationType(availableMethods: availableMethods, nextChallengePromise: nextChallengePromise)
+        }
+
+        func serverSignatureAlgorithmsReceived(_ algorithms: [String]) {
+            method.serverSignatureAlgorithmsReceived(algorithms)
+        }
+
+        func respondToKeyboardInteractiveChallenge(
+            name: String, instruction: String, prompts: [NIOSSHKeyboardInteractivePrompt],
+            responsePromise: EventLoopPromise<[String]>
+        ) {
+            method.respondToKeyboardInteractiveChallenge(
+                name: name, instruction: instruction, prompts: prompts, responsePromise: responsePromise)
+        }
+
+        func authenticationSucceededPartially() { method.authenticationSucceededPartially() }
+    }
+}
+
+/// Notes when a connection last delivered data.
+private nonisolated final class ReceiveClock: Sendable {
+    private let instant = OSAllocatedUnfairLock<ContinuousClock.Instant?>(initialState: nil)
+
+    var last: ContinuousClock.Instant? { instant.withLock { $0 } }
+
+    func makeHandler() -> some ChannelInboundHandler & Sendable { Handler(clock: self) }
+
+    private final class Handler: ChannelInboundHandler, Sendable {
+        typealias InboundIn = ByteBuffer
+        private let clock: ReceiveClock
+
+        init(clock: ReceiveClock) { self.clock = clock }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            clock.instant.withLock { $0 = .now }
+            context.fireChannelRead(data)
+        }
+    }
+}
+
+/// Lock-protected per-channel inbound delivery state for `withPTYDirect` / `withPTYExecDirect`.
+/// Buffers only during the brief initial `.running` transition or a `replaceMainChannel` swap;
+/// in steady state (`.streaming`), passes chunks directly to `OutputSink` on the NIO event loop.
+///
+/// Buffered drains and the transition to `.streaming` are serialized on the channel's own NIO
+/// `EventLoop` so live packets delivered by `handleBytes` on that loop can never overtake
+/// buffered startup or replacement bytes.
+private nonisolated final class DirectChannelOutputState: @unchecked Sendable {
+    private enum Phase {
+        case awaitingInitialReady([Data])
+        case awaitingSwapMarker(held: Data, scanner: MainChannelMarkerScanner)
+        /// Ready marker arrived before `setWriter` completed; hold subsequent bytes until `setWriter` runs.
+        case awaitingSwapWriter(held: Data, pendingAfterMarker: [Data])
+        case adoptingSwap(pendingAfterMarker: [Data])
+        case streaming
+        case abandoned
+    }
+
+    private struct State {
+        var phase: Phase
+        var firstByteLogged = false
+        var exitStatus: Int32?
+        var writer: TTYStdinWriter?
+        var initialActivationTask: Task<Void, Never>?
+        var startupDrainFuture: EventLoopFuture<Void>?
+        var swapAdoptionTask: Task<Void, Never>?
+        var swapDrainFuture: EventLoopFuture<Void>?
+    }
+
+    private let state: OSAllocatedUnfairLock<State>
+
+    init(swapMarker: Data?) {
+        let initialPhase: Phase
+        if let swapMarker {
+            initialPhase = .awaitingSwapMarker(
+                held: Data(),
+                scanner: MainChannelMarkerScanner(marker: swapMarker)
+            )
+        } else {
+            initialPhase = .awaitingInitialReady([])
+        }
+        self.state = OSAllocatedUnfairLock(initialState: State(phase: initialPhase))
+    }
+
+    var didReceiveAnyByte: Bool {
+        state.withLock { $0.firstByteLogged }
+    }
+
+    var exitStatus: Int32? {
+        state.withLock { $0.exitStatus }
+    }
+
+    func recordExitStatus(_ code: Int) {
+        state.withLock { $0.exitStatus = Int32(clamping: code) }
+    }
+
+    func setInitialActivationTask(_ task: Task<Void, Never>) {
+        state.withLock { $0.initialActivationTask = task }
+    }
+
+    func setSwapAdoptionTask(_ task: Task<Void, Never>) {
+        state.withLock { $0.swapAdoptionTask = task }
+    }
+
+    /// Awaits completion of any pending initial activation or replacement adoption
+    /// and its serialized event-loop drain so a short-lived channel's buffered
+    /// output reaches the terminal before completion/teardown runs.
+    func waitForPendingDrainIfNeeded() async {
+        let activationTask = state.withLock { $0.initialActivationTask }
+        await activationTask?.value
+        if let drainFuture = state.withLock({ $0.startupDrainFuture }) {
+            _ = try? await drainFuture.get()
+        }
+
+        let adoptionTask = state.withLock { $0.swapAdoptionTask }
+        await adoptionTask?.value
+        if let swapFuture = state.withLock({ $0.swapDrainFuture }) {
+            _ = try? await swapFuture.get()
+        }
+    }
+
+    /// Stores the channel's writer. If a replacement channel's ready marker already
+    /// arrived before `onReady`, transitions to `.adoptingSwap` and returns the held
+    /// bytes so the caller can launch adoption immediately. If the channel was already
+    /// abandoned before `onReady`, closes the writer immediately.
+    func setWriter(_ writer: TTYStdinWriter) -> Data? {
+        enum Action {
+            case none
+            case adopt(Data)
+            case closeAbandoned
+        }
+        let action: Action = state.withLock { s in
+            s.writer = writer
+            switch s.phase {
+            case .awaitingSwapWriter(let held, let pending):
+                s.phase = .adoptingSwap(pendingAfterMarker: pending)
+                return .adopt(held)
+            case .abandoned:
+                return .closeAbandoned
+            default:
+                return .none
+            }
+        }
+        switch action {
+        case .none:
+            return nil
+        case .adopt(let held):
+            return held
+        case .closeAbandoned:
+            writer.close()
+            return nil
+        }
+    }
+
+    func markCancelled() {
+        state.withLock { $0.phase = .abandoned }
+    }
+
+    /// Drains initial buffered bytes and flips to `.streaming` on the channel's serial
+    /// NIO event loop so no later `handleBytes` delivery can overtake them.
+    func openInitialReady(writer: TTYStdinWriter, sink: OutputSink) {
+        let future = writer.eventLoop.submit { [state] in
+            let buffered: [Data]? = state.withLock { s in
+                guard case .awaitingInitialReady(let queued) = s.phase else { return nil }
+                s.phase = .streaming
+                return queued
+            }
+            guard let buffered else { return }
+            for chunk in buffered {
+                sink.emit(chunk)
+            }
+        }
+        state.withLock { $0.startupDrainFuture = future }
+    }
+
+    /// Finishes replacement adoption on the shared serial NIO event loop:
+    /// retires `retiring` (preventing any in-flight old-channel chunk from racing
+    /// past the reset), emits `MainChannelReset.bytes`, then emits `held` and
+    /// `pendingAfterMarker` before flipping to `.streaming`.
+    func finishSwapAdoption(
+        adopted: Bool,
+        held: Data,
+        writer: TTYStdinWriter,
+        retiring: DirectChannelOutputState?,
+        sink: OutputSink
+    ) {
+        if !adopted {
+            state.withLock { $0.phase = .abandoned }
+            writer.close()
+            return
+        }
+        let future = writer.eventLoop.submit { [state] in
+            retiring?.markCancelled()
+            let pending: [Data]? = state.withLock { s in
+                guard case .adoptingSwap(let pendingAfterMarker) = s.phase else { return nil }
+                s.phase = .streaming
+                return pendingAfterMarker
+            }
+            guard let pending else { return }
+            sink.emit(MainChannelReset.bytes)
+            sink.emit(held)
+            for chunk in pending {
+                sink.emit(chunk)
+            }
+        }
+        state.withLock { $0.swapDrainFuture = future }
+    }
+
+    func handleBytes(
+        _ buffer: ByteBuffer,
+        sink: OutputSink,
+        onFirstByte: (Int) -> Void,
+        onSwapReady: (Data, TTYStdinWriter) -> Void,
+        onSwapAbandoned: (Int, TTYStdinWriter?) -> Void
+    ) {
+        let count = buffer.readableBytes
+        guard count > 0 else { return }
+        // Single copy directly from ByteBuffer readable storage into Data.
+        let data = buffer.withUnsafeReadableBytes { Data($0) }
+
+        enum Action {
+            case emitDirect
+            case none
+            case swapReady(Data, TTYStdinWriter)
+            case swapAbandoned(Int, TTYStdinWriter?)
+        }
+
+        let (logFirst, action): (Bool, Action) = state.withLock { s in
+            let isFirst = !s.firstByteLogged
+            if isFirst { s.firstByteLogged = true }
+
+            switch s.phase {
+            case .streaming:
+                return (isFirst, .emitDirect)
+            case .abandoned:
+                return (isFirst, .none)
+            case .awaitingInitialReady(var queued):
+                queued.append(data)
+                s.phase = .awaitingInitialReady(queued)
+                return (isFirst, .none)
+            case .awaitingSwapWriter(let held, var pending):
+                pending.append(data)
+                s.phase = .awaitingSwapWriter(held: held, pendingAfterMarker: pending)
+                return (isFirst, .none)
+            case .adoptingSwap(var pending):
+                pending.append(data)
+                s.phase = .adoptingSwap(pendingAfterMarker: pending)
+                return (isFirst, .none)
+            case .awaitingSwapMarker(var held, var scanner):
+                held.append(data)
+                if scanner.scan(data) {
+                    if let writer = s.writer {
+                        s.phase = .adoptingSwap(pendingAfterMarker: [])
+                        return (isFirst, .swapReady(held, writer))
+                    } else {
+                        // Writer hasn't been delivered by onReady yet; wait for both.
+                        s.phase = .awaitingSwapWriter(held: held, pendingAfterMarker: [])
+                        return (isFirst, .none)
+                    }
+                }
+                if held.count > MainChannelSwap.heldOutputLimit {
+                    s.phase = .abandoned
+                    return (isFirst, .swapAbandoned(held.count, s.writer))
+                }
+                s.phase = .awaitingSwapMarker(held: held, scanner: scanner)
+                return (isFirst, .none)
+            }
+        }
+
+        if logFirst {
+            onFirstByte(count)
+        }
+        switch action {
+        case .emitDirect:
+            sink.emit(data)
+        case .none:
+            break
+        case .swapReady(let held, let writer):
+            onSwapReady(held, writer)
+        case .swapAbandoned(let totalBytes, let writer):
+            onSwapAbandoned(totalBytes, writer)
+        }
+    }
+}
+
+/// One `replaceMainChannel` call: the channel it supersedes and the caller
+/// waiting for the new one to show its ready marker or fail.
+private final class MainChannelSwap {
+    /// Most output held before the ready marker; more abandons the swap.
+    nonisolated static let heldOutputLimit = 64 * 1024
+
+    let previous: Task<Void, Never>?
+    nonisolated let readyMarker: Data
+    var task: Task<Void, Never>?
+    var ready: CheckedContinuation<Void, Error>?
+
+    init(previous: Task<Void, Never>?, readyMarker: Data) {
+        self.previous = previous
+        self.readyMarker = readyMarker
+    }
+
+    var isWaiting: Bool { ready != nil }
+
+    func finish(_ result: Result<Void, Error>) {
+        ready?.resume(with: result)
+        ready = nil
+    }
+
+    /// Gives up on a replacement that never showed its marker; the old channel stays.
+    func abandon() {
+        guard isWaiting else { return }
+        task?.cancel()
+        finish(.failure(MainChannelSwapError.notReady))
+    }
+}
+
 // MARK: - Multi-Key Auth Delegate
 
 /// One key to try during authentication, with an optional OpenSSH user certificate.
 /// When a certificate is present, it is offered before the plain key (matching
 /// OpenSSH's order: a certificate rejection falls back to the bare public key).
-struct SSHAuthKeyCandidate {
+/// The key variant and NIO certificate are immutable once loaded and can
+/// be handed from the main actor to the SSH event loop.
+struct SSHAuthKeyCandidate: @unchecked Sendable {
     let variant: SSHPrivateKeyVariant
     let certifiedKey: NIOSSHCertifiedPublicKey?
 
@@ -1625,7 +2636,7 @@ struct SSHAuthKeyCandidate {
             return NIOSSHPrivateKey(custom: createYubiKeyPrivateKey(reference: reference))
         case .appleFIDO2(let reference):
             return NIOSSHPrivateKey(custom: createAppleFIDO2PrivateKey(reference: reference))
-        case .secureEnclaveP256(let key):
+        case .secureEnclave(let key):
             return key
         #if targetEnvironment(macCatalyst) && STANDALONE
         case .externalAgent(let reference):
@@ -1669,7 +2680,7 @@ struct SSHAuthKeyCandidate {
         case .rsa: return "RSA key"
         case .yubiKey(let reference): return "YubiKey (\(reference.algorithm.rawValue))"
         case .appleFIDO2: return "Apple FIDO2"
-        case .secureEnclaveP256: return "Secure Enclave P-256"
+        case .secureEnclave: return "Secure Enclave"
         #if targetEnvironment(macCatalyst) && STANDALONE
         case .externalAgent(let reference): return "SSH agent (\(reference.algorithm))"
         #endif
@@ -1680,10 +2691,14 @@ struct SSHAuthKeyCandidate {
 /// Auth delegate that supports trying multiple SSH keys in order
 /// Used by Citadel for multi-key fallback authentication
 final class MultiKeyAuthDelegate: NIOSSHClientUserAuthenticationDelegate {
+    typealias FallbackLoader = @MainActor @Sendable () async throws -> SSHAuthKeyCandidate?
+    let lifetime = FallbackAuthLifetime()
+
     private static let logger = Logger(subsystem: "com.rootshell", category: "MultiKeyAuth")
 
     private let username: String
-    private let candidates: [SSHAuthKeyCandidate]
+    private var candidates: [SSHAuthKeyCandidate]
+    private var fallbacks: ArraySlice<FallbackLoader>
     private let publicKeyAuthMode: NIOSSHUserAuthenticationOffer.Offer.PrivateKey.AuthenticationMode
     private var keyIndex = 0
     private var triedCertForCurrentKey = false
@@ -1694,13 +2709,15 @@ final class MultiKeyAuthDelegate: NIOSSHClientUserAuthenticationDelegate {
     init(
         username: String,
         candidates: [SSHAuthKeyCandidate],
+        fallbacks: [FallbackLoader] = [],
         publicKeyAuthMode: NIOSSHUserAuthenticationOffer.Offer.PrivateKey.AuthenticationMode = .signedRequest
     ) {
         self.username = username
         self.candidates = candidates
+        self.fallbacks = fallbacks[...]
         self.publicKeyAuthMode = publicKeyAuthMode
         let certCount = candidates.filter { $0.certifiedKey != nil }.count
-        Self.logger.info("MultiKeyAuthDelegate initialized with \(candidates.count) keys (\(certCount) certified)")
+        Self.logger.info("MultiKeyAuthDelegate initialized with \(candidates.count) keys (\(certCount) certified), \(fallbacks.count) fallbacks")
     }
 
     convenience init(
@@ -1719,9 +2736,13 @@ final class MultiKeyAuthDelegate: NIOSSHClientUserAuthenticationDelegate {
         availableMethods: NIOSSHAvailableUserAuthenticationMethods,
         nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
     ) {
+        guard lifetime.isActive else {
+            nextChallengePromise.fail(CancellationError())
+            return
+        }
         while keyIndex < candidates.count && availableMethods.contains(.publicKey) {
             let candidate = candidates[keyIndex]
-            let position = "\(keyIndex + 1)/\(candidates.count)"
+            let position = "\(keyIndex + 1)/\(candidates.count + fallbacks.count)"
 
             // Certificate first, plain key on the next call (after USERAUTH_FAILURE).
             if let certifiedKey = candidate.certifiedKey, !triedCertForCurrentKey {
@@ -1776,8 +2797,23 @@ final class MultiKeyAuthDelegate: NIOSSHClientUserAuthenticationDelegate {
             return
         }
 
-        // All keys exhausted
-        Self.logger.info("All \(self.candidates.count) keys exhausted")
+        if availableMethods.contains(.publicKey), let load = fallbacks.popFirst() {
+            // Keep the challenge pending during the unlock. Resume on the
+            // SSH event loop so only that loop advances the offer state.
+            let loop = nextChallengePromise.futureResult.eventLoop
+            lifetime.load(on: loop, load).whenComplete { [self] result in
+                switch result {
+                case .success(let candidate):
+                    if let candidate { candidates.append(candidate) }
+                    nextAuthenticationType(availableMethods: availableMethods, nextChallengePromise: nextChallengePromise)
+                case .failure(let error):
+                    nextChallengePromise.fail(error)
+                }
+            }
+            return
+        }
+
+        Self.logger.info("No more SSH keys to offer")
         nextChallengePromise.succeed(nil)
     }
 
@@ -1904,6 +2940,9 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
     /// CA public keys trusted for this host. When a server presents a host
     /// certificate signed by one of these, validation succeeds silently.
     private let trustedCAKeys: [NIOSSHPublicKey]
+    private let dnsVerification: HostKeyDNSVerification
+    /// SSHFP lookup started when the validator was built; nil when DNS checks are off.
+    private let sshfpLookup: Task<SSHFPLookupResult?, Never>?
     private let logger = Logger(subsystem: "com.rootshell", category: "CitadelHostKey")
 
     init(
@@ -1911,12 +2950,16 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
         port: Int,
         label: String?,
         trustedCAKeys: [NIOSSHPublicKey] = [],
+        dnsVerification: HostKeyDNSVerification = .off,
+        sshfpLookup: Task<SSHFPLookupResult?, Never>? = nil,
         onValidation: ((HostKeyValidationRequest) async -> HostKeyValidationResult)?
     ) {
         self.hostname = hostname
         self.port = port
         self.label = label
         self.trustedCAKeys = trustedCAKeys
+        self.dnsVerification = dnsVerification
+        self.sshfpLookup = sshfpLookup
         self.onValidation = onValidation
     }
 
@@ -1965,6 +3008,7 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
 
         // If the server presented an OpenSSH host certificate, try to validate
         // it against the configured certificate authorities first.
+        let plainKey: NIOSSHPublicKey
         if let cert = NIOSSHCertifiedPublicKey(hostKey) {
             if validateCertificate(cert, hostname: hostname, port: port, labelTag: labelTag) {
                 logger.info("[\(labelTag)] Host certificate validated via trusted CA for \(hostname):\(port) — no prompt")
@@ -1976,23 +3020,39 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
             // underlying base key, so reissued certs that share the same base
             // key won't re-prompt and the user sees the real host key.
             logger.info("[\(labelTag)] Host certificate not validated via CA; falling back to base key for \(hostname):\(port)")
-            return try await validatePlainKey(
-                cert.key,
-                hostname: hostname,
-                port: port,
-                label: label,
-                validationCallback: validationCallback
-            )
+            plainKey = cert.key
+        } else {
+            plainKey = hostKey
         }
 
-        // Plain (non-certificate) host key.
+        let dnsVerdict = await sshfpVerdict(for: plainKey)
+        if dnsVerdict != .unavailable {
+            logger.info("[\(labelTag)] SSHFP for \(hostname): \(String(describing: dnsVerdict))")
+        }
+        // OpenSSH VerifyHostKeyDNS=yes: a validated match wins over known hosts and isn't persisted.
+        if dnsVerification == .trust, dnsVerdict == .match(validated: true) {
+            logger.info("[\(labelTag)] Host key matches DNSSEC-validated SSHFP for \(hostname):\(port), no prompt")
+            return true
+        }
+
         return try await validatePlainKey(
-            hostKey,
+            plainKey,
             hostname: hostname,
             port: port,
             label: label,
+            dnsVerdict: dnsVerdict,
             validationCallback: validationCallback
         )
+    }
+
+    @MainActor
+    private func sshfpVerdict(for key: NIOSSHPublicKey) async -> SSHFPVerdict {
+        guard let sshfpLookup,
+              let blob = try? SSHHostKeyFormatter.base64Blob(for: key),
+              let blobData = Data(base64Encoded: blob)
+        else { return .unavailable }
+        return SSHFPRecord.evaluate(
+            keyType: SSHHostKeyFormatter.keyType(for: key), keyBlob: blobData, result: await sshfpLookup.value)
     }
 
     /// Attempt to validate a presented host certificate against the trusted CAs.
@@ -2014,9 +3074,9 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
         // principal that is in the list, preserving its cryptographic checks.
         let principal: String
         if cert.validPrincipals.isEmpty {
-            // Empty principals = valid for any host (the CA + our host-pattern
-            // scoping already constrain trust).
-            principal = hostname
+            // OpenSSH refuses these ("Certificate lacks principal list"); falls back to the base key.
+            logger.info("[\(labelTag)] Host cert has no principals; not trusting it via CA")
+            return false
         } else if cert.validPrincipals.contains(hostname) {
             principal = hostname
         } else if let matched = cert.validPrincipals.first(where: {
@@ -2051,6 +3111,7 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
         hostname: String,
         port: Int,
         label: String?,
+        dnsVerdict: SSHFPVerdict,
         validationCallback: ((HostKeyValidationRequest) async -> HostKeyValidationResult)?
     ) async throws -> Bool {
         let manager = KnownHostsManager.shared
@@ -2059,6 +3120,17 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
         let fingerprint = generateFingerprint(for: hostKey)
         let keyType = getKeyType(from: hostKey)
         let publicKeyData = try serializePublicKey(hostKey)
+        let makeRequest = { (previouslyTrusted: String?) in
+            HostKeyValidationRequest(
+                hostname: hostname,
+                port: port,
+                keyType: keyType,
+                fingerprint: fingerprint,
+                publicKeyData: publicKeyData,
+                previouslyTrusted: previouslyTrusted,
+                label: label,
+                note: dnsVerdict.promptLine)
+        }
 
         let labelTag = label ?? "Direct"
         logger.info("[\(labelTag)] Validating host key for \(hostname):\(port) - Type: \(keyType)")
@@ -2071,6 +3143,12 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
             if fingerprintsMatch || publicKeyDataMatches {
                 // Key matches - update last seen and accept
                 logger.info("[\(labelTag)] Host key matches known host, accepting")
+                switch dnsVerdict {
+                case .mismatch, .noUsableRecord:
+                    logger.warning("[\(labelTag)] Known host key for \(hostname):\(port) does not match its SSHFP records")
+                default:
+                    break
+                }
 
                 if fingerprintsMatch && !publicKeyDataMatches {
                     // Update the stored key format
@@ -2100,20 +3178,8 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
                     return true
                 }
 
-                let labelPrefix = label.map { "\($0)\n" } ?? ""
-                let message = "\(labelPrefix)The host key for \(hostname):\(port) has changed. " +
-                    "This could indicate a man-in-the-middle attack!\n\n" +
-                    "Previously Trusted:\n\(knownHost.fingerprint)\n\n" +
-                    "New Key Received:\n\(fingerprint)"
-
-                let request = HostKeyValidationRequest(message: message, isKeyChanged: true)
                 return await handleUserResponse(
-                    request,
-                    hostname: hostname,
-                    port: port,
-                    publicKeyData: publicKeyData,
-                    keyType: keyType,
-                    fingerprint: fingerprint,
+                    makeRequest(knownHost.fingerprint),
                     label: label,
                     validationCallback: validationCallback
                 )
@@ -2127,20 +3193,8 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
                 return true
             }
 
-            let labelPrefix = label.map { "\($0)\n" } ?? ""
-            let message = "\(labelPrefix)Do you want to trust this host?\n\n" +
-                "Host: \(hostname):\(port)\n" +
-                "Key Type: \(keyType)\n\n" +
-                "Fingerprint:\n\(fingerprint)"
-
-            let request = HostKeyValidationRequest(message: message, isKeyChanged: false)
             return await handleUserResponse(
-                request,
-                hostname: hostname,
-                port: port,
-                publicKeyData: publicKeyData,
-                keyType: keyType,
-                fingerprint: fingerprint,
+                makeRequest(nil),
                 label: label,
                 validationCallback: validationCallback
             )
@@ -2150,11 +3204,6 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
     @MainActor
     private func handleUserResponse(
         _ request: HostKeyValidationRequest,
-        hostname: String,
-        port: Int,
-        publicKeyData: String,
-        keyType: String,
-        fingerprint: String,
         label: String?,
         validationCallback: ((HostKeyValidationRequest) async -> HostKeyValidationResult)?
     ) async -> Bool {
@@ -2166,28 +3215,21 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
         }
 
         let result = await callback(request)
-        let manager = KnownHostsManager.shared
+        // Connect Once keys are remembered so ancillary connections in the
+        // same flow (discovery, hole punch) don't strict-reject them.
+        request.record(result)
 
         switch result {
         case .accept:
-            // User accepted - save to known hosts
-            let newHost = KnownHost(
-                hostname: hostname,
-                port: port,
-                publicKeyData: publicKeyData,
-                keyType: keyType,
-                fingerprint: fingerprint
-            )
-            manager.addHost(newHost)
             logger.info("[\(labelTag)] User accepted host, added to known hosts")
             return true
 
         case .acceptOnce:
-            // Accept but don't persist; remember in-memory so ancillary
-            // connections in the same flow (discovery, hole punch) don't
-            // strict-reject the key the user just approved.
-            SessionApprovedHostKeys.shared.remember(hostname: hostname, port: port, publicKeyData: publicKeyData)
             logger.info("[\(labelTag)] User accepted host for this session only")
+            return true
+
+        case .accepted:
+            logger.info("[\(labelTag)] Host accepted, decision already recorded")
             return true
 
         case .reject:
@@ -2221,3 +3263,26 @@ final class CitadelHostKeyValidatorDelegate: NIOSSHClientServerAuthenticationDel
 // MARK: - Auth banner card
 
 extension CitadelSSHSession: SSHAuthBannerCardProviding {}
+
+// MARK: - AdHocForwardingProviding
+
+extension CitadelSSHSession: AdHocForwardingProviding {
+    func tunnelDial() -> SOCKS5ProxyServer.Dial? {
+        client.map { SOCKS5ProxyServer.directTCPIPDial(client: $0) }
+    }
+}
+
+/// Citadel sets autoRead after adding its handlers. On an SSH child channel
+/// this only changes the flag. The client's first write is the SSH banner,
+/// emitted from handlerAdded. Start reading on the next event-loop turn,
+/// after both SSH handlers and the automatic read policy are in place.
+private nonisolated final class JumpHandshakeRead: ChannelOutboundHandler, RemovableChannelHandler, @unchecked Sendable {
+    typealias OutboundIn = ByteBuffer
+
+    func write(context: ChannelHandlerContext, data: NIOAny, promise: EventLoopPromise<Void>?) {
+        let channel = context.channel
+        context.write(data, promise: promise)
+        channel.pipeline.removeHandler(self, promise: nil)
+        channel.eventLoop.execute { channel.read() }
+    }
+}

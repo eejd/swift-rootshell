@@ -18,16 +18,28 @@ extension HerdrController {
 
     // MARK: - Snapshot
 
-    func applySnapshot(_ snapshot: HerdrControl.SessionSnapshot, preservingAgentUpdatesAfter revision: UInt64? = nil) {
+    func applySnapshot(
+        _ snapshot: HerdrControl.SessionSnapshot,
+        preservingAgentUpdatesAfter revision: UInt64? = nil,
+        directoryToken: PaneDirectoryRequestToken? = nil
+    ) {
         guard !didEnd else { return }
         AgentAttentionCenter.shared.beginTopologyBatch()
         defer { AgentAttentionCenter.shared.endTopologyBatch() }
         let isInitialSnapshot = !hasProcessedInitialSnapshot
         let isLocalRecovery = gateway?.restoredLocalMultiplexerAttachment?.isHerdrControl == true
-        let maySelectInitialTab = tabsModel.maySelectInitialMultiplexerTab(gatewayTabID: gatewayTabID)
+        let declined = tabsModel.cancelledHerdrRestoreOwner == gatewayUUID
+        if declined { tabsModel.cancelledHerdrRestoreOwner = nil }
+        let keepGateway = (isLocalRecovery || declined) && gatewayTabID != nil
+            && tabsModel.selectedTabID == gatewayTabID && tabsModel.pendingHerdrSelection?.gatewayTerminalUUID != gatewayUUID
+        if keepGateway, let gatewayTabID {
+            didAutoHideGateway = true
+            tabsModel.tab(withID: gatewayTabID)?.pendingHiddenTmuxGatewayRestore = false
+        }
+        let maySelectInitialTab = !keepGateway && tabsModel.maySelectInitialMultiplexerTab(gatewayTabID: gatewayTabID)
         hasProcessedInitialSnapshot = true
         if !snapshot.tabs.isEmpty { newTabError = nil }
-        workspaces = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map { ($0.workspace_id, $0) })
+        workspaces = Dictionary(firstWins: snapshot.workspaces.map { ($0.workspace_id, $0) })
         tabOrder.reset(to: snapshot.tabs)
         tabNames.reconcile(snapshot.tabs)
         for tab in snapshot.tabs {
@@ -38,7 +50,21 @@ extension HerdrController {
         let liveTerminalIds = Set(snapshot.panes.map(\.terminal_id))
         for pane in snapshot.panes {
             let current = mode == .legacy ? endpointMetadata?.pane(matching: pane) : nil
-            ensurePane(current?.updatingDirectories(in: pane) ?? pane)
+            var resolved = current?.updatingDirectories(in: pane) ?? pane
+            if let directoryToken,
+               !shouldAcceptSnapshotDirectory(for: resolved.terminal_id, token: directoryToken) {
+                let existing: HerdrControl.PaneInfo? =
+                    if let byPaneId = paneInfos[resolved.pane_id], byPaneId.terminal_id == resolved.terminal_id {
+                        byPaneId
+                    } else {
+                        paneInfos.values.first { $0.terminal_id == resolved.terminal_id }
+                    }
+                if let existing {
+                    resolved.cwd = existing.cwd
+                    resolved.foreground_cwd = existing.foreground_cwd
+                }
+            }
+            ensurePane(resolved)
         }
         prune(tabIds: Set(snapshot.tabs.map(\.tab_id)), paneIds: livePaneIds, terminalIds: liveTerminalIds)
         dropOrphanLayouts()
@@ -136,6 +162,7 @@ extension HerdrController {
         for pane in paneInfos.values {
             guard let view = paneViews[pane.terminal_id] else { continue }
             publishProject(for: pane, view: view)
+            view.setForegroundProgram(pane.foregroundProgram, from: .herdr)
         }
     }
 
@@ -147,6 +174,80 @@ extension HerdrController {
         if pathChanged, let path = pane.projectPath {
             AgentAttentionCenter.shared.applyHerdrProjectPath(terminal: view, path: path)
         }
+    }
+
+    struct PaneDirectoryRequestToken {
+        let eventRevision: UInt64
+        let requestSeq: UInt64
+    }
+
+    func beginPaneDirectorySnapshotRequest() -> PaneDirectoryRequestToken {
+        paneDirectoryRequestSeq &+= 1
+        return PaneDirectoryRequestToken(eventRevision: paneDirectoryRevision, requestSeq: paneDirectoryRequestSeq)
+    }
+
+    func shouldAcceptSnapshotDirectory(for terminalId: String, token: PaneDirectoryRequestToken) -> Bool {
+        guard (paneDirectoryRevisions[terminalId] ?? 0) <= token.eventRevision else { return false }
+        guard (paneDirectoryAppliedSeq[terminalId] ?? 0) < token.requestSeq else { return false }
+        paneDirectoryAppliedSeq[terminalId] = token.requestSeq
+        return true
+    }
+
+    /// Marks a pushed directory event (`pane_updated`, `pane_created`, `pane_moved`,
+    /// or endpoint metadata) so an earlier snapshot request cannot overwrite it.
+    func notePaneDirectoryUpdate(terminalId: String) {
+        paneDirectoryRevision &+= 1
+        paneDirectoryRevisions[terminalId] = paneDirectoryRevision
+    }
+
+    /// Cached server-reported directory for `binding` (`foreground_cwd` before shell `cwd`),
+    /// preserving exact filesystem whitespace.
+    func workingDirectory(for binding: Ghostty.TerminalView.HerdrPaneBinding) -> String? {
+        paneInfo(for: binding)?.workingDirectoryPath
+    }
+
+    /// Queries the live control stream for the bound pane's current directory
+    /// without disturbing layouts, focus, or other panes, and preserving any
+    /// directory event or newer snapshot received while the request was in flight.
+    func refreshWorkingDirectory(for binding: Ghostty.TerminalView.HerdrPaneBinding) async -> String? {
+        if mode == .raw, !didEnd, isActive, let channel {
+            let token = beginPaneDirectorySnapshotRequest()
+            if let snapshot = try? await channel.request(
+                "session.snapshot", HerdrControl.EmptyParams(),
+                as: HerdrControl.SessionSnapshotResult.self,
+                timeout: .seconds(3)
+            ).snapshot, !Task.isCancelled, !didEnd, self.channel === channel {
+                guard let pane = snapshot.panes.first(where: {
+                    $0.pane_id == binding.paneId && $0.terminal_id == binding.terminalId
+                }) ?? snapshot.panes.first(where: { $0.terminal_id == binding.terminalId })
+                else { return workingDirectory(for: binding) }
+
+                guard shouldAcceptSnapshotDirectory(for: pane.terminal_id, token: token) else {
+                    return workingDirectory(for: binding)
+                }
+
+                if var existing = paneInfos[pane.pane_id], existing.terminal_id == pane.terminal_id {
+                    if existing.cwd != pane.cwd || existing.foreground_cwd != pane.foreground_cwd {
+                        existing.cwd = pane.cwd
+                        existing.foreground_cwd = pane.foreground_cwd
+                        paneInfos[pane.pane_id] = existing
+                        if let view = paneViews[existing.terminal_id] {
+                            publishProject(for: existing, view: view)
+                        }
+                    }
+                    return existing.workingDirectoryPath
+                }
+                return pane.workingDirectoryPath ?? workingDirectory(for: binding)
+            }
+        }
+        return workingDirectory(for: binding)
+    }
+
+    private func paneInfo(for binding: Ghostty.TerminalView.HerdrPaneBinding) -> HerdrControl.PaneInfo? {
+        if let info = paneInfos[binding.paneId], info.terminal_id == binding.terminalId {
+            return info
+        }
+        return paneInfos.values.first { $0.terminal_id == binding.terminalId }
     }
 
     // MARK: - Tabs
@@ -257,7 +358,7 @@ extension HerdrController {
         }
         // A remembered native group permutation must not mask a server move,
         // even when the backing array was already in the confirmed order.
-        tabsModel.synchronizeHerdrGroupOrder(sorted.map(\.id), ownerID: gatewayUUID)
+        tabsModel.synchronizeGroupOrder(sorted.map(\.id), in: .herdr(ownerID: gatewayUUID))
     }
 
     /// Workspace labels feed the tab group titles; bump grouping so the
@@ -282,6 +383,7 @@ extension HerdrController {
 
     func paneDidAppear(_ pane: HerdrControl.PaneInfo) {
         let isNew = paneInfos[pane.pane_id] == nil
+        notePaneDirectoryUpdate(terminalId: pane.terminal_id)
         ensurePane(pane)
         if isNew {
             subscribeAgentStatus(paneId: pane.pane_id)
@@ -291,12 +393,14 @@ extension HerdrController {
 
     func paneDidUpdate(_ pane: HerdrControl.PaneInfo) {
         paneInfos[pane.pane_id] = pane
+        notePaneDirectoryUpdate(terminalId: pane.terminal_id)
         agentStatusDidChange(.init(pane_id: pane.pane_id, workspace_id: pane.workspace_id,
             agent_status: pane.agent_status, agent: pane.agent, title: pane.title,
             display_agent: pane.display_agent, state_labels: pane.state_labels))
         if let view = paneViews[pane.terminal_id] {
             view.seedHerdrTitle(pane.terminal_title ?? pane.title)
             publishProject(for: pane, view: view)
+            view.setForegroundProgram(pane.foregroundProgram, from: .herdr)
         } else if let tab = tabs[pane.tab_id] {
             refreshTitle(of: tab)
         }
@@ -325,6 +429,7 @@ extension HerdrController {
         if let previous = moved.previous_pane_id {
             paneInfos.removeValue(forKey: previous)
         }
+        notePaneDirectoryUpdate(terminalId: moved.pane.terminal_id)
         ensurePane(moved.pane)
         paneSessions[moved.pane.terminal_id]?.updatePaneId(moved.pane.pane_id)
         if let attachId = attachIds[moved.pane.terminal_id] {
@@ -362,6 +467,7 @@ extension HerdrController {
             }
             existing.seedHerdrTitle(pane.terminal_title ?? pane.title)
             publishProject(for: pane, view: existing)
+            existing.setForegroundProgram(pane.foregroundProgram, from: .herdr)
             return
         }
         guard let ghosttyApp else {
@@ -381,6 +487,7 @@ extension HerdrController {
         paneViews[pane.terminal_id] = view
         view.seedHerdrTitle(pane.terminal_title ?? pane.title)
         publishProject(for: pane, view: view)
+        view.setForegroundProgram(pane.foregroundProgram, from: .herdr)
         NotificationCenter.default.post(name: .herdrPaneBindingsChanged, object: nil)
     }
 
@@ -388,14 +495,21 @@ extension HerdrController {
     func prune(tabIds: Set<String>, paneIds: Set<String>, terminalIds: Set<String>) {
         tabOrder.prune(to: tabIds)
         let staleTabs = tabs.filter { !tabIds.contains($0.key) }
+        if staleTabs.values.contains(where: \.holdsLocalPanes) { localPanesDidClose() }
+        for tab in staleTabs.values {
+            tab.playCloseEffect()
+            tab.closeMultiplexerLocalPanes()
+        }
         let removedIDs = Set(staleTabs.values.map(\.id))
         let selectedID = tabsModel.selectedTabID
         let followsPaneMove = paneMoveSelectionRevision == tabsModel.selectionRevision
         let removesSelection = selectedID.map { removedIDs.contains($0) } ?? false
-        let neighbor = removesSelection ? selectedID.flatMap { tabsModel.groupedCloseNeighbor(for: $0) } : nil
+        let successorID = tabsModel.selectionAfterRemovingTabs(removedIDs)
         for (paneId, _) in paneInfos where !paneIds.contains(paneId) {
             paneInfos.removeValue(forKey: paneId)
         }
+        paneDirectoryRevisions = paneDirectoryRevisions.filter { terminalIds.contains($0.key) }
+        paneDirectoryAppliedSeq = paneDirectoryAppliedSeq.filter { terminalIds.contains($0.key) }
         let movingTerminals = Set(pendingPaneMoveTerminals.values)
         let staleViews = paneViews.filter { !terminalIds.contains($0.key) && !movingTerminals.contains($0.key) }
         for (terminalId, view) in staleViews {
@@ -423,12 +537,12 @@ extension HerdrController {
             let visible = tabsModel.tabs.filter { !$0.isHiddenTmuxWindow }
             let replacement = tabs.isEmpty ? gatewayTabID : nil
             tabsModel.selectedTabID = replacement
-                ?? visible.first(where: { $0.id == neighbor })?.id
+                ?? visible.first(where: { $0.id == successorID })?.id
                 ?? visible.first(where: { $0.owningGatewayTerminalUUID == gatewayUUID })?.id
                 ?? visible.first?.id
             tabsModel.pendingScrollToTabID = tabsModel.selectedTabID
             // Closing the emptied source tab is part of the move. Its
-            // automatic neighbor selection must not cancel following the
+            // automatic tab selection must not cancel following the
             // moved pane; an intervening user selection still does.
             if followsPaneMove { paneMoveSelectionRevision = tabsModel.selectionRevision }
         }
@@ -504,7 +618,7 @@ extension HerdrController {
               let layout = controlLayouts[binding.tabId],
               let node = HerdrLayoutTree.build(layout),
               let root = buildSplitNode(node) else { return }
-        let tree = SplitTree<SplitPaneView>(root: root, zoomed: tab.splitTree.zoomed)
+        let tree = tab.multiplexerLayout(root: root, zoomed: tab.splitTree.zoomed)
         // This is only a metric refresh. Preserve local focus and zoom, and
         // never restore an old pane set while a topology change is arriving.
         guard tree.structuralIdentity == tab.splitTree.structuralIdentity,
@@ -543,7 +657,7 @@ extension HerdrController {
         // Both raw control layouts and fallback frames can contain only the
         // zoomed pane. Keep the full tree for the picker and hidden surfaces.
         let root = layout.zoomed
-            ? (tab.splitTree.root ?? builtRoot) : builtRoot
+            ? (tab.splitTree.root?.serverSubtree ?? builtRoot) : builtRoot
         // Each pane keeps exactly the grid herdr gave it, whatever slot the
         // ratio math hands it (id=herdr-chromeless).
         // Degraded mode sizes each pane from its own grid (`terminal.resize`),
@@ -570,7 +684,7 @@ extension HerdrController {
            let view = paneViews[terminalId] {
             zoomed = .leaf(view: view)
         }
-        let tree = SplitTree<SplitPaneView>(root: root, zoomed: zoomed)
+        let tree = tab.multiplexerLayout(root: root, zoomed: zoomed)
         let structureChanged = tab.splitTree.structuralIdentity != tree.structuralIdentity
         // Every snapshot re-applies every tab's layout; an unchanged tree
         // must not invalidate SwiftUI or resize panes herdr did not reflow.
@@ -583,7 +697,7 @@ extension HerdrController {
         }
         let layoutFocus = paneInfos[layout.focused_pane_id].flatMap { paneViews[$0.terminal_id] }
         let survivingFocus = tab.focusedTerminal.flatMap { root.node(view: $0) != nil ? $0 : nil }
-        if let view = layoutFocus ?? survivingFocus ?? tree.first?.asTerminal {
+        if !tab.hasFocusedLocalPane, let view = layoutFocus ?? survivingFocus ?? tree.shownTerminalLeaves.first {
             // A matching focused-pane reference does not imply UIKit focus:
             // selection can precede this tree, or a rebuild can reparent it.
             if tab.focusedPane !== view || (tabsModel.selectedTabID == tab.id &&
@@ -651,7 +765,7 @@ extension HerdrController {
                       Set(self.paneInfos.values.filter { $0.tab_id == tabID }.map(\.pane_id)) == paneIDs,
                       let root = self.buildSplitNode(layout.root),
                       Set(root.leaves().map { ObjectIdentifier($0) }).count == paneIDs.count else { return }
-                tab.splitTree = SplitTree(root: root, zoomed: tab.splitTree.zoomed)
+                tab.splitTree = tab.multiplexerLayout(root: root, zoomed: tab.splitTree.zoomed)
                 self.tabsModel.syncDisplayedTab()
             } catch is CancellationError { } catch {
                 Self.logger.debug("herdr zoomed layout export failed: \(error.localizedDescription)")
@@ -753,7 +867,7 @@ extension HerdrController {
         let restored = tabsModel.pendingHerdrSelection.flatMap {
             $0.gatewayTerminalUUID == gatewayUUID ? $0 : nil
         }
-        if restored != nil { tabsModel.pendingHerdrSelection = nil }
+        if restored != nil { tabsModel.pendingProjection = nil }
         // The gateway tab was held off screen while its selection was pending.
         // Whatever gets selected below re-syncs; this covers staying put.
         defer { tabsModel.syncDisplayedTab() }
@@ -762,7 +876,7 @@ extension HerdrController {
             tabsModel.selectedTabID = tab.id
             tabsModel.pendingScrollToTabID = tab.id
             showPanesIfSelected(in: tab)
-            if let view = tab.focusedTerminal ?? tab.splitTree.first?.asTerminal {
+            if !tab.hasFocusedLocalPane, let view = tab.focusedTerminal ?? tab.splitTree.shownTerminalLeaves.first {
                 focusPane(view, in: tab)
             }
         } else if let serverFocusedPaneID {
@@ -778,7 +892,7 @@ extension HerdrController {
     /// first-frame and tab-switch retries deliberately do not unhide panes.
     func showPanesIfSelected(in tab: TabModel) {
         guard tabsModel.selectedTabID == tab.id, !Ghostty.isAppBackgroundedAtomic else { return }
-        for view in tab.splitTree.terminalLeaves where !view.isTabVisible {
+        for view in tab.splitTree.terminalLeaves {
             view.setOcclusion(true)
         }
     }
@@ -857,7 +971,7 @@ extension HerdrController {
             paneInfos[pane.pane_id] = updated
         }
         // Someone else drives a tab they own; their pane focus stays theirs.
-        guard tabGeometryStates[info.tab_id]?.isOwnedElsewhere != true else {
+        guard !tab.hasFocusedLocalPane, tabGeometryStates[info.tab_id]?.isOwnedElsewhere != true else {
             refreshTitle(of: tab)
             return
         }

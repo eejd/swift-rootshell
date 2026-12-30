@@ -7,11 +7,6 @@
 
 import Foundation
 
-#if canImport(rootshellVNC)
-import rootshellVNC
-import RFBProtocol
-#endif
-
 /// App-side configuration for a VNC / Apple Screen Sharing connection.
 ///
 /// Deliberately NOT `nonisolated`: the `Jump.sshConfig` payload embeds
@@ -25,6 +20,22 @@ import RFBProtocol
 /// lookup via `VNCPasswordManager` keyed by `passwordKey`, so it can never
 /// leak into profile JSON, CKRecords, or window state.
 struct VNCConnectionConfig: Codable, Hashable, Sendable {
+
+    nonisolated enum SessionPreference: String, Codable, Hashable, Sendable {
+        case shareConsole
+        case separateSession
+
+        func validationError(username: String?, security: SecurityPreference) -> String? {
+            guard self == .separateSession else { return nil }
+            guard let username, !username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                return String(localized: "Enter the Mac username to log in as the configured user.")
+            }
+            if security == .none || security == .vncPassword {
+                return String(localized: "Choose Automatic or Apple authentication to log in as the configured user.")
+            }
+            return nil
+        }
+    }
 
     /// Connection-mode / quality profile. Raw values match the package's
     /// `VNCConfiguration.VideoQualityMode` and are persisted.
@@ -48,6 +59,32 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         }
     }
 
+    /// Standard mode's server-side resolution, independent of encoding quality.
+    nonisolated enum StreamResolution: String, Codable, Sendable {
+        case original, half, automatic
+    }
+
+    /// High Performance bitrate range. Raw values are persisted.
+    nonisolated enum HighPerformanceBandwidth: String, Codable, CaseIterable, Hashable, Sendable {
+        /// Low Bandwidth on cellular and mesh VPN paths, Full otherwise.
+        case automatic
+        /// The Mac's own 20 to 60 Mbps range.
+        case full
+        /// 0.3 to 6 Mbps: keeps working on slow paths, softer under heavy motion.
+        case low
+
+        var displayName: String {
+            switch self {
+            case .automatic:
+                return String(localized: "Automatic", comment: "VNC High Performance bandwidth")
+            case .full:
+                return String(localized: "Full", comment: "VNC High Performance bandwidth")
+            case .low:
+                return String(localized: "Low Bandwidth", comment: "VNC High Performance bandwidth")
+            }
+        }
+    }
+
     /// Preferred RFB security type. `.automatic` lets the client negotiate
     /// the best type the server offers.
     nonisolated enum SecurityPreference: String, Codable, CaseIterable, Hashable, Sendable {
@@ -56,6 +93,7 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         case vncPassword
         case appleDH
         case appleARD
+        case appleSRP
 
         var displayName: String {
             switch self {
@@ -69,6 +107,27 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
                 return String(localized: "Apple Diffie-Hellman", comment: "VNC security preference")
             case .appleARD:
                 return String(localized: "Apple Remote Desktop", comment: "VNC security preference")
+            case .appleSRP:
+                return String(localized: "Apple SRP", comment: "VNC security preference")
+            }
+        }
+    }
+
+    /// The system behind the server. Linux servers that speak Apple's
+    /// protocol read Option as Alt rather than Meta.
+    nonisolated enum RemoteSystemPreference: String, Codable, CaseIterable, Hashable, Sendable {
+        case automatic
+        case mac
+        case linux
+
+        var displayName: String {
+            switch self {
+            case .automatic:
+                return String(localized: "Automatic", comment: "VNC remote system preference")
+            case .mac:
+                return String(localized: "Mac", comment: "VNC remote system preference")
+            case .linux:
+                return String(localized: "Linux", comment: "VNC remote system preference")
             }
         }
     }
@@ -160,8 +219,16 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
     /// Connection quality profile.
     var quality: QualityMode
 
+    /// Bitrate range High Performance asks the Mac for.
+    var highPerformanceBandwidth: HighPerformanceBandwidth
+
+    var streamResolution: StreamResolution
+
     /// Preferred RFB security type.
     var security: SecurityPreference
+
+    /// Which desktop to request after authenticating to a Mac.
+    var sessionPreference: SessionPreference
 
     /// How the server sizes the remote framebuffer. Stored as the raw string
     /// of the package's `DisplaySizingMode` so persisted profiles are
@@ -175,6 +242,9 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
     /// Whether negotiated remote system audio should play on this device.
     var enableRemoteAudio: Bool
 
+    /// Whether video is held back to stay in sync with remote audio.
+    var syncVideoToAudio: Bool
+
     /// Whether detecting a Mac Login Window or lock screen should offer to
     /// type the saved connection password after user confirmation.
     var promptForLoginPasswordAtLoginWindow: Bool
@@ -185,46 +255,71 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
     /// Per-connection keyboard toolbar override.
     var keyboardToolbar: KeyboardToolbarPreference
 
+    /// Which modifier convention the remote keyboard uses.
+    var remoteSystem: RemoteSystemPreference
+
     /// Whether the pane should enter the in-window full-screen takeover after
     /// its initial connection becomes operational.
     var automaticallyEnterFullScreen: Bool
+
+    /// Request Curtain Mode on every connection, including reconnects.
+    var automaticallyEnableCurtainMode: Bool
+
+    /// Runs on the remote computer before an intentional disconnect.
+    var preDisconnectAction: VNCPreDisconnectAction
 
     init(
         host: String,
         port: Int = 5900,
         username: String? = nil,
         quality: QualityMode = .adaptive,
+        highPerformanceBandwidth: HighPerformanceBandwidth = .automatic,
+        streamResolution: StreamResolution = .original,
         security: SecurityPreference = .automatic,
+        sessionPreference: SessionPreference = .shareConsole,
         displaySizingModeRaw: String? = nil,
         displayModeRaw: String? = nil,
         enableRemoteAudio: Bool = true,
+        syncVideoToAudio: Bool = false,
         promptForLoginPasswordAtLoginWindow: Bool = true,
         jump: Jump = .none,
         keyboardToolbar: KeyboardToolbarPreference = .followAppSetting,
-        automaticallyEnterFullScreen: Bool = false
+        remoteSystem: RemoteSystemPreference = .automatic,
+        automaticallyEnterFullScreen: Bool = false,
+        automaticallyEnableCurtainMode: Bool = false,
+        preDisconnectAction: VNCPreDisconnectAction = VNCPreDisconnectAction()
     ) {
         self.host = host
         self.port = port
         self.username = username
         self.quality = quality
+        self.highPerformanceBandwidth = highPerformanceBandwidth
+        self.streamResolution = streamResolution
         self.security = security
+        self.sessionPreference = sessionPreference
         self.displaySizingModeRaw = displaySizingModeRaw
         self.displayModeRaw = displayModeRaw
         self.enableRemoteAudio = enableRemoteAudio
+        self.syncVideoToAudio = syncVideoToAudio
         self.promptForLoginPasswordAtLoginWindow = promptForLoginPasswordAtLoginWindow
         self.jump = jump
         self.keyboardToolbar = keyboardToolbar
+        self.remoteSystem = remoteSystem
         self.automaticallyEnterFullScreen = automaticallyEnterFullScreen
+        self.automaticallyEnableCurtainMode = automaticallyEnableCurtainMode
+        self.preDisconnectAction = preDisconnectAction
     }
 
     // MARK: - Codable (backward-compatible)
 
     private enum CodingKeys: String, CodingKey {
-        case host, port, username, quality, security
+        case host, port, username, quality, highPerformanceBandwidth, security, sessionPreference
+        case streamResolution
         case displaySizingModeRaw, displayModeRaw
-        case enableRemoteAudio, promptForLoginPasswordAtLoginWindow
-        case jump, keyboardToolbar
-        case automaticallyEnterFullScreen
+        case enableRemoteAudio, syncVideoToAudio, promptForLoginPasswordAtLoginWindow
+        case jump, keyboardToolbar, remoteSystem
+        case automaticallyEnterFullScreen, automaticallyEnableCurtainMode
+        case preDisconnectAction
     }
 
     init(from decoder: Decoder) throws {
@@ -241,16 +336,28 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
             ?? Self.legacyQuality(rawValue: qualityRaw)
             ?? .adaptive
 
+        highPerformanceBandwidth = Self.lossyString(in: container, forKey: .highPerformanceBandwidth)
+            .flatMap(HighPerformanceBandwidth.init(rawValue:))
+            ?? .automatic
+
+        streamResolution = Self.lossyString(in: container, forKey: .streamResolution)
+            .flatMap(StreamResolution.init(rawValue:)) ?? .original
+
         let securityRaw = Self.lossyString(in: container, forKey: .security)
         security = securityRaw.flatMap(SecurityPreference.init(rawValue:))
             ?? Self.legacySecurity(rawValue: securityRaw)
             ?? .automatic
+        sessionPreference = Self.lossyString(in: container, forKey: .sessionPreference)
+            .flatMap(SessionPreference.init(rawValue:)) ?? .shareConsole
 
         displaySizingModeRaw = Self.lossyString(in: container, forKey: .displaySizingModeRaw)
         displayModeRaw = Self.lossyString(in: container, forKey: .displayModeRaw)
         enableRemoteAudio = Self.lossyBool(
             in: container,
             forKey: .enableRemoteAudio) ?? true
+        syncVideoToAudio = Self.lossyBool(
+            in: container,
+            forKey: .syncVideoToAudio) ?? false
         promptForLoginPasswordAtLoginWindow = Self.lossyBool(
             in: container,
             forKey: .promptForLoginPasswordAtLoginWindow) ?? true
@@ -258,9 +365,18 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         let toolbarRaw = Self.lossyString(in: container, forKey: .keyboardToolbar)
         keyboardToolbar = toolbarRaw.flatMap(KeyboardToolbarPreference.init(rawValue:))
             ?? .followAppSetting
+        remoteSystem = Self.lossyString(in: container, forKey: .remoteSystem)
+            .flatMap(RemoteSystemPreference.init(rawValue:))
+            ?? .automatic
         automaticallyEnterFullScreen = Self.lossyBool(
             in: container,
             forKey: .automaticallyEnterFullScreen) ?? false
+        automaticallyEnableCurtainMode = Self.lossyBool(
+            in: container,
+            forKey: .automaticallyEnableCurtainMode) ?? false
+        preDisconnectAction = ((try? container.decodeIfPresent(
+            VNCPreDisconnectAction.self,
+            forKey: .preDisconnectAction)) ?? nil) ?? VNCPreDisconnectAction()
     }
 
     private static func lossyString(
@@ -322,6 +438,7 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         case "password", "vncauth", "vncauthentication": return .vncPassword
         case "apple30", "dh": return .appleDH
         case "macauthentication", "apple33", "ard": return .appleARD
+        case "srp", "apple36": return .appleSRP
         case "noauth": return SecurityPreference.none
         default: return nil
         }
@@ -333,19 +450,46 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         try container.encode(port, forKey: .port)
         try container.encodeIfPresent(username, forKey: .username)
         try container.encode(quality, forKey: .quality)
+        try container.encode(highPerformanceBandwidth, forKey: .highPerformanceBandwidth)
+        if streamResolution != .original {
+            try container.encode(streamResolution, forKey: .streamResolution)
+        }
         try container.encode(security, forKey: .security)
+        if sessionPreference != .shareConsole {
+            try container.encode(sessionPreference, forKey: .sessionPreference)
+        }
         try container.encodeIfPresent(displaySizingModeRaw, forKey: .displaySizingModeRaw)
         try container.encodeIfPresent(displayModeRaw, forKey: .displayModeRaw)
         try container.encode(enableRemoteAudio, forKey: .enableRemoteAudio)
+        try container.encode(syncVideoToAudio, forKey: .syncVideoToAudio)
         try container.encode(
             promptForLoginPasswordAtLoginWindow,
             forKey: .promptForLoginPasswordAtLoginWindow)
         try container.encode(jump, forKey: .jump)
         try container.encode(keyboardToolbar, forKey: .keyboardToolbar)
+        try container.encode(remoteSystem, forKey: .remoteSystem)
         try container.encode(automaticallyEnterFullScreen, forKey: .automaticallyEnterFullScreen)
+        // Omitted when unset so existing profiles encode unchanged.
+        if automaticallyEnableCurtainMode {
+            try container.encode(true, forKey: .automaticallyEnableCurtainMode)
+        }
+        if preDisconnectAction.isEnabled {
+            try container.encode(preDisconnectAction, forKey: .preDisconnectAction)
+        }
     }
 
     // MARK: - Computed Properties
+
+    var sessionPreferenceError: String? {
+        sessionPreference.validationError(username: username, security: security)
+    }
+
+    /// Automatic in rootshell-vnc 0.1.57 prefers type 33 on Macs but can
+    /// fall back to password-only or anonymous access. Require its first
+    /// choice for account sessions unless the user chose an Apple method.
+    var effectiveSecurity: SecurityPreference {
+        sessionPreference == .separateSession && security == .automatic ? .appleARD : security
+    }
 
     /// Only the TCP quality modes can ride a tunnel; High Performance
     /// requires direct UDP reachability.
@@ -353,15 +497,18 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         quality != .adaptive
     }
 
-    /// Whether the destination uses a well-known mesh VPN DNS namespace.
-    /// High Performance Screen Sharing's direct UDP transport tends to be
-    /// less reliable over these overlay paths than Standard's TCP transport.
+    /// Whether the destination is a mesh VPN name or a 100.64.0.0/10 address,
+    /// the range Tailscale and NetBird assign. These paths are often relayed.
     var usesMeshVPNHostname: Bool {
         let normalizedHost = host
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .lowercased()
             .trimmingCharacters(in: CharacterSet(charactersIn: "."))
 
+        let octets = normalizedHost.split(separator: ".").compactMap { UInt8($0) }
+        if octets.count == 4, octets[0] == 100, (64...127).contains(octets[1]) {
+            return true
+        }
         return ["ts.net", "netbird.cloud", "netbird.selfhosted"].contains { suffix in
             normalizedHost == suffix || normalizedHost.hasSuffix(".\(suffix)")
         }
@@ -380,75 +527,4 @@ struct VNCConnectionConfig: Codable, Hashable, Sendable {
         }
         return hostPart
     }
-
-    /// Keychain account key for the saved password ("user@host:port").
-    var passwordKey: String {
-        "\(username ?? "")@\(host):\(port)"
-    }
 }
-
-// MARK: - Package Mapping
-
-// Behind canImport so this file compiles before the rootshellVNC package is
-// linked into the app target (it lands in a later phase).
-#if canImport(rootshellVNC)
-extension VNCConnectionConfig {
-    /// Map to the package configuration. A tunnel `transportProvider` is
-    /// installed separately by the session launcher when a jump resolves;
-    /// the package clamps `.adaptive` to `.standard` when one is set.
-    func toPackageConfiguration() -> VNCConfiguration {
-        var configuration = VNCConfiguration(
-            videoQualityMode: VNCConfiguration.VideoQualityMode(rawValue: quality.rawValue) ?? .adaptive,
-            securityPolicy: packageSecurityPolicy
-        )
-        if let raw = displaySizingModeRaw,
-           let mode = VNCConfiguration.DisplaySizingMode(rawValue: raw) {
-            configuration.displaySizingMode = mode
-        }
-        if let raw = displayModeRaw,
-           let mode = VNCConfiguration.DisplayMode(rawValue: raw) {
-            configuration.displayMode = mode
-        }
-        configuration.enableRemoteAudio = enableRemoteAudio
-        configuration.promptForLoginPasswordAtLoginWindow =
-            promptForLoginPasswordAtLoginWindow
-        configuration.cursorRendering = Self.resolvedCursorRendering()
-        return configuration
-    }
-
-    /// A device preference rather than a per-connection one, resolved here
-    /// because this is the single place every package configuration is built.
-    /// The session launcher rebuilds one from scratch at connect time and
-    /// assigns it over the session's, so anything applied only at pane
-    /// construction is silently discarded before the handshake.
-    private static func resolvedCursorRendering() -> VNCCursorRendering {
-        switch ScreenSharingCursorRenderingDefault.current {
-        case .local:
-            return .client
-        case .remote:
-            return .server
-        }
-    }
-
-    private var packageSecurityPolicy: VNCConfiguration.SecurityPolicy {
-        switch security {
-        case .automatic: .automatic
-        case .none: .none
-        case .vncPassword: .vncAuthentication
-        case .appleDH: .apple30
-        case .appleARD: .macAuthentication
-        }
-    }
-
-    /// Package credentials. The password comes from the Keychain at connect
-    /// time; it is never stored on this struct.
-    func toCredentials(password: String) -> VNCCredentials {
-        VNCCredentials(
-            host: host,
-            port: UInt16(clamping: port),
-            password: password,
-            username: (username?.isEmpty == false) ? username : nil
-        )
-    }
-}
-#endif

@@ -22,10 +22,6 @@ struct CustomProviderDetailView: View {
     @State private var editingModel: AIProviderModel?
     @Environment(\.dismiss) private var dismiss
 
-    // Temperature state
-    @State private var temperature: Double = 0.4
-    @State private var isUsingDefaultTemperature = true
-
     private var provider: CustomProviderConfig? {
         credentialsManager.customProvider(id: providerId)
     }
@@ -73,9 +69,6 @@ struct CustomProviderDetailView: View {
         .refreshable {
             await discoverModels()
         }
-        .onAppear {
-            loadTemperature()
-        }
     }
 
     // MARK: - Content
@@ -85,7 +78,11 @@ struct CustomProviderDetailView: View {
         List {
             configurationSection(provider)
             authenticationSection(provider)
-            temperatureSection
+            AITemperatureSection(
+                saved: credentialsManager.temperature(for: providerId),
+                defaultValue: AICredentialsManager.defaultTemperature,
+                save: { credentialsManager.setTemperature($0, for: providerId) }
+            )
             modelsSection(provider)
             deleteSection
         }
@@ -209,65 +206,7 @@ struct CustomProviderDetailView: View {
         }
     }
 
-    private var temperatureSection: some View {
-        let defaultTemp = AICredentialsManager.defaultCustomProviderTemperature
-
-        return Section {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text("Temperature")
-                    Spacer()
-                    Text(String(format: "%.2f", temperature))
-                        .foregroundColor(.secondary)
-                        .monospacedDigit()
-                }
-
-                Slider(value: $temperature, in: 0.0...2.0, step: 0.05)
-                    .onChange(of: temperature) { _, newValue in
-                        credentialsManager.setTemperature(newValue, for: providerId)
-                        isUsingDefaultTemperature = false
-                    }
-
-                HStack {
-                    Text("Deterministic")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                    Spacer()
-                    Text("Creative")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
-                }
-            }
-            .themedRow()
-
-            if !isUsingDefaultTemperature {
-                Button("Reset to Default (\(String(format: "%.1f", defaultTemp)))") {
-                    credentialsManager.setTemperature(nil, for: providerId)
-                    temperature = defaultTemp
-                    isUsingDefaultTemperature = true
-                }
-                .font(.caption)
-                .themedRow()
-            }
-        } header: {
-            Text("Temperature")
-        } footer: {
-            Text("Lower values produce more focused responses. Higher values produce more varied, creative responses.")
-        }
-    }
-
     // MARK: - Actions
-
-    private func loadTemperature() {
-        let defaultTemp = AICredentialsManager.defaultCustomProviderTemperature
-        if let savedTemp = credentialsManager.temperature(for: providerId) {
-            temperature = savedTemp
-            isUsingDefaultTemperature = false
-        } else {
-            temperature = defaultTemp
-            isUsingDefaultTemperature = true
-        }
-    }
 
     private func discoverModels() async {
         // No API-key requirement: local endpoints are routinely unauthenticated.
@@ -335,12 +274,12 @@ struct AddModelSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Add") {
+                    PanelBarButton.confirm("Add") {
                         credentialsManager.addManualModel(to: providerId, id: modelID, displayName: modelName)
                         let tokens = Int(contextWindowInput.trimmingCharacters(in: .whitespaces))
                         credentialsManager.setContextWindowOverride(tokens, for: modelID, in: providerId)
@@ -397,10 +336,10 @@ struct EditModelSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    PanelBarButton.close("Cancel") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save") {
+                    PanelBarButton.confirm("Save") {
                         let trimmed = contextWindowInput.trimmingCharacters(in: .whitespaces)
                         let tokens = trimmed.isEmpty ? nil : Int(trimmed)
                         credentialsManager.setContextWindowOverride(tokens, for: model.id, in: providerId)

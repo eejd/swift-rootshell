@@ -111,15 +111,25 @@ final class VoiceAudioPipeline {
         // 8. Install capture tap with low-latency buffer so AEC/VAD stay aligned
         let inputNode = engine.inputNode
         let bufferSize = AVAudioFrameCount(max(480, Int(inputFormat.sampleRate * 0.02)))
-        inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) {
-            [weak self] buffer, _ in
-            guard let self else { return }
-            self.processInputBuffer(buffer, context: capCtx)
+        // Raises an NSException if the route changed since inputFormat was read.
+        let tapException = AVExceptionCatcher.catchException {
+            inputNode.installTap(onBus: 0, bufferSize: bufferSize, format: inputFormat) {
+                [weak self] buffer, _ in
+                guard let self else { return }
+                self.processInputBuffer(buffer, context: capCtx)
+            }
+        }
+        if let tapException {
+            throw VoiceAudioPipelineError.startFailed(tapException.reason ?? tapException.name.rawValue)
         }
 
         // 9. Start engine and player
         try engine.start()
-        player.play()
+        if let reason = Self.play(player) {
+            inputNode.removeTap(onBus: 0)
+            engine.stop()
+            throw VoiceAudioPipelineError.startFailed(reason)
+        }
 
         self.audioEngine = engine
         self.playerNode = player
@@ -227,7 +237,8 @@ final class VoiceAudioPipeline {
         pcmData.withUnsafeBytes { rawBuffer in
             guard let src = rawBuffer.baseAddress else { return }
             if let dest = srcBuffer.int16ChannelData?[0] {
-                memcpy(dest, src, pcmData.count)
+                // Whole samples only: an odd trailing byte would overrun the buffer.
+                memcpy(dest, src, srcFrameCount * MemoryLayout<Int16>.size)
             }
         }
 
@@ -258,14 +269,31 @@ final class VoiceAudioPipeline {
         }
     }
 
-    /// Immediately stop playback (barge-in).
-    func interruptPlayback() {
-        playerNode?.stop()
-        playerNode?.reset()
-        playerNode?.play()  // Restart node so it can accept new buffers
+    /// Immediately stop playback (barge-in). Rebuilds the pipeline if a route change
+    /// stopped the engine or disconnected the player; throws if that fails too.
+    func interruptPlayback() throws {
+        guard isRunning, let audioEngine, let playerNode else { return }
+        playerNode.stop()
+        playerNode.reset()
         isPlaying = false
         outputLevel = 0.0
+        // Restart node so it can accept new buffers
+        if !audioEngine.isRunning || Self.play(playerNode) != nil {
+            Self.logger.info("Audio route changed, rebuilding pipeline")
+            stop()
+            try start()
+        }
         Self.logger.info("Playback interrupted, buffers cleared")
+    }
+
+    /// `play()` raises an NSException if a route change left the player disconnected.
+    /// Returns the failure reason, or nil on success.
+    private static func play(_ player: AVAudioPlayerNode) -> String? {
+        let exception = AVExceptionCatcher.catchException { player.play() }
+        guard let exception else { return nil }
+        let reason = exception.reason ?? exception.name.rawValue
+        logger.error("Player start raised NSException: \(reason)")
+        return reason
     }
 
     // MARK: - Private: Context Wrappers
@@ -393,10 +421,11 @@ final class VoiceAudioPipeline {
         guard sampleCount > 0 else { return 0 }
 
         return pcmData.withUnsafeBytes { rawBuffer -> Float in
-            guard let ptr = rawBuffer.bindMemory(to: Int16.self).baseAddress else { return 0 }
+            // Data slices can start at an odd address, so read unaligned.
             var sum: Float = 0
             for i in 0..<sampleCount {
-                let sample = Float(ptr[i]) / Float(Int16.max)
+                let raw = rawBuffer.loadUnaligned(fromByteOffset: i * MemoryLayout<Int16>.size, as: Int16.self)
+                let sample = Float(raw) / Float(Int16.max)
                 sum += sample * sample
             }
             let rms = sqrt(sum / Float(sampleCount))
@@ -412,6 +441,7 @@ enum VoiceAudioPipelineError: LocalizedError {
     case captureConverterFailed
     case invalidInputFormat
     case voiceProcessingFailed(String)
+    case startFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -423,6 +453,8 @@ enum VoiceAudioPipelineError: LocalizedError {
             return "Audio input format is invalid (0Hz or 0 channels)"
         case .voiceProcessingFailed(let detail):
             return "Echo cancellation unavailable — voice agent cannot start. (\(detail))"
+        case .startFailed(let detail):
+            return "Audio could not start. (\(detail))"
         }
     }
 }

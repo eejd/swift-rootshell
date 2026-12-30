@@ -17,8 +17,9 @@ nonisolated indirect enum ShellCommand: Sendable {
     /// The exit code is that of the last command (unless `!` negation is applied).
     case pipeline([ShellCommand])
 
-    /// Logical AND or OR: `cmd1 && cmd2` or `cmd1 || cmd2`.
-    case andOr(ShellCommand, AndOrOp, ShellCommand)
+    /// `cmd1 && cmd2 || cmd3`: left-associative, each link steered by the
+    /// status so far. Flat, so a long chain never recurses.
+    case andOr(ShellCommand, [AndOrLink])
 
     /// A sequence of commands: `cmd1; cmd2; cmd3` or `cmd1\ncmd2`.
     case sequence([ShellCommand])
@@ -128,6 +129,12 @@ nonisolated indirect enum ShellWord: Sendable, Equatable {
     /// The string is the raw expression — evaluated at execution time.
     case arithmetic(String)
 
+    /// Leading tilde prefix: `~` (empty name) or `~name`. `quoted` means part of
+    /// the name was quoted or escaped (`~"My Folder"`), which only expands for a
+    /// bookmark name. `literal` is the prefix as written, quoting kept, for
+    /// when it doesn't resolve.
+    case tilde(name: String, quoted: Bool, literal: ShellWord)
+
     /// Concatenation of adjacent word parts (e.g., `"hello "$name`).
     case concat([ShellWord])
 }
@@ -194,6 +201,11 @@ nonisolated enum ReplaceMode: Sendable, Equatable {
 nonisolated enum AndOrOp: Sendable {
     case and    // &&
     case or     // ||
+}
+
+nonisolated struct AndOrLink: Sendable {
+    let op: AndOrOp
+    let command: ShellCommand
 }
 
 // MARK: - Compound Command Clauses

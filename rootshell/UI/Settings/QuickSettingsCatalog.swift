@@ -23,6 +23,10 @@ struct QuickSetting: Identifiable {
     var keywords: String = ""
     var note: String = ""
     var unavailableReason: () -> String? = { nil }
+    /// Per-font entries store a blob; their editor's choices are the validation.
+    var validatesWithEditor = false
+    /// Values a color editor takes besides hex, with their names.
+    var colorKeywords: [String: String] = [:]
     let read: () -> CodableValue?
     let write: (CodableValue?) -> Void
     var id: String { definition.name }
@@ -38,13 +42,14 @@ struct QuickSetting: Identifiable {
         let value = read()
         if case .choices(let choices) = editor,
            let choice = choices().first(where: { $0.value == value }) { return choice.title }
+        if case .string(let text)? = value, let name = colorKeywords[text] { return name }
         return value?.displayString ?? String(localized: "Default")
     }
 
     func commit(_ value: CodableValue?) -> String? {
         if let disabledReason { return disabledReason }
         if let value {
-            guard definition.validate(value) else { return String(localized: "Invalid setting value.") }
+            guard validatesWithEditor || definition.validate(value) else { return String(localized: "Invalid setting value.") }
         } else if !definition.isOptional {
             return String(localized: "A value is required.")
         }
@@ -62,7 +67,7 @@ struct QuickSetting: Identifiable {
                 return String(localized: "Enter a value from \(range.lowerBound.formatted()) to \(range.upperBound.formatted()).")
             }
         case .color:
-            if case .string(let hex) = value, !QuickSettingsInput.isHexColor(hex) {
+            if case .string(let hex) = value, colorKeywords[hex] == nil, !QuickSettingsInput.isHexColor(hex) {
                 return String(localized: "Enter a six-digit hex color, such as #AABBCC.")
             }
         case .text:
@@ -78,6 +83,12 @@ struct QuickSetting: Identifiable {
     func requiring(_ reason: @escaping () -> String?) -> Self {
         var copy = self
         copy.unavailableReason = reason
+        return copy
+    }
+
+    func acceptingColors(_ keywords: [String: String]) -> Self {
+        var copy = self
+        copy.colorKeywords = keywords
         return copy
     }
 
@@ -131,12 +142,81 @@ enum QuickSettingsCatalog {
         entry(key, .number(range: Double(range.lowerBound)...Double(range.upperBound), step: 1, integral: true), set: set)
     }
 
+    /// The current font's weight. Stored per font, so it reads and writes through FontManager
+    /// and its choices follow whichever font is selected.
+    private static func fontWeightEntry() -> QuickSetting {
+        var entry = QuickSetting(
+            definition: Settings.Font.weightPrefs.erased,
+            editor: .choices {
+                let manager = FontManager.shared
+                guard let axis = manager.weightAxis(for: manager.currentFontFamily) else { return [] }
+                var weights = Set(stride(from: axis.range.lowerBound, through: axis.range.upperBound, by: 50))
+                weights.formUnion([axis.range.upperBound, axis.defaultValue])
+                if let current = manager.fontWeight(for: manager.currentFontFamily) { weights.insert(axis.clamped(current)) }
+                return weights.sorted().map { weight in
+                    .init(id: String(weight), title: FontManager.weightName(weight).map { "\(weight) \($0)" } ?? "\(weight)",
+                          value: .int(weight))
+                }
+            },
+            keywords: "variable font wght light bold heavier thin",
+            read: {
+                let manager = FontManager.shared
+                guard let axis = manager.weightAxis(for: manager.currentFontFamily) else { return nil }
+                return .int(manager.fontWeight(for: manager.currentFontFamily).map(axis.clamped) ?? axis.defaultValue)
+            },
+            write: { value in
+                let manager = FontManager.shared
+                guard case .int(let weight) = value, let axis = manager.weightAxis(for: manager.currentFontFamily) else { return }
+                manager.setFontWeight(weight == axis.defaultValue ? nil : axis.clamped(weight), for: manager.currentFontFamily)
+            })
+        entry.validatesWithEditor = true
+        return entry
+            .requiring {
+                let manager = FontManager.shared
+                return manager.weightAxis(for: manager.currentFontFamily) == nil
+                    ? String(localized: "The current font has fixed weights. Choose a variable font first.") : nil
+            }
+            .annotated(String(localized: "Applies to the current font. Bold text stays heavier."))
+    }
+
+    /// The installed face that draws regular text in the current font.
+    private static func fontFaceEntry() -> QuickSetting {
+        var entry = QuickSetting(
+            definition: Settings.Font.facePrefs.erased,
+            editor: .choices {
+                let options = FontManager.shared.faceChoices(for: FontManager.shared.currentFontFamily)
+                guard !options.faces.isEmpty else { return [] }
+                return [.init(id: FontManager.defaultFontKey, title: options.defaultName, value: nil)]
+                    + options.faces.map { .init(id: $0.styleName, title: $0.styleName, value: .string($0.styleName)) }
+            },
+            keywords: "style medium book light semibold heavier",
+            read: {
+                FontManager.shared.selectedFace(for: FontManager.shared.currentFontFamily).map { .string($0) }
+            },
+            write: { value in
+                let manager = FontManager.shared
+                if case .string(let name) = value {
+                    manager.setFontFace(name, for: manager.currentFontFamily)
+                } else {
+                    manager.setFontFace(nil, for: manager.currentFontFamily)
+                }
+            })
+        entry.validatesWithEditor = true
+        return entry
+            .requiring {
+                FontManager.shared.faceChoices(for: FontManager.shared.currentFontFamily).faces.isEmpty
+                    ? String(localized: "The current font has no other faces to choose.") : nil
+            }
+            .annotated(String(localized: "Applies to the current font. Italic text uses the matching face."))
+    }
+
     static func makeEntries() -> [QuickSetting] {
         var entries: [QuickSetting] = [
             choices(Settings.Theme.appearanceMode, label: { $0.displayName }, set: { AppearanceManager.shared.currentAppearanceMode = $0 }),
             toggle(Settings.Theme.themedUI, set: { AppearanceManager.shared.themedUIEnabled = $0 }),
             toggle(Settings.Theme.imNoFun),
             toggle(Settings.Theme.hostTint),
+            toggle(Settings.Theme.softScrollEdges),
             entry(Settings.Theme.selected, .choices {
                 ThemeManager.shared.availableThemes.map { .init(id: $0.name, title: $0.name, value: .string($0.name)) }
             }, keywords: "appearance colors colour scheme", set: { ThemeManager.shared.currentTheme = $0 })
@@ -154,6 +234,8 @@ enum QuickSettingsCatalog {
         entries += [
             number(Settings.Font.size, 4...24, set: { FontManager.shared.currentFontSize = $0 }),
             toggle(Settings.Font.ligatures, set: { FontManager.shared.ligaturesEnabled = $0 }),
+            toggle(Settings.Font.smoothing, set: { FontManager.shared.fontSmoothing = $0 }),
+            choices(Settings.Font.blending, label: { $0.displayName }, set: { FontManager.shared.textBlending = $0 }),
             entry(Settings.Font.family, .choices {
                 let manager = FontManager.shared
                 let families = (manager.availableFamilies + manager.systemFontFamilies).map { ($0.configName, $0.displayName) }
@@ -163,6 +245,8 @@ enum QuickSettingsCatalog {
                     .init(id: $0.0, title: $0.1, value: .string($0.0))
                 }
             }, keywords: "typeface typography", set: { FontManager.shared.currentFontFamily = $0 }),
+            fontWeightEntry(),
+            fontFaceEntry(),
         ]
         entries += [
             choices(Settings.Cursor.style, label: { $0.displayName }, set: { CursorManager.shared.cursorStyle = $0 }),
@@ -173,10 +257,19 @@ enum QuickSettingsCatalog {
             number(Settings.Cursor.opacity, 0...1, step: 0.05, set: { CursorManager.shared.cursorOpacity = $0 }),
             integer(Settings.Cursor.thickness, -4...10, set: { CursorManager.shared.cursorThickness = $0 }),
             integer(Settings.Cursor.height, -4...10, set: { CursorManager.shared.cursorHeight = $0 }),
-            entry(Settings.Cursor.color, .color, set: { CursorManager.shared.cursorColor = $0 }),
+            number(Settings.Cursor.cornerRadius, 0...1, step: 0.05, set: { CursorManager.shared.cursorCornerRadius = $0 }),
+            toggle(Settings.Cursor.allowShapeChange, set: { CursorManager.shared.cursorAllowShapeChange = $0 }),
+            choices(Settings.Cursor.inactiveStyle, label: { $0.displayName }, set: { CursorManager.shared.cursorInactiveStyle = $0 }),
+            toggle(Settings.Cursor.line, set: { CursorManager.shared.cursorLine = $0 }),
+            toggle(Settings.Cursor.shadow, set: { CursorManager.shared.cursorShadow = $0 }),
+            toggle(Settings.Cursor.autoContrast, set: { CursorManager.shared.cursorAutoContrast = $0 }),
+            entry(Settings.Cursor.color, .color, set: { CursorManager.shared.cursorColor = $0 })
+                .acceptingColors([CursorManager.matchTextColor: CursorColorSource.matchText.displayName])
+                .annotated(String(localized: "Enter \(CursorManager.matchTextColor) to match the text under the cursor.")),
             entry(Settings.Cursor.textColor, .color, set: { CursorManager.shared.cursorTextColor = $0 }),
         ]
         entries += [
+            toggle(Settings.Palette.improveTextContrast, set: { PaletteManager.shared.improveTextContrast = $0 }),
             toggle(Settings.Palette.generate, set: { PaletteManager.shared.paletteGenerateEnabled = $0 }),
             toggle(Settings.Palette.harmonious, set: { PaletteManager.shared.paletteHarmoniousEnabled = $0 })
                 .requiring { PaletteManager.shared.paletteGenerateEnabled ? nil : String(localized: "Enable Generate Palette first.") },
@@ -187,6 +280,7 @@ enum QuickSettingsCatalog {
                 .requiring { SelectionManager.shared.selectionMode == .custom ? nil : String(localized: "Choose Custom Selection Style first.") },
             choices(Settings.Shaders.animationMode, label: { $0.displayName }, set: { ShaderManager.shared.animationMode = $0 }),
             toggle(Settings.Shaders.themeGradientBackdrop, set: { EffectManager.shared.isBackdropEnabled = $0 }),
+            toggle(Settings.Shaders.textAboveEffect, set: { EffectManager.shared.isTextAboveEffectEnabled = $0 }),
             number(Settings.Transparency.backgroundOpacity, 0...1, step: 0.01, set: { TransparencyManager.shared.backgroundOpacity = $0 }),
             toggle(Settings.Transparency.pinnedSidebarTransparency, set: { TransparencyManager.shared.pinnedSidebarTransparencyEnabled = $0 }),
             toggle(Settings.Selection.copyOnSelect, set: {
@@ -197,28 +291,37 @@ enum QuickSettingsCatalog {
             }),
         ]
         entries += [
+            toggle(Settings.Keyboard.swapCommandOption),
             choices(Settings.Keyboard.optionKeyAsAlt, label: { $0.displayName }),
             toggle(Settings.Keyboard.composeAutocorrect),
+            toggle(Settings.Window.dimInactivePanes),
             choices(Settings.Window.splitFocusBorderStyle, label: { $0.displayName }),
             choices(Settings.Window.splitFocusBorderColor, label: { $0.displayName }),
             entry(Settings.Window.splitFocusBorderCustomColor, .color).requiring {
                 SettingsStore.shared.get(Settings.Window.splitFocusBorderColor) == .custom ? nil : String(localized: "Choose Custom Split Border Color first.")
             },
             toggle(Settings.Window.roundedPanes),
+            toggle(Settings.Gestures.equalizeFromDivider),
             toggle(Settings.Window.confirmBeforeClosingPane),
             toggle(Settings.Window.confirmBeforeClosingTab),
         ]
         entries += [
             choices(Settings.Tabs.newTabAction, label: { $0.displayName }),
             toggle(Settings.Tabs.barHidden, inverted: true),
+            choices(Settings.Tabs.barPosition, label: { $0.displayName }),
             toggle(Settings.Tabs.barAnimationsDisabled),
             choices(Settings.Tabs.topTabStyle, label: { $0.displayName }),
             toggle(Settings.Tabs.compactPillSpacing),
             toggle(Settings.Tabs.showScopeMenu),
+            choices(Settings.Tabs.scopeMenuSize, label: { $0.choiceName }),
             toggle(Settings.Tabs.showShortcutIndicators),
             toggle(Settings.Tabs.exposeShowsCaptions),
+            toggle(Settings.Tabs.programIcons),
             toggle(Settings.Sidebar.autoHideOnSelect),
-            toggle(Settings.Sidebar.largeControls),
+            number(Settings.Sidebar.textSize, SidebarTextSize.range),
+            number(Settings.Sidebar.buttonSize, SidebarButtonSize.range),
+            choices(Settings.Sidebar.density, label: { $0.displayName }),
+            choices(Settings.Sidebar.agentRowStyle, label: { $0.displayName }),
             integer(Settings.Sidebar.rowLines, 1...3),
         ]
         #if os(iOS) && !targetEnvironment(macCatalyst)
@@ -232,6 +335,22 @@ enum QuickSettingsCatalog {
                             ? nil : String(localized: "Choose Behind Camera first.")
                     }
                     .annotated(String(localized: "Text behind the camera will be hidden.")),
+                toggle(Settings.Tabs.duoFullScreenOnRailOverflow)
+                    .annotated(String(localized: "Temporarily hides the clock and Live Activities when side rail buttons don’t fit. Turn this off to let buttons move into the overflow menu instead.")),
+                toggle(Settings.Tabs.duoInnerTabsInRail)
+                    .annotated(String(localized: "Applies to Duo's inner display when open.")),
+                toggle(Settings.Tabs.duoInnerHidesRailInFullScreen)
+                    .requiring {
+                        SettingsStore.shared.get(Settings.Window.fullScreenMode)
+                            ? nil : String(localized: "Turn on Full Screen first.")
+                    }
+                    .annotated(String(localized: "Applies to Duo's inner display when open.")),
+            ]
+        }
+        if #available(iOS 27.0, *) {
+            entries += [
+                toggle(Settings.Window.externalDisplayEnabled)
+                    .annotated(String(localized: "Off mirrors the screen on connected displays instead.")),
             ]
         }
         #endif
@@ -263,7 +382,15 @@ enum QuickSettingsCatalog {
             entry(Settings.Sounds.bellVolume, .number(range: 0...1, step: 0.05, integral: false), set: { SoundManager.shared.bellVolume = $0 }),
         ]
         entries += [
+            choices(Settings.Browser.appearanceMode, label: { $0.displayName }),
             toggle(Settings.Connections.forceIPv4),
+            toggle(Settings.Connections.typingPrediction),
+            entry(Settings.Connections.typingPredictionCutoff, .choices {
+                SSHTransportSettingsView
+                    .typingPredictionCutoffChoices(including: SettingsStore.shared.get(Settings.Connections.typingPredictionCutoff))
+                    .map { .init(id: String($0), title: String(localized: "\($0) ms"), value: .int($0)) }
+            }).requiring { SettingsStore.shared.get(Settings.Connections.typingPrediction) ? nil : String(localized: "Enable Typing Prediction first.") },
+            toggle(Settings.Connections.typingPredictionUnderline),
             toggle(Settings.Connections.publicKeyAuthProbe),
             toggle(Settings.Connections.hideNonPQKexWarning, inverted: true),
             toggle(Settings.Connections.healthMonitoring, set: {
@@ -282,6 +409,8 @@ enum QuickSettingsCatalog {
             toggle(Settings.Multiplexer.zellijSessionDiscovery),
             toggle(Settings.Multiplexer.herdrSessionDiscovery),
             toggle(Settings.Multiplexer.zmxSessionDiscovery),
+            toggle(Settings.Multiplexer.rexSessionDiscovery),
+            toggle(Settings.Multiplexer.rexRemoteControl),
             toggle(Settings.Multiplexer.remoteSessionDiscovery),
             choices(Settings.Multiplexer.sessionDiscoverySortOrder, label: { $0.displayName }),
             choices(Settings.Multiplexer.tabCloseAction, label: { $0.displayName }),
@@ -307,6 +436,7 @@ enum QuickSettingsCatalog {
                 AgentAttentionCenter.shared.setDetectionEnabled($0)
             }),
             toggle(Settings.CodingAgents.attentionBadges),
+            toggle(Settings.CodingAgents.imagePreviews),
             toggle(Settings.Notifications.taskDetection, set: {
                 SettingsStore.shared.set(Settings.Notifications.taskDetection, $0)
                 AgentAttentionCenter.shared.setTaskDetectionEnabled($0)
@@ -355,6 +485,7 @@ enum QuickSettingsCatalog {
             entry(Settings.Prompt.customUsername, .text),
             toggle(Settings.Selection.useNativeLoupe),
             toggle(Settings.Gestures.tabExposeGesture),
+            toggle(Settings.Gestures.mouseCaptureByDefault),
         ]
         for key in [Settings.Gestures.scrollMode, Settings.Gestures.lineScrollback, Settings.Gestures.rubberBandScrollback] {
             entries.append(toggle(key, set: {

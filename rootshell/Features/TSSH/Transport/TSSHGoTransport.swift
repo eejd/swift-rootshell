@@ -73,9 +73,21 @@ final class TrzszGoTransport: NSObject {
         }
     }
 
+    private nonisolated struct ReportedHealth: Sendable {
+        var isLost = false
+        /// Counts what Go pushed, so that a poll begun earlier cannot undo it.
+        var generation: UInt64 = 0
+
+        mutating func push(isLost: Bool) {
+            self.isLost = isLost
+            generation &+= 1
+        }
+    }
+
     struct ActivitySnapshot: Equatable, Sendable {
         let lastActiveMs: Int64
         let observedAtMs: Int64
+        let isReportedLost: Bool
 
         var secondsSinceActivity: Int {
             guard lastActiveMs > 0 else { return 0 }
@@ -83,6 +95,7 @@ final class TrzszGoTransport: NSObject {
         }
 
         var isTimeout: Bool {
+            if isReportedLost { return true }
             guard lastActiveMs > 0 else { return false }
             return (observedAtMs - lastActiveMs) > 3000
         }
@@ -138,8 +151,12 @@ final class TrzszGoTransport: NSObject {
         return delta > 0 && delta < 5000 ? delta : nil
     }
 
-    /// Whether the transport is currently in a timeout state (no activity for longer than heartbeat timeout)
+    /// Whether the transport is reconnecting or had no activity for longer than the heartbeat timeout
     nonisolated var isTimeout: Bool {
+        reportedHealth.withLock { $0.isLost } || isActivityStale
+    }
+
+    private nonisolated var isActivityStale: Bool {
         let lastActive = activityCache.withLock { $0 }
         guard lastActive > 0 else { return false }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
@@ -159,6 +176,10 @@ final class TrzszGoTransport: NSObject {
     /// Swift-observed events such as connect, output, and queued input. Zero
     /// means "no value yet".
     private nonisolated let activityCache = OSAllocatedUnfairLock<Int64>(initialState: 0)
+
+    /// Go's own word that it is reconnecting. A path given up after a network
+    /// change is lost while its last activity is still recent.
+    private nonisolated let reportedHealth = OSAllocatedUnfairLock(initialState: ReportedHealth())
 
     /// Ensures health polling into Go is async and bounded. If a Go call stalls,
     /// this stays true and future polls are skipped instead of piling up.
@@ -190,7 +211,17 @@ final class TrzszGoTransport: NSObject {
     }
 
     private nonisolated let backgroundedOutputBuffer = BoundedDataBuffer(capacity: 1024 * 1024)
-    private nonisolated let deferredCallbackEvents = OSAllocatedUnfairLock<[DeferredCallbackEvent]>(initialState: [])
+
+    private nonisolated struct DeferredCallbacks: Sendable {
+        var events: [DeferredCallbackEvent] = []
+        /// Set for the session's foreground hold. The session ignores errors
+        /// and exits while it settles, so one delivered then would be lost.
+        var isHeld = false
+    }
+
+    /// One lock for the hold and the queue: an event that saw the hold is in
+    /// the queue before the drain that ends the hold can take it.
+    private nonisolated let deferredCallbacks = OSAllocatedUnfairLock(initialState: DeferredCallbacks())
     private nonisolated static let foregroundReplayChunkBytes = 64 * 1024
 
     /// Lifecycle observability: tracks whether the previous emit was buffered
@@ -239,6 +270,7 @@ final class TrzszGoTransport: NSObject {
 
     private func clearActivityCache() {
         activityCache.withLock { $0 = 0 }
+        reportedHealth.withLock { $0.push(isLost: false) }
     }
 
     nonisolated var activitySnapshot: ActivitySnapshot? {
@@ -246,7 +278,8 @@ final class TrzszGoTransport: NSObject {
         guard lastActive > 0 else { return nil }
         return ActivitySnapshot(
             lastActiveMs: lastActive,
-            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000)
+            observedAtMs: Int64(Date().timeIntervalSince1970 * 1000),
+            isReportedLost: reportedHealth.withLock { $0.isLost }
         )
     }
 
@@ -263,6 +296,32 @@ final class TrzszGoTransport: NSObject {
         }
     }
 
+    /// Refresh activity timestamp from Go and return whether it is too old. A
+    /// tunnel is torn down on this, so a reconnect that only just began does
+    /// not count (`nil` if no fresh sample could be obtained, e.g.
+    /// while backgrounded when `allowWhileBackgrounded` is false, or when another
+    /// poll is already in flight).
+    func refreshActivityAndCheckTimeout(allowWhileBackgrounded: Bool = false) async -> Bool? {
+        guard allowWhileBackgrounded || !Ghostty.isAppBackgroundedAtomic else { return nil }
+        guard let tRef = transportRef else { return nil }
+
+        let shouldStart = healthPollInFlight.withLock { inFlight -> Bool in
+            guard !inFlight else { return false }
+            inFlight = true
+            return true
+        }
+        guard shouldStart else { return nil }
+
+        let lastActive = await TSSHCallGate.shared.lastActiveTimeMs(tRef)
+        activityCache.withLock { current in
+            if lastActive > current { current = lastActive }
+        }
+        healthPollInFlight.withLock { $0 = false }
+
+        guard allowWhileBackgrounded || !Ghostty.isAppBackgroundedAtomic else { return nil }
+        return isActivityStale
+    }
+
     @discardableResult
     func requestActivityRefresh() -> Bool {
         guard !Ghostty.isAppBackgroundedAtomic else { return false }
@@ -277,9 +336,12 @@ final class TrzszGoTransport: NSObject {
 
         let cache = activityCache
         let inFlight = healthPollInFlight
+        let reportedHealth = reportedHealth
+        let generation = reportedHealth.withLock { $0.generation }
 
         Task { [weak self, tRef] in
-            let lastActive = await TSSHCallGate.shared.lastActiveTimeMs(tRef)
+            let (lastActive, isLost) = await TSSHCallGate.shared.health(tRef)
+            reportedHealth.withLock { if $0.generation == generation { $0.isLost = isLost } }
             // Monotonic: never regress past a more recent Swift-observed
             // activity stamp. Go's getLastActiveTime() can lag behind
             // markRemoteActivityObserved() during backlog drain; clobbering
@@ -327,19 +389,22 @@ final class TrzszGoTransport: NSObject {
     }
 
     /// Go→Swift: tsshd's heartbeat checker entered or left the timeout state.
-    /// On recovery the activity cache is stamped forward — the transition is
-    /// proof the remote answered. While backgrounded the event is dropped;
+    /// Either way it carries when the remote last answered. The cache can be
+    /// seconds behind that on an idle session, which would make the silence
+    /// look longer than it is. While backgrounded the event is dropped;
     /// the foreground resume path calls `requestActivityRefresh()`, which
     /// reconciles from Go's authoritative state.
     nonisolated func handleHealthTransitionFromGoCallback(isTimeout: Bool, lastActiveMs: Int64) {
-        if !isTimeout, lastActiveMs > 0 {
+        reportedHealth.withLock { $0.push(isLost: isTimeout) }
+        if lastActiveMs > 0 {
             activityCache.withLock { current in
                 if lastActiveMs > current { current = lastActiveMs }
             }
         }
         guard !Ghostty.isAppBackgroundedAtomic else { return }
         Task { @MainActor [weak self] in
-            guard let self, !Ghostty.isAppBackgroundedAtomic else { return }
+            guard let self, !Ghostty.isAppBackgroundedAtomic,
+                  self.reportedHealth.withLock({ $0.isLost }) == isTimeout else { return }
             self.delegate?.transport(self, didChangeHealthTimeout: isTimeout)
         }
     }
@@ -439,17 +504,23 @@ final class TrzszGoTransport: NSObject {
         }
 
         flushBackgroundedOutput()
-        outputSink.emit(data)
+        emitRemoteOutput(data)
         notifyDataArrived()
+    }
+
+    /// Hands bytes received from the server to the session's sink, marked as
+    /// the remote program's. Text the session writes itself, such as escape
+    /// help or `MainChannelReset`, goes to the same sink unmarked.
+    private nonisolated func emitRemoteOutput(_ data: Data) {
+        TerminalRemoteOutputMarker.$remoteDelivery.withValue(.ownSession) {
+            outputSink.emit(data)
+        }
     }
 
     nonisolated func deferGoCallbackEvent(_ event: DeferredCallbackEvent) {
         // Buffer when backgrounded; the foreground hold flushes the queue
         // after the scene-update transaction has committed.
-        if Ghostty.isAppBackgroundedAtomic {
-            bufferDeferredCallbackEvent(event)
-            return
-        }
+        if bufferCallbackEventIfDeferring(event) { return }
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -460,20 +531,25 @@ final class TrzszGoTransport: NSObject {
             // the body invalidations that mutation triggers across many
             // sessions, that contributes to FrontBoard scene-update wedges
             // (0x8BADF00D) on flaky-network tssh resumes.
-            if Ghostty.isAppBackgroundedAtomic {
-                self.bufferDeferredCallbackEvent(event)
-                return
-            }
+            if self.bufferCallbackEventIfDeferring(event) { return }
             self.handleDeferredCallbackEvent(event)
         }
     }
 
-    private nonisolated func bufferDeferredCallbackEvent(_ event: DeferredCallbackEvent) {
-        deferredCallbackEvents.withLock {
-            if $0.count >= 32 {
-                $0.removeFirst()
+    /// Holds errors and exits until `flushBackgroundedCallbacks()`.
+    func holdCallbackEvents() {
+        deferredCallbacks.withLock { $0.isHeld = true }
+    }
+
+    /// Decides and appends in one step; false means deliver it now.
+    private nonisolated func bufferCallbackEventIfDeferring(_ event: DeferredCallbackEvent) -> Bool {
+        deferredCallbacks.withLock {
+            guard $0.isHeld || Ghostty.isAppBackgroundedAtomic else { return false }
+            if $0.events.count >= 32 {
+                $0.events.removeFirst()
             }
-            $0.append(event)
+            $0.events.append(event)
+            return true
         }
     }
 
@@ -503,7 +579,7 @@ final class TrzszGoTransport: NSObject {
             Self.logger.warning("tssh output buffer dropped \(drained.droppedDuringBackground) bytes while backgrounded")
         }
         if !drained.data.isEmpty {
-            outputSink.emit(drained.data)
+            emitRemoteOutput(drained.data)
             notifyDataArrived()
         }
         return drained.hasMore
@@ -520,10 +596,9 @@ final class TrzszGoTransport: NSObject {
         deliverPendingDiscardIfAny()
         flushBackgroundedOutput()
 
-        let events = deferredCallbackEvents.withLock { events -> [DeferredCallbackEvent] in
-            let captured = events
-            events.removeAll()
-            return captured
+        let events = deferredCallbacks.withLock { deferred -> [DeferredCallbackEvent] in
+            defer { deferred = DeferredCallbacks() }
+            return deferred.events
         }
         for event in events {
             handleDeferredCallbackEvent(event)
@@ -555,19 +630,44 @@ final class TrzszGoTransport: NSObject {
     private static var nextSessionNumber: Int = 1
 
     private var transportRef: TSSHTransportRef?
-    private var sessionRef: TSSHSessionRef?
+    private let currentSession = OSAllocatedUnfairLock<TSSHSessionRef?>(initialState: nil)
+    private var sessionRef: TSSHSessionRef? {
+        get { currentSession.withLock { $0 } }
+        set {
+            let previous = currentSession.withLock { ref in
+                let previous = ref
+                ref = newValue
+                return previous
+            }
+            if newValue != previous { resizeController.reset() }
+        }
+    }
 
-    /// Ordered send pipeline: `send()` yields into this stream and a single
-    /// writer task performs the gomobile writes sequentially. One Task per
-    /// send raced: TSSHCallGate runs writes on a CONCURRENT worker queue and
-    /// Go's per-transport mutex has no FIFO fairness, so two in-flight sends
-    /// could reach the wire out of order (tears large tmux -CC pastes, whose
-    /// send-keys chunks ride this path). The writer reads `sessionRef` per
-    /// item, so the pipeline survives reconnects; items sent while the ref is
-    /// nil are dropped (matches the previous guard). The stream auto-finishes
-    /// when the transport deallocates.
-    private var sendStreamContinuation: AsyncStream<Data>.Continuation?
-    private var sendWriterTask: Task<Void, Never>?
+    private lazy var resizeController = TSSHResizeController { [weak self] size in
+        guard let self, let sRef = self.sessionRef else { throw CancellationError() }
+        let probeID = self.ioProbe.begin(kind: "resize", label: self.debugLabel, [
+            ("cols", size.cols), ("rows", size.rows),
+        ])
+        self.ioProbe.scheduleStallCheck(id: probeID, thresholdSeconds: 2.0)
+        do {
+            try await TSSHCallGate.shared.resize(sRef, rows: size.rows, cols: size.cols)
+            self.ioProbe.end(id: probeID)
+        } catch {
+            self.ioProbe.end(id: probeID, error: error.localizedDescription)
+            Self.logger.error("Failed to resize: \(error.localizedDescription)")
+            throw error
+        }
+    }
+
+    /// Ordered send queue: performs gomobile writes sequentially on a dedicated
+    /// `.userInteractive` serial queue without hopping through `AsyncStream`,
+    /// `Task.detached`, or the `TSSHCallGate` actor on every keystroke.
+    /// Reads `sessionRef` per item so the queue survives reconnects; items
+    /// queued while the ref is nil are dropped.
+    private nonisolated let sendQueue = DispatchQueue(
+        label: "com.kk2.rootshell.tssh.send",
+        qos: .userInteractive
+    )
     private var cachedSessionID: UInt64?
     private let serverInfo: TrzszServerInfo
     let mtu: Int
@@ -655,6 +755,10 @@ final class TrzszGoTransport: NSObject {
         // Wire Go tsshd debug output to file-based logger when enabled.
         let logger = ResumeDebugLogger.shared.isEnabled ? TrzszGoDebugLoggerBridge() : nil
         await TSSHCallGate.shared.setDebugLogger(logger)
+        TSSHTransportWaker.shared.start()
+        #if targetEnvironment(macCatalyst)
+        await TSSHCallGate.shared.setReconnectPauser(TrzszGoDarkWakePauser.shared)
+        #endif
 
         // Validate KCP credentials before handing off to the gate.
         if serverInfo.mode == .kcp {
@@ -669,6 +773,7 @@ final class TrzszGoTransport: NSObject {
             host: host,
             port: port,
             serverVersion: serverInfo.serverVersion,
+            protoVersion: serverInfo.protoVersion ?? 0,
             mode: serverInfo.mode.rawValue,
             // Use bitPattern to handle UInt64 values that exceed Int64.max
             clientID: Int64(bitPattern: serverInfo.clientId),
@@ -771,11 +876,11 @@ final class TrzszGoTransport: NSObject {
 
     /// Creates a new Go-side session for Shell/Start.
     /// Called by openSessionStream() before requesting PTY + shell.
-    private func createSession() async throws {
+    private func createSession(output: TrzszGoOutputBridge? = nil) async throws {
         guard let tRef = transportRef else {
             throw TrzszError.connectionFailed("No transport available")
         }
-        let bridge = TrzszGoOutputBridge(transport: self)
+        let bridge = output ?? TrzszGoOutputBridge(transport: self)
         do {
             let sRef = try await TSSHCallGate.shared.newSession(on: tRef, output: bridge)
             self.sessionRef = sRef
@@ -927,6 +1032,45 @@ final class TrzszGoTransport: NSObject {
         }
     }
 
+    /// Swaps the main session for a new one running `execCommand`. Go allows
+    /// one main session per transport, so the old one is closed (ending its
+    /// remote process) before the new one opens. Throws unless the new one
+    /// shows `readyMarker` in time.
+    func replaceSessionStream(cols: Int, rows: Int, execCommand: String, readyMarker: Data, agentEnabled: Bool) async throws {
+        guard transportRef != nil, let priorSession = sessionRef else {
+            throw TrzszError.connectionFailed("No session to replace")
+        }
+        callbackBridge?.retire()
+        sessionRef = nil
+        callbackBridge = nil
+        cachedSessionID = nil
+        do {
+            try await TSSHCallGate.shared.close(priorSession)
+        } catch {
+            Self.logger.warning("Closing the replaced session failed: \(error.localizedDescription)")
+        }
+        outputSink.emit(MainChannelReset.bytes)
+        let readiness = MainChannelReadiness()
+        let bridge = TrzszGoOutputBridge(transport: self, probation: (readyMarker, readiness))
+        do {
+            try await createSession(output: bridge)
+            try await openSessionStream(cols: cols, rows: rows, execCommand: execCommand, agentEnabled: agentEnabled)
+            guard await readiness.wait(timeout: mainChannelReadyTimeout) else {
+                throw TrzszError.connectionFailed("The replacement session ended before it was ready")
+            }
+        } catch {
+            // Drop the replacement, so the fallback opens fresh.
+            bridge.retire()
+            if callbackBridge === bridge, let half = sessionRef {
+                sessionRef = nil
+                callbackBridge = nil
+                cachedSessionID = nil
+                try? await TSSHCallGate.shared.close(half)
+            }
+            throw error
+        }
+    }
+
     /// The session ID assigned by the server after Shell/Start.
     /// Must be saved for future Attach() calls after app restart.
     var sessionID: UInt64? {
@@ -988,11 +1132,13 @@ final class TrzszGoTransport: NSObject {
         Self.logger.info("Attached to session \(sessionID)")
     }
 
-    /// Sends data to the remote server
+    /// Sends data to the remote server. Safe to call off-main (e.g. from
+    /// `TerminalResponsePipeline`'s read queue) so encoded keys skip a
+    /// `@MainActor` hop.
     /// - Parameter data: Data to send
     /// Routes through the gate so all Go writes serialize behind the same FIFO.
-    func send(_ data: Data) {
-        guard sessionRef != nil else {
+    nonisolated func send(_ data: Data) {
+        guard currentSession.withLock({ $0 != nil }) else {
             Self.logger.error("Cannot send: no session")
             return
         }
@@ -1001,44 +1147,45 @@ final class TrzszGoTransport: NSObject {
         // the remote received the bytes. Server output (or a Go health-poll
         // refresh) is the only signal that updates "last remote activity."
 
-        ensureSendPipeline()
-        sendStreamContinuation?.yield(data)
-    }
-
-    /// Lazily start the single ordered writer — see `sendStreamContinuation`.
-    private func ensureSendPipeline() {
-        guard sendWriterTask == nil else { return }
-
-        let (stream, continuation) = AsyncStream.makeStream(of: Data.self)
-        sendStreamContinuation = continuation
-        sendWriterTask = Task { [weak self] in
-            for await data in stream {
-                guard let self, let sRef = self.sessionRef else { continue }
-                let probe = self.ioProbe
-                let byteCount = data.count
-                let probeID = probe.begin(kind: "send", label: self.debugLabel, [
-                    ("bytes", byteCount),
-                ])
-                probe.scheduleStallCheck(id: probeID, thresholdSeconds: 2.0)
-                do {
-                    try await TSSHCallGate.shared.write(sRef, data)
-                    probe.end(id: probeID)
-                } catch {
-                    probe.end(id: probeID, error: error.localizedDescription)
-                    Self.logger.error("Failed to send data: \(error.localizedDescription)")
-                    self.delegate?.transport(self, didEncounterError: error)
+        let currentSession = self.currentSession
+        let probe = self.ioProbe
+        let debugLabel = self.debugLabel
+        sendQueue.async { [weak self] in
+            guard let sRef = currentSession.withLock({ $0 }) else { return }
+            let probeID = probe.begin(kind: "send", label: debugLabel, [
+                ("bytes", data.count),
+            ])
+            probe.scheduleStallCheck(id: probeID, thresholdSeconds: 2.0)
+            do {
+                try TSSHCallGate.shared.writeBlocking(sRef, data)
+                probe.end(id: probeID)
+            } catch {
+                probe.end(id: probeID, error: error.localizedDescription)
+                Self.logger.error("Failed to send data: \(error.localizedDescription)")
+                Task { @MainActor [weak self] in
+                    self?.reportWriteError(error, for: sRef)
                 }
             }
         }
+    }
+
+    /// Calls back once all input given to `send` so far has been written.
+    nonisolated func whenSent(_ done: @escaping @Sendable () -> Void) {
+        sendQueue.async(execute: done)
+    }
+
+    private func reportWriteError(_ error: Error, for session: TSSHSessionRef) {
+        guard sessionRef == session else { return }
+        delegate?.transport(self, didEncounterError: error)
     }
 
     /// Resizes the terminal
     /// - Parameters:
     ///   - cols: New column count
     ///   - rows: New row count
-    /// Routes through the gate so resizes serialize behind any in-flight write.
-    func resize(cols: Int, rows: Int) {
-        guard let sRef = sessionRef else {
+    /// Serialize/coalesce layouts, retaining failed changes for a later retry.
+    func resize(cols: Int, rows: Int, forceRedraw: Bool = false) {
+        guard sessionRef != nil else {
             Self.logger.warning("Cannot resize: no session")
             return
         }
@@ -1046,22 +1193,7 @@ final class TrzszGoTransport: NSObject {
         // Local layout change — does not prove remote liveness, so don't
         // stamp the activity cache here.
 
-        let probe = ioProbe
-        let label = debugLabel
-        Task { [sRef] in
-            let probeID = probe.begin(kind: "resize", label: label, [
-                ("cols", cols),
-                ("rows", rows),
-            ])
-            probe.scheduleStallCheck(id: probeID, thresholdSeconds: 2.0)
-            do {
-                try await TSSHCallGate.shared.resize(sRef, rows: rows, cols: cols)
-                probe.end(id: probeID)
-            } catch {
-                probe.end(id: probeID, error: error.localizedDescription)
-                Self.logger.error("Failed to resize: \(error.localizedDescription)")
-            }
-        }
+        resizeController.request(.init(cols: cols, rows: rows), forceRedraw: forceRedraw)
     }
 
     /// Silently abandons the transport without sending "close" to the server.

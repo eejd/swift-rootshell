@@ -201,7 +201,7 @@ struct KeybindEditorView: View {
                                 onOutcome(.restoreDefault)
                                 dismiss()
                             }
-                            .foregroundColor(.orange)
+                            .themedForeground(.orange)
                         }
 
                         if displayedSequence != nil {
@@ -209,7 +209,7 @@ struct KeybindEditorView: View {
                                 onOutcome(.unbind)
                                 dismiss()
                             }
-                            .foregroundColor(.red)
+                            .themedForeground(.red)
                         }
                     }
                 }
@@ -218,6 +218,7 @@ struct KeybindEditorView: View {
                 if isCapturing {
                     ShortcutCaptureView(
                         isSequenceMode: showSequenceCapture,
+                        swapsCommandOption: !currentAction.isBrowserPaneAction && ModTapManager.shared.swapsCommandOption,
                         themeColors: sheetThemeColors,
                         onCapture: handleCapture,
                         onCancel: {
@@ -237,7 +238,7 @@ struct KeybindEditorView: View {
                             Label("Record New Shortcut", systemImage: "keyboard")
                                 .frame(maxWidth: .infinity)
                         }
-                        .buttonStyle(.borderedProminent)
+                        .buttonStyle(.readableProminent)
 
                         if currentAction != .toggle_visor {
                             Button {
@@ -252,7 +253,7 @@ struct KeybindEditorView: View {
                         if let captureError {
                             Text(captureError)
                                 .font(.caption)
-                                .foregroundColor(.red)
+                                .themedForeground(.red)
                                 .multilineTextAlignment(.center)
                                 .padding(.top, 4)
                         }
@@ -270,7 +271,7 @@ struct KeybindEditorView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.close("Done") { dismiss() }
                 }
             }
         }
@@ -280,7 +281,7 @@ struct KeybindEditorView: View {
         VStack(alignment: .leading, spacing: 12) {
             Label("Shortcut Already in Use", systemImage: "exclamationmark.triangle.fill")
                 .font(.headline)
-                .foregroundStyle(.orange)
+                .themedForeground(.orange)
 
             Text(conflictMessage)
                 .font(.subheadline)
@@ -303,8 +304,7 @@ struct KeybindEditorView: View {
                     Text(overrideButtonTitle)
                         .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
+                .buttonStyle(.readableProminent(tint: .orange))
 
                 if let editableConflictAction {
                     Button {
@@ -411,12 +411,14 @@ struct KeybindEditorView: View {
 
 struct ShortcutCaptureView: UIViewRepresentable {
     let isSequenceMode: Bool
+    let swapsCommandOption: Bool
     let themeColors: SheetThemeColors?
     let onCapture: (KeySequence) -> Void
     let onCancel: () -> Void
 
     func makeUIView(context: Context) -> ShortcutCaptureUIView {
         let view = ShortcutCaptureUIView()
+        view.swapsCommandOption = swapsCommandOption
         view.configure(isSequenceMode: isSequenceMode, themeColors: themeColors)
         view.onCapture = onCapture
         view.onCancel = onCancel
@@ -424,6 +426,7 @@ struct ShortcutCaptureView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: ShortcutCaptureUIView, context: Context) {
+        uiView.swapsCommandOption = swapsCommandOption
         uiView.configure(isSequenceMode: isSequenceMode, themeColors: themeColors)
         uiView.claimFirstResponder()
     }
@@ -432,6 +435,7 @@ struct ShortcutCaptureView: UIViewRepresentable {
 /// UIView that captures keyboard input for shortcut editing
 class ShortcutCaptureUIView: UIView {
     var isSequenceMode = false
+    var swapsCommandOption = false
     var onCapture: ((KeySequence) -> Void)?
     var onCancel: (() -> Void)?
 
@@ -661,6 +665,7 @@ class ShortcutCaptureUIView: UIView {
 
     private func processCapture(trigger: KeyTrigger) {
         guard !hasCompleted else { return }
+        let trigger = swapsCommandOption ? CommandOptionSwap.trigger(trigger) : trigger
         if isSequenceMode {
             if firstTrigger == nil {
                 // Capture first key

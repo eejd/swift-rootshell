@@ -21,6 +21,12 @@ enum ProtectedDataGuard {
         return queue
     }()
 
+    /// Deferred actions in registration order; kept until a drain finds protected data available.
+    @MainActor private static var pending: [@MainActor @Sendable () -> Void] = []
+    @MainActor private static var observers: [NSObjectProtocol] = []
+    @MainActor private static var isDraining = false
+    @MainActor private static var domainConfirmed = false
+
     /// Whether the device is unlocked and protected data (including UserDefaults) is readable.
     @MainActor
     static var isAvailable: Bool {
@@ -34,39 +40,77 @@ enum ProtectedDataGuard {
     /// still run during background launches/unlocks.
     @MainActor
     static func whenAvailable(_ action: @MainActor @escaping @Sendable () -> Void) {
-        if isAvailable {
+        if isAvailable && pending.isEmpty {
             runWhenProtectedDataAvailable(action, reason: "available")
             return
         }
-        logger.warning("Protected data NOT available — deferring initialization")
-        final class TokenHolder: @unchecked Sendable {
-            var token: NSObjectProtocol?
-            // Accessed only by the MainActor task below. The notification
-            // queue only retains the holder; it never mutates it.
-            var didRun = false
+        if pending.isEmpty {
+            logger.warning("Protected data NOT available — deferring initialization")
         }
-        let holder = TokenHolder()
-        holder.token = NotificationCenter.default.addObserver(
-            forName: UIApplication.protectedDataDidBecomeAvailableNotification,
-            object: nil,
-            queue: protectedDataQueue
-        ) { _ in
-            Task { @MainActor in
-                // A notification is not a proof that the receiving process
-                // can read its protected preferences yet. Keep the observer
-                // armed until the MainActor confirms availability; otherwise
-                // a lock/unlock race permanently drops this caller's work.
-                guard !holder.didRun, UIApplication.shared.isProtectedDataAvailable else {
-                    logger.warning("Protected data notification arrived before data was readable; keeping observer armed")
-                    return
+        pending.append(action)
+        installObserversIfNeeded()
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated { scheduleDrain(reason: "enqueue") }
+        }
+    }
+
+    @MainActor
+    static func waitUntilAvailable() async {
+        if isAvailable && pending.isEmpty { return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            whenAvailable { continuation.resume() }
+        }
+    }
+
+    @MainActor
+    private static func installObserversIfNeeded() {
+        guard observers.isEmpty else { return }
+        let center = NotificationCenter.default
+        let triggers: [(Notification.Name, String)] = [
+            (UIApplication.protectedDataDidBecomeAvailableNotification, "unlock"),
+            (UIApplication.willEnterForegroundNotification, "willEnterForeground"),
+            (UIApplication.didBecomeActiveNotification, "didBecomeActive"),
+        ]
+        for (name, reason) in triggers {
+            observers.append(center.addObserver(forName: name, object: nil, queue: protectedDataQueue) { _ in
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { scheduleDrain(reason: reason) }
                 }
-                holder.didRun = true
-                if let token = holder.token {
-                    NotificationCenter.default.removeObserver(token)
-                    holder.token = nil
-                }
-                _ = runWhenProtectedDataAvailable(action, reason: "unlock")
+            })
+        }
+    }
+
+    @MainActor
+    private static func scheduleDrain(reason: String) {
+        guard !pending.isEmpty, !isDraining else { return }
+        guard isAvailable else {
+            if reason != "enqueue" {
+                let count = pending.count
+                logger.warning("\(reason, privacy: .public) fired but protected data is unavailable; keeping \(count) deferred actions")
             }
+            return
+        }
+        if !domainConfirmed {
+            // Defaults can still read empty just after unlock; deferred work must not see that.
+            isDraining = true
+            Task { @MainActor in
+                await UserDefaultsBackup.waitForReadableDomain()
+                domainConfirmed = true
+                isDraining = false
+                scheduleDrain(reason: reason)
+            }
+            return
+        }
+        let actions = pending
+        pending = []
+        logger.info("Protected data available (\(reason, privacy: .public)); running \(actions.count) deferred actions")
+        LifecycleDebugLogger.shared.checkpoint("ProtectedData.run", ms: nil, [
+            ("reason", reason),
+            ("actions", actions.count),
+            ("appState", String(describing: UIApplication.shared.applicationState)),
+        ])
+        for action in actions {
+            action()
         }
     }
 
@@ -74,12 +118,7 @@ enum ProtectedDataGuard {
     private static func runWhenProtectedDataAvailable(
         _ action: @MainActor @escaping @Sendable () -> Void,
         reason: String
-    ) -> Bool {
-        guard UIApplication.shared.isProtectedDataAvailable else {
-            logger.warning("Protected data notification fired but protected data is unavailable")
-            return false
-        }
-
+    ) {
         logger.info("Protected data available")
 
         // This method is MainActor-isolated. Running synchronously avoids a
@@ -89,6 +128,5 @@ enum ProtectedDataGuard {
             ("appState", String(describing: UIApplication.shared.applicationState)),
         ])
         action()
-        return true
     }
 }

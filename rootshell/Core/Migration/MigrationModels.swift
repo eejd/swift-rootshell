@@ -76,8 +76,8 @@ enum RecognizedPayload: Hashable {
     case cursorStyle(CursorStyle)
     case cursorBlinkEnabled(Bool)
     case cursorBlinkMode(CursorBlinkMode)
-    case cursorColor(String)        // "#RRGGBB"
-    case cursorTextColor(String)    // "#RRGGBB"
+    case cursorColor(String)        // "#RRGGBB" or `CursorManager.matchTextColor`
+    case cursorTextColor(String?)   // "#RRGGBB", or nil for the cell background
 
     case selectionForegroundBareHex(String) // "rrggbb" (no leading #)
     case selectionBackgroundBareHex(String)
@@ -91,6 +91,7 @@ enum RecognizedPayload: Hashable {
     case copyOnSelect(Bool)
     /// Stored verbatim in UserDefaults; rootshell expects `on`/`off`/`left`/`right`.
     case optionAsAlt(String)
+    case swapCommandOption(Bool)
 
     case keybindCount(Int)
 }

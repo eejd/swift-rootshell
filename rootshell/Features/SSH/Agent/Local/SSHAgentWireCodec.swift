@@ -1,12 +1,14 @@
-// Compiled into the Catalyst Standalone app and the native-macOS rootshellvpn
-// host (external-agent signing broker) — keep this file pure Foundation/Darwin.
-#if (targetEnvironment(macCatalyst) && STANDALONE) || os(macOS)
+// Foundation-only wire types shared by WebAuthn, native SSH security keys,
+// the Mac Standalone agent and the native macOS VPN broker.
 
 import Foundation
 import Darwin
 
 nonisolated enum SSHAgentWireCodec {
     static let maxFrameLength = 256 * 1024
+    /// OpenSSH ssh-agent's AGENT_MAX_SID_LEN and AGENT_MAX_SESSION_IDS.
+    static let maxSessionIDLength = 128
+    static let maxSessionBinds = 16
 
     enum MessageType: UInt8 {
         case failure = 5
@@ -31,6 +33,20 @@ nonisolated enum SSHAgentWireCodec {
         case unknown(UInt8, Data)
     }
 
+    /// Whether we can honor every constraint. As in OpenSSH, a repeated lifetime or confirm
+    /// is refused too, since only one of them would apply.
+    static func canEnforce(_ constraints: [Constraint]) -> Bool {
+        var lifetimes = 0, confirms = 0
+        for constraint in constraints {
+            switch constraint {
+            case .lifetime: lifetimes += 1
+            case .confirm: confirms += 1
+            case .extensionConstraint, .unknown: return false
+            }
+        }
+        return lifetimes <= 1 && confirms <= 1
+    }
+
     struct AddedIdentity: Sendable, Equatable {
         enum KeyMaterial: Sendable, Equatable {
             case ed25519(publicKey: Data, seed: Data)
@@ -51,7 +67,9 @@ nonisolated enum SSHAgentWireCodec {
     enum Request: Sendable, Equatable {
         case listIdentities
         case sign(keyBlob: Data, data: Data, flags: UInt32)
-        case sessionBind(hostKeyBlob: Data, sessionID: Data, isForwarding: Bool)
+        case sessionBind(hostKeyBlob: Data, sessionID: Data, signature: Data, isForwarding: Bool)
+        /// A session-bind we couldn't read. It still counts as a failed bind.
+        case invalidSessionBind
         case addIdentity(AddedIdentity, constraints: [Constraint])
         case removeIdentity(keyBlob: Data)
         case removeAll
@@ -95,17 +113,21 @@ nonisolated enum SSHAgentWireCodec {
             return .sign(keyBlob: keyBlob, data: data, flags: flags)
         case MessageType.extensionRequest.rawValue:
             guard let name = reader.readString() else { return .unsupported(type) }
-            if name == "session-bind@openssh.com",
-               let hostKeyBlob = reader.readStringData(),
-               let sessionID = reader.readStringData(),
-               let forwardingByte = reader.readUInt8() {
-                return .sessionBind(
-                    hostKeyBlob: hostKeyBlob,
-                    sessionID: sessionID,
-                    isForwarding: forwardingByte != 0
-                )
+            // PROTOCOL.agent: string hostkey, string session id, string signature, bool is_forwarding.
+            guard name == "session-bind@openssh.com" else { return .unsupported(type) }
+            guard let hostKeyBlob = reader.readStringData(),
+                  let sessionID = reader.readStringData(),
+                  sessionID.count <= maxSessionIDLength,
+                  let signature = reader.readStringData(),
+                  let forwardingByte = reader.readUInt8() else {
+                return .invalidSessionBind
             }
-            return .unsupported(type)
+            return .sessionBind(
+                hostKeyBlob: hostKeyBlob,
+                sessionID: sessionID,
+                signature: signature,
+                isForwarding: forwardingByte != 0
+            )
         case MessageType.addIdentity.rawValue, MessageType.addIdentityConstrained.rawValue:
             guard let identity = parseAddedIdentity(reader: &reader) else {
                 return .unsupported(type)
@@ -285,10 +307,12 @@ nonisolated enum SSHAgentWireCodec {
                 publicKeyBlob: blob,
                 material: .ecdsa(curve: curve, publicKey: publicKey, scalar: scalar)
             )
-        case "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com", "ssh-mldsa44", "ssh-mldsa65", "ssh-mldsa87":
+        case "ssh-mldsa44-ed25519", "ssh-mldsa44-ed25519@openssh.com", "ssh-mldsa87-p384",
+             "ssh-mldsa44", "ssh-mldsa65", "ssh-mldsa87":
             // Private serialization: string pk || string sk (seed form —
             // 64 bytes for the hybrid, 32 for pure; matches OpenSSH 10.4's
-            // hybrid and this app's pure-key convention).
+            // hybrid and this app's pure-key convention). For ML-DSA-87 +
+            // P-384, sk is the seed followed by the P-384 scalar as an mpint.
             guard let publicKey = reader.readStringData(),
                   let seeds = reader.readStringData(),
                   let comment = reader.readString() else { return nil }
@@ -307,7 +331,8 @@ nonisolated enum SSHAgentWireCodec {
                   reader.readMPInt() != nil,
                   reader.readMPInt() != nil,
                   reader.readMPInt() != nil,
-                  let comment = reader.readString() else { return nil }
+                  let comment = reader.readString(),
+                  rsaKeyIsPlausible(n: n, e: e, d: d) else { return nil }
             var blob = publicBlobStart
             SSHAgentWriter.appendMPInt(e, to: &blob)
             SSHAgentWriter.appendMPInt(n, to: &blob)
@@ -327,19 +352,41 @@ nonisolated enum SSHAgentWireCodec {
         }
     }
 
+    /// OpenSSH's RSA limits (3e2bbf871): modulus 1024-16384 bits, odd e >= 3, 0 < d < n.
+    static func rsaKeyIsPlausible(n: Data, e: Data, d: Data) -> Bool {
+        let modulusBits = bitLength(n)
+        guard modulusBits >= 1024, modulusBits <= 16384,
+              let lastE = e.last, lastE & 1 == 1, bitLength(e) >= 2, bitLength(e) <= modulusBits,
+              bitLength(d) > 0, bitLength(d) <= modulusBits else {
+            return false
+        }
+        return true
+    }
+
+    /// Bit length of a big-endian unsigned integer, ignoring leading zero bytes.
+    private static func bitLength(_ bytes: Data) -> Int {
+        guard let index = bytes.firstIndex(where: { $0 != 0 }) else { return 0 }
+        let significant = bytes.distance(from: index, to: bytes.endIndex)
+        return (significant - 1) * 8 + (8 - bytes[index].leadingZeroBitCount)
+    }
+
+    /// A constraint that can't be read becomes `.unknown`, so the key is refused rather than
+    /// added without it.
     private static func parseConstraints(reader: inout SSHAgentReader) -> [Constraint] {
         var constraints: [Constraint] = []
         while !reader.isAtEnd {
             guard let type = reader.readUInt8() else { break }
             switch type {
             case 1:
-                if let seconds = reader.readUInt32() { constraints.append(.lifetime(seconds)) }
+                guard let seconds = reader.readUInt32() else { return constraints + [.unknown(type, Data())] }
+                constraints.append(.lifetime(seconds))
             case 2:
                 constraints.append(.confirm)
             case 255:
-                if let name = reader.readString(), let data = reader.readStringData() {
-                    constraints.append(.extensionConstraint(name, data))
+                guard let name = reader.readString(), let data = reader.readStringData() else {
+                    return constraints + [.unknown(type, Data())]
                 }
+                constraints.append(.extensionConstraint(name, data))
             default:
                 let remaining = reader.readRemaining()
                 constraints.append(.unknown(type, remaining))
@@ -435,6 +482,15 @@ nonisolated struct SSHAgentWriter {
         data.append(value)
     }
 
+    /// Convert a decoded, fixed-width ECDSA r || s pair to two SSH mpints.
+    static func ecdsaSignature(fromRaw raw: Data) -> Data {
+        let width = raw.count / 2
+        var signature = Data()
+        appendMPInt(raw.prefix(width), to: &signature)
+        appendMPInt(raw.suffix(width), to: &signature)
+        return signature
+    }
+
     static func appendMPInt(_ value: Data, to data: inout Data) {
         var bytes = Array(value)
         while bytes.first == 0, bytes.count > 1 {
@@ -452,5 +508,3 @@ nonisolated struct SSHAgentWriter {
         return blob
     }
 }
-
-#endif
