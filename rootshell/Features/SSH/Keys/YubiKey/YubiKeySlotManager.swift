@@ -54,63 +54,56 @@ final class YubiKeySlotManager {
     ///
     /// - Parameters:
     ///   - slot: PIV slot to delete key from
+    ///   - expectedSerial: Serial of the YubiKey the slot was listed from; any
+    ///     other key is refused before anything is changed
+    ///   - expectedSPKI: Hardware public key from the displayed row
+    ///   - expectedHybrid: Whether the original key owns a hybrid record
+    ///   - cleanupOnly: Never destroy a key when retrying confirmed destruction
     ///   - managementKey: Optional custom management key (uses default if nil)
     /// - Throws: YubiKeyError on failure
-    func deleteKey(in slot: PIVSlot, managementKey: Data? = nil) async throws {
+    func deleteKey(
+        in slot: PIVSlot, expectedSerial: UInt32, expectedSPKI: Data?,
+        expectedHybrid: Bool, cleanupOnly: Bool, managementKey: Data? = nil
+    ) async throws -> PIVDeletionResult {
         Self.logger.info("Deleting key from slot \(slot.rawValue)")
+
+        // Held from connect to the NFC close, so no other operation shares or
+        // ends this session.
+        guard await connectionManager.beginExclusiveUse(preemptingPendingConnect: true) else {
+            throw CancellationError()
+        }
+        defer { connectionManager.endExclusiveUse() }
 
         try await connectionManager.connect()
 
-        // Save connection method for cleanup
-        let connectionMethod: YubiKeyConnectionMethod?
-        if case .connected(_, let method) = connectionManager.connectionState {
-            connectionMethod = method
-        } else {
-            connectionMethod = nil
-        }
-
-        let session = try await connectionManager.getPIVSession()
+        // Over NFC the next tap can be a different YubiKey than the one listed.
+        // The session is tied to the connection that was checked.
+        let (session, connectionMethod, _) = try await connectionManager.verifiedPIVSession(serial: expectedSerial)
 
         do {
-            // Authenticate with management key (required for key deletion)
-            try await authenticateManagement(session: session, customKey: managementKey)
-
-            let pivSlot = slot.toYubiKitSlot
-
-            // Delete the certificate from the slot using new SDK
-            // This is what discovery reads, so deleting it makes the slot appear empty
+            let result: PIVDeletionResult
             do {
-                try await session.deleteCertificate(in: pivSlot)
-                Self.logger.info("Certificate deleted from slot \(slot.rawValue)")
-            } catch {
-                // SDK uses typed throws(PIVSessionError)
+                result = try await PIVHybridStorage.deleteKey(
+                    session: session, slot: slot.toYubiKitSlot, expectedSPKI: expectedSPKI,
+                    expectedHybrid: expectedHybrid, cleanupOnly: cleanupOnly
+                ) {
+                    try await authenticateManagement(session: session, customKey: managementKey)
+                }
+            } catch let error as PIVSessionError {
                 throw YubiKeyError.keyDeletionFailed(String(describing: error))
             }
 
-            // Also delete the key itself if supported (YubiKey 5.7+ with moveDelete feature)
-            // The private key becomes unusable without the cert anyway
-            if await session.supports(.moveDelete) {
-                do {
-                    try await session.deleteKey(in: pivSlot)
-                    Self.logger.info("Private key deleted from slot \(slot.rawValue)")
-                } catch {
-                    // Log but don't fail - certificate deletion is the important part
-                    Self.logger.warning("Key deletion returned error (may be expected): \(error)")
-                }
-            } else {
-                Self.logger.info("Key deletion not supported on this YubiKey firmware - certificate deletion is sufficient")
-            }
-
-            Self.logger.info("Key deleted successfully from slot \(slot.rawValue)")
+            Self.logger.info("Private key confirmed absent from slot \(slot.rawValue)")
 
             // Handle NFC session closure
             #if os(iOS) && !os(visionOS)
             if connectionMethod == .nfc {
-                await connectionManager.closeNFCSession(withMessage: "Key deleted")
+                let message = result == .complete ? "Key deleted" : "Private key deleted. Cleanup needed."
+                await connectionManager.closeNFCSession(withMessage: message)
                 connectionManager.updateState(.disconnected)
             }
             #endif
-
+            return result
         } catch {
             Self.logger.error("Key deletion failed: \(error.localizedDescription)")
 

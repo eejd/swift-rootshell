@@ -35,11 +35,14 @@ nonisolated extension ShellInterpreter {
 
     private func evaluateDB(_ expr: DBExpr) throws -> Bool {
         try checkCancelled()
+        try ShellStack.check("[[ expression")
         switch expr {
-        case .or(let l, let r):
-            return try evaluateDB(l) || (try evaluateDB(r))
-        case .and(let l, let r):
-            return try evaluateDB(l) && (try evaluateDB(r))
+        case .or(let terms):
+            for term in terms where try evaluateDB(term) { return true }
+            return false
+        case .and(let terms):
+            for term in terms where try !evaluateDB(term) { return false }
+            return true
         case .not(let e):
             return try !evaluateDB(e)
         case .single(let word):
@@ -55,7 +58,8 @@ nonisolated extension ShellInterpreter {
     /// are handled here (delegating them would silently return false, and
     /// `-o` would be misread as test's binary OR).
     private func evaluateDBUnary(_ op: String, _ word: ShellWord) throws -> Bool {
-        let operand = try dbString(word)
+        let value = try dbString(word)
+        let operand = ["-v", "-o", "-t", "-z", "-n"].contains(op) ? value : environment.resolveFileOperand(value)
         let fm = FileManager.default
 
         func fileType(_ path: String) -> FileAttributeType? {
@@ -108,7 +112,7 @@ nonisolated extension ShellInterpreter {
             // Single-user sandbox: everything reachable is ours
             return fm.fileExists(atPath: operand)
         default:
-            return ShellBuiltins.evaluateTestExpression([op, operand])
+            return try ShellBuiltins.evaluateTestExpression([op, value], in: environment)
         }
     }
 
@@ -131,7 +135,8 @@ nonisolated extension ShellInterpreter {
         case ">":
             return try dbString(lhs) > (try dbString(rhs))
         case "-ef":
-            let a = try dbString(lhs), b = try dbString(rhs)
+            let a = environment.resolveFileOperand(try dbString(lhs))
+            let b = environment.resolveFileOperand(try dbString(rhs))
             let fm = FileManager.default
             guard let ai = try? fm.attributesOfItem(atPath: a)[.systemFileNumber] as? Int,
                   let bi = try? fm.attributesOfItem(atPath: b)[.systemFileNumber] as? Int else {
@@ -140,7 +145,7 @@ nonisolated extension ShellInterpreter {
             return ai == bi
         default:
             // Numeric comparisons, -nt/-ot, and string =/!=: shared with `test`
-            return ShellBuiltins.evaluateTestExpression([try dbString(lhs), op, try dbString(rhs)])
+            return try ShellBuiltins.evaluateTestExpression([try dbString(lhs), op, try dbString(rhs)], in: environment)
         }
     }
 
@@ -158,6 +163,10 @@ nonisolated extension ShellInterpreter {
             return s
         case .singleQuoted(let s):
             return Self.globEscape(s)
+        case .tilde(let name, let quoted, let literal):
+            // Only a resolved path is literal; `~*` and `~'d'*` stay patterns.
+            if let path = environment.expandTilde(name: name, quoted: quoted) { return Self.globEscape(path) }
+            return try dbPattern(literal)
         case .doubleQuoted(let parts):
             return Self.globEscape(try parts.map { try dbString($0) }.joined())
         case .concat(let parts):
@@ -175,6 +184,11 @@ nonisolated extension ShellInterpreter {
             return s
         case .singleQuoted(let s):
             return NSRegularExpression.escapedPattern(for: s)
+        case .tilde(let name, let quoted, let literal):
+            if let path = environment.expandTilde(name: name, quoted: quoted) {
+                return NSRegularExpression.escapedPattern(for: path)
+            }
+            return try dbRegex(literal)
         case .doubleQuoted(let parts):
             return NSRegularExpression.escapedPattern(for: try parts.map { try dbString($0) }.joined())
         case .concat(let parts):
@@ -192,8 +206,10 @@ nonisolated extension ShellInterpreter {
 // MARK: - Expression tree
 
 private nonisolated indirect enum DBExpr {
-    case or(DBExpr, DBExpr)
-    case and(DBExpr, DBExpr)
+    // Flat term lists: a long chain must not build a deep tree, whose
+    // release would recurse once per link.
+    case or([DBExpr])
+    case and([DBExpr])
     case not(DBExpr)
     case unary(String, ShellWord)
     case binary(ShellWord, String, ShellWord)
@@ -234,28 +250,34 @@ private nonisolated struct DoubleBracketParser {
     }
 
     private mutating func parseOr() throws -> DBExpr {
-        var left = try parseAnd()
+        var terms = [try parseAnd()]
         while peekOp() == "||" {
             index += 1
-            left = .or(left, try parseAnd())
+            terms.append(try parseAnd())
         }
-        return left
+        return terms.count == 1 ? terms[0] : .or(terms)
     }
 
     private mutating func parseAnd() throws -> DBExpr {
-        var left = try parseNot()
+        var terms = [try parseNot()]
         while peekOp() == "&&" {
             index += 1
-            left = .and(left, try parseNot())
+            terms.append(try parseNot())
         }
-        return left
+        return terms.count == 1 ? terms[0] : .and(terms)
     }
 
     private mutating func parseNot() throws -> DBExpr {
-        if peekOp() == "!" {
-            index += 1
-            return .not(try parseNot())
+        guard ShellStack.hasHeadroom() else {
+            throw DoubleBracketError.syntax("expression nested too deeply")
         }
+        // A run of `!` folds into one negation (or none) instead of a chain.
+        var negated = false
+        while peekOp() == "!" {
+            index += 1
+            negated.toggle()
+        }
+        if negated { return .not(try parseNot()) }
         if peekOp() == "(" {
             index += 1
             let inner = try parseOr()

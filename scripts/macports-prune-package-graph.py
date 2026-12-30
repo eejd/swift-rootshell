@@ -18,7 +18,7 @@ prune.
 Two independent operations, run separately so they land as separate,
 independently-revertable commits (see ADR-0007 Phase 7a commits 5 and 6):
 
-    remove-ios-only   Delete the 12 SwiftPM package references whose every
+    remove-ios-only   Delete the 14 SwiftPM package references whose every
                        product is consumed exclusively by non-Catalyst
                        targets (platformFilters = (ios, xros, ), or a target
                        that Catalyst never builds at all). These packages are
@@ -31,9 +31,9 @@ independently-revertable commits (see ADR-0007 Phase 7a commits 5 and 6):
                        Sparkle-rootshell) with XCLocalSwiftPackageReferences
                        pointing at Packages/<name>, mirroring the existing
                        Packages/RootshellPushKit local reference. Also drops
-                       the two extra products of the first two packages that
+                       the extra products of the first two packages that
                        only exist for iOS/App Store/VPN-appex targets
-                       (GhosttyKitAppStore, VPNTunnel) -- rootshell-standalone
+                       (GhosttyKitAppStore, VPNTunnel, TsshKit) -- rootshell-standalone
                        never links them either.
 
 Both operations are PORT-ONLY: they intentionally break the "rootshell" and
@@ -140,23 +140,18 @@ class RemovablePackage:
     expected_product_dep_list_count: int
 
 
-# Every product below is consumed EXCLUSIVELY by targets rootshell-standalone
-# never builds, or by PBXBuildFile entries carrying
-# platformFilters = (ios, xros, ) on every single reference -- confirmed by a
-# full cross-reference of every PBXBuildFile, packageProductDependencies list,
-# and PBXFrameworksBuildPhase/PBXCopyFilesBuildPhase files list in the tree
-# (2026-09-09). libgit2-rootshell is not in rootshell-standalone's dependency
-# graph at all; the other eleven ARE listed there but every one of their
-# PBXBuildFile entries is platformFilters-restricted to ios/xros, so Catalyst
-# never actually compiles them in -- SwiftPM still downloads the xcframework
-# regardless, which is the entire point of removing the reference (D6).
+# These products are consumed only by targets rootshell-standalone never
+# builds, or by build files restricted to iOS/xrOS. SwiftPM still resolves
+# and downloads their artifacts regardless of the build-time filters.
 REMOVABLE_PACKAGES = [
     RemovablePackage("bat-rootshell", "47BTP0002F680000AABB0000", "47BTP0012F680000AABB0001", "bat_ios", 3, 3),
     RemovablePackage("curl_ios-rootshell", "47CURL0002FE0000AABB0000", "47CURL0012FE0000AABB0001", "curl_ios", 3, 3),
     RemovablePackage("helix-rootshell", "47HLX0002FD00000AABB0000", "47HLX0012FD00000AABB0001", "HelixKit", 3, 3),
-    RemovablePackage("ios_system-rootshell", "47IOS0002FA00000AABB0000", "47IOS0012FA00000AABB0001", "ios_system", 3, 3),
+    RemovablePackage("ios_system-rootshell", "47IOS0002FA00000AABB0000", "47IOS0012FA00000AABB0001", "ios_system", 4, 4),
     RemovablePackage("joe-rootshell", "47JOE0002FA00000AABB0000", "47JOE0012FA00000AABB0001", "joe", 3, 3),
     RemovablePackage("jq-rootshell", "47JQPKG02FB00000AABB0000", "47JQPKG12FB00000AABB0001", "jq_ios", 3, 3),
+    RemovablePackage("merry-rootshell", "47AE22000000000000000001", "47AE22000000000000000002", "Merry", 1, 1),
+    RemovablePackage("neovim-rootshell", "AA0130012F8A000000000001", "AA0130022F8A000000000002", "nvim", 2, 2),
     RemovablePackage("libarchive_ios-rootshell", "47LAR0002FF20000AABB0000", "47LAR0012FF20000AABB0001", "libarchive_ios", 3, 3),
     RemovablePackage("libgit2-rootshell", "47B617022FF30000AABB0000", "47B617122FF30000AABB0001", "libgit2", 2, 2),
     RemovablePackage("network_ios-rootshell", "47NWPKG02FF10000AABB0000", "47NWPKG12FF10000AABB0001", "network_ios", 3, 3),
@@ -238,6 +233,7 @@ class ProviderPackage:
     dropped_product_name: str | None = None
     dropped_product_build_file_count: int = 0
     dropped_product_list_count: int = 0
+    extra_dropped_products: tuple[tuple[str, str, int, int], ...] = ()
     new_local_ref_id: str = ""
 
 
@@ -262,8 +258,9 @@ PROVIDER_PACKAGES = [
         local_relative_path="Packages/trzsz-ssh-rootshell",
         dropped_product_dep_id="47TSSH0122FC00000AABB0002",
         dropped_product_name="VPNTunnel",
-        dropped_product_build_file_count=2,
-        dropped_product_list_count=2,
+        dropped_product_build_file_count=1,
+        dropped_product_list_count=1,
+        extra_dropped_products=(("47TSKT0002FC00000AABB0000", "TsshKit", 2, 2),),
         new_local_ref_id="47TZS0002F900000AABB0000",
     ),
     ProviderPackage(
@@ -323,14 +320,14 @@ def add_to_package_references_list(lines: list[str], after_obj_id: str, new_id: 
 
 def op_localize_providers(lines: list[str]) -> list[str]:
     for pkg in PROVIDER_PACKAGES:
+        dropped_products = pkg.extra_dropped_products
         if pkg.dropped_product_dep_id:
-            lines = remove_product_and_its_build_files(
-                lines, pkg.dropped_product_dep_id, pkg.dropped_product_name, pkg.dropped_product_build_file_count
-            )
-            lines = remove_from_product_dependency_lists(
-                lines, pkg.dropped_product_dep_id, pkg.dropped_product_name, pkg.dropped_product_list_count
-            )
-            start, end = find_stanza(lines, pkg.dropped_product_dep_id)
+            dropped_products = ((pkg.dropped_product_dep_id, pkg.dropped_product_name,
+                                 pkg.dropped_product_build_file_count, pkg.dropped_product_list_count),) + dropped_products
+        for product_id, product_name, build_file_count, list_count in dropped_products:
+            lines = remove_product_and_its_build_files(lines, product_id, product_name, build_file_count)
+            lines = remove_from_product_dependency_lists(lines, product_id, product_name, list_count)
+            start, end = find_stanza(lines, product_id)
             lines = delete_ranges(lines, [(start, end)])
 
         # Insert the new local reference and repoint the kept product BEFORE

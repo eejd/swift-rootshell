@@ -52,7 +52,7 @@ enum OverrideTarget: Codable, Hashable, Sendable {
 
 /// A per-device override specifying which local key to use for a connection.
 /// Key selection only — auth method type stays as the profile/history defines.
-struct DeviceKeyOverride: Codable, Sendable, Identifiable {
+struct DeviceKeyOverride: Codable, Sendable, Identifiable, Equatable {
     var id: UUID = UUID()
 
     /// What this override applies to
@@ -69,6 +69,9 @@ struct DeviceKeyOverride: Codable, Sendable, Identifiable {
 
     /// Override for jump host fallback chain
     var jumpHostFallbackKeyIDs: [UUID]?
+
+    /// Overrides for hops after the first, keyed by jump-chain index ("1", "2", ...)
+    var extraJumpHostKeyIDs: [String: UUID]?
 
     /// When this override was created
     var createdAt: Date

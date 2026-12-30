@@ -101,12 +101,25 @@ final class GhosttyConfigImporter {
             .first(where: { $0.key == "font-family" })?
             .value
 
+        let remaps = allEntries.filter { $0.key == "key-remap" }.map(\.value)
+        if !remaps.isEmpty, !allEntries.contains(where: { $0.key == "swap-command-option" }) {
+            if remaps == [""] {
+                plan.recognized.append(.init(category: .behavior, key: "key-remap",
+                    summary: String(localized: "Reset Command and Option"), payload: .swapCommandOption(false)))
+            } else if CommandOptionSwap.matchesGhosttyRemaps(remaps) {
+                plan.recognized.append(.init(category: .behavior, key: "key-remap",
+                    summary: String(localized: "Swap Command and Option"), payload: .swapCommandOption(true)))
+            } else {
+                plan.unsupported.append(.init(key: "key-remap", reason: "only a pair swapping Command and Option is supported"))
+            }
+        }
+
         var keybindLines: [String] = []
 
         for entry in allEntries {
             // Includes are processed during collectEntries; skip here so they
             // don't show up in the preview.
-            if entry.key == "config-file" { continue }
+            if entry.key == "config-file" || entry.key == "key-remap" { continue }
 
             if entry.key == "keybind" {
                 // Re-emit verbatim. The parser unquotes values, so the
@@ -352,7 +365,16 @@ final class GhosttyConfigImporter {
             }
 
         case "cursor-color":
-            if let normalized = ColorParser.normalize(value) {
+            if value.lowercased() == CursorManager.matchTextColor {
+                plan.recognized.append(
+                    RecognizedChange(
+                        category: .cursor, key: key,
+                        summary: String(localized: "Cursor color → \(CursorColorSource.matchText.displayName)",
+                                        comment: "Migration preview"),
+                        payload: .cursorColor(CursorManager.matchTextColor)
+                    )
+                )
+            } else if let normalized = ColorParser.normalize(value) {
                 plan.recognized.append(
                     RecognizedChange(
                         category: .cursor, key: key,
@@ -366,7 +388,16 @@ final class GhosttyConfigImporter {
             }
 
         case "cursor-text":
-            if let normalized = ColorParser.normalize(value) {
+            if value.lowercased() == "cell-background" {
+                plan.recognized.append(
+                    RecognizedChange(
+                        category: .cursor, key: key,
+                        summary: String(localized: "Cursor text color → cell background",
+                                        comment: "Migration preview"),
+                        payload: .cursorTextColor(nil)
+                    )
+                )
+            } else if let normalized = ColorParser.normalize(value) {
                 plan.recognized.append(
                     RecognizedChange(
                         category: .cursor, key: key,
@@ -476,8 +507,16 @@ final class GhosttyConfigImporter {
                 plan.unsupported.append(.init(key: key, reason: "expected true/false"))
             }
 
+        case "swap-command-option":
+            if let enabled = parseBool(value) {
+                plan.recognized.append(.init(category: .behavior, key: key,
+                    summary: String(localized: "Swap Command and Option → \(enabled ? "on" : "off")"),
+                    payload: .swapCommandOption(enabled)))
+            } else {
+                plan.unsupported.append(.init(key: key, reason: "expected true/false"))
+            }
+
         case "macos-option-as-alt":
-            #if targetEnvironment(macCatalyst)
             let normalized = value.lowercased()
             let stored: String?
             switch normalized {
@@ -498,9 +537,6 @@ final class GhosttyConfigImporter {
             } else {
                 plan.unsupported.append(.init(key: key, reason: "expected true/false/left/right"))
             }
-            #else
-            plan.unsupported.append(.init(key: key, reason: "Catalyst only"))
-            #endif
 
         // MARK: Explicitly unsupported (with friendlier reasons)
 
@@ -749,14 +785,13 @@ final class GhosttyConfigImporter {
         case .copyOnSelect(let on):
             SettingsStore.shared.set(Settings.Selection.copyOnSelect, on)
 
+        case .swapCommandOption(let enabled):
+            SettingsStore.shared.set(Settings.Keyboard.swapCommandOption, enabled)
+
         case .optionAsAlt(let stored):
-            #if targetEnvironment(macCatalyst)
             if let mode = Ghostty.OptionKeyAsAlt(rawValue: stored) {
                 SettingsStore.shared.set(Settings.Keyboard.optionKeyAsAlt, mode)
             }
-            #else
-            _ = stored
-            #endif
 
         case .keybindCount:
             // Routed separately through KeybindManager.importExternalConfig.

@@ -151,7 +151,7 @@ struct TerminalComposeOverlay: View {
                                 onSend(textToSend)
                                 onClose()
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.readableProminent)
                             .disabled(text.isEmpty)
                         }
                         .fixedSize()
@@ -189,7 +189,7 @@ struct TerminalComposeOverlay: View {
                                 onSend(textToSend)
                                 onClose()
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.readableProminent)
                             .disabled(text.isEmpty)
                         }
                     }
@@ -246,6 +246,9 @@ private struct ComposeTextView: UIViewRepresentable {
         textView.textContainerInset = UIEdgeInsets(top: 8, left: 4, bottom: 8, right: 4)
         #if !os(visionOS)
         textView.inputAccessoryView = keyboardAccessory
+        #endif
+        #if !os(visionOS) && !targetEnvironment(macCatalyst)
+        TextFieldTouchKeyboard.exclude(textView)
         #endif
         applyAutocorrectSettings(textView)
         textView.text = text

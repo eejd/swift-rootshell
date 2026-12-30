@@ -15,6 +15,7 @@ struct FileRowView: View, Equatable {
     /// The cursor ring only shows while this pane owns the keyboard.
     let showsCursor: Bool
     let showsCheckbox: Bool
+    var isExternallyEdited: Bool = false
     let columns: Columns
 
     enum Columns {
@@ -26,27 +27,33 @@ struct FileRowView: View, Equatable {
         HStack(spacing: 8) {
             if showsCheckbox {
                 Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .themedForeground(isSelected ? Color.accentColor : .secondary)
                     .font(.body)
             }
             Image(systemName: Self.symbol(for: entry))
-                .foregroundStyle(entry.isDirectory ? Color.accentColor : .secondary)
+                .themedForeground(entry.isDirectory ? Color.accentColor : .secondary)
                 .frame(width: 20)
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 4) {
                     Text(entry.name)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .foregroundStyle(entry.isHidden ? .secondary : .primary)
+                        .themedForeground(entry.isHidden ? .secondary : .primary, minimum: 6)
                     if entry.isSymlink {
                         Image(systemName: "arrow.turn.up.right")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .themedDetail()
                             .accessibilityLabel(String(localized: "Symbolic link", comment: "File manager row accessibility"))
+                    }
+                    if isExternallyEdited {
+                        Image(systemName: "pencil.circle.fill")
+                            .font(.caption2)
+                            .themedForeground(Color.accentColor)
+                            .accessibilityLabel(String(localized: "Editing externally, auto-uploading on save", comment: "File manager row accessibility"))
                     }
                 }
                 if columns == .compact, let detail = compactDetail {
-                    Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                    Text(detail).font(.caption2).themedDetail().lineLimit(1)
                 }
             }
             Spacer(minLength: 8)
@@ -65,6 +72,7 @@ struct FileRowView: View, Equatable {
         .foregroundStyle(.primary)
         .padding(.horizontal, 10)
         .padding(.vertical, columns == .detailed ? 5 : 7)
+        .themedSurface(background)
         .background(background, in: RoundedRectangle(cornerRadius: 6))
         .overlay {
             if isCursor && showsCursor && !isSelected {
@@ -111,19 +119,25 @@ struct FileRowView: View, Equatable {
 
     static func symbol(for entry: RFEntry) -> String {
         if entry.isDirectory { return entry.isSymlink ? "folder.badge.gearshape" : "folder.fill" }
-        guard let type = UTType(filenameExtension: entry.fileExtension) else {
+        if let type = UTType(filenameExtension: entry.fileExtension) {
+            if type.conforms(to: .image) && !type.conforms(to: .svg) { return "photo" }
+            if type.conforms(to: .movie) || type.conforms(to: .video) { return "film" }
+            if type.conforms(to: .audio) { return "waveform" }
+            if type.conforms(to: .pdf) { return "doc.richtext" }
+            if type.conforms(to: .archive) { return "doc.zipper" }
+            if type.conforms(to: .sourceCode) || type.conforms(to: .script) || type.conforms(to: .shellScript) {
+                return "chevron.left.forwardslash.chevron.right"
+            }
+            if type.conforms(to: .text) { return "doc.text" }
+        }
+        switch FileEditorSyntax.detectLanguage(fileName: entry.name) {
+        case .cLike, .hashCode, .shell, .dockerfile, .makefile, .sql, .css, .markup, .json:
+            return "chevron.left.forwardslash.chevron.right"
+        case .yaml, .toml, .dotenv, .ini, .markdown:
+            return "doc.text"
+        case .plain:
+            if FileEditClassification.isKnownTextFile(name: entry.name) { return "doc.text" }
             return entry.isExecutable ? "terminal" : "doc"
         }
-        if type.conforms(to: .image) { return "photo" }
-        if type.conforms(to: .movie) || type.conforms(to: .video) { return "film" }
-        if type.conforms(to: .audio) { return "waveform" }
-        if type.conforms(to: .pdf) { return "doc.richtext" }
-        if type.conforms(to: .archive) { return "doc.zipper" }
-        if type.conforms(to: .sourceCode) || type.conforms(to: .script) || type.conforms(to: .shellScript) {
-            return "chevron.left.forwardslash.chevron.right"
-        }
-        if type.conforms(to: .text) { return "doc.text" }
-        if entry.isExecutable { return "terminal" }
-        return "doc"
     }
 }

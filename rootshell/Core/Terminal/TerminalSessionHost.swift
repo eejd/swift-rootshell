@@ -58,6 +58,13 @@ protocol TerminalSessionControllerHost: TerminalSessionHost, TerminalResponsePip
     var terminalLocalMultiplexerRecovery: LocalMultiplexerAttachment? { get }
     func terminalLocalMultiplexerSessionCreated(supported: Bool, accepted: Bool)
     var terminalHasTmuxController: Bool { get }
+    /// This pane's connection carries a Rex server's sessions.
+    var terminalCarriesRex: Bool { get }
+    /// Whether the multiplexer this pane is the gateway of answered since the
+    /// last reconnect, or there was none yet.
+    var terminalGatewayWasWorking: Bool { get }
+    /// The connection under this multiplexer gateway changed state.
+    func terminalGatewayReconnectionChanged(_ state: ReconnectionManager.State)
     /// A herdr control-mode pane's session shim, or nil for every other
     /// surface. Checked before any transport-specific start path.
     func terminalMakeHerdrPaneSession() -> TerminalSession?
@@ -70,15 +77,19 @@ protocol TerminalSessionControllerHost: TerminalSessionHost, TerminalResponsePip
     var terminalHasPendingScrollbackRestore: Bool { get }
     /// One-shot shared-file path to open in the editor at local-shell start.
     var terminalPendingFileToOpen: String? { get set }
+    /// Optional explicit editor command (`vim`, `hx`) for `terminalPendingFileToOpen`.
+    var terminalPendingEditorCommand: String? { get set }
     /// One-shot command typed into the local shell after it starts.
     var terminalPendingStartupCommand: String? { get set }
+    /// One-shot command the next local PTY runs in place of the login shell.
+    var terminalPendingLocalShellCommand: String? { get set }
 
     func terminalSetError(_ error: Error)
     func terminalNotifySessionDidChange()
     func terminalNotifyConnectionConfigChanged()
-    func terminalNotifyRestorationStateChanged()
     func terminalHandleSessionError(_ error: Error, prefix: String?)
     func terminalClearProgressAndSpinner()
+    func terminalShowSSHFailure(_ failure: SSHConnectionFailure)
     func terminalRequestAuthentication(_ config: SSHConfig)
     func terminalValidateHostKey(_ request: HostKeyValidationRequest) async -> HostKeyValidationResult
     func terminalHandleKeyboardInteractive(_ challenge: KeyboardInteractiveChallenge) async -> [String]?

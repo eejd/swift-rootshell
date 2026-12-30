@@ -6,6 +6,8 @@ final class TerminalReconnectionController {
     private weak var host: TerminalSessionControllerHost?
 
     private(set) var manager: ReconnectionManager?
+    /// With auto-reconnect off: makes a manager once the user asks for one.
+    private var makeManualManager: (() -> Void)?
     private var reconnectionCountdownTimer: Timer?
     private var reconnectionSpinnerAnimator: InlineSpinnerAnimator?
     private var reconnectionFailureAnimator: InlineFailureAnimator?
@@ -32,9 +34,36 @@ final class TerminalReconnectionController {
         let config = ReconnectionManager.Config.fromUserDefaults()
         guard config.enabled else {
             Ghostty.logger.info("Auto-reconnect is disabled in settings")
+            makeManualManager = { [weak self] in _ = self?.configureManager(config, reconnect: reconnect) }
             return
         }
 
+        let manager = configureManager(config, reconnect: reconnect)
+        let configuredSessionID = ObjectIdentifier(session as AnyObject)
+
+        session.onDisconnect = { [weak self] reason in
+            guard let self else { return }
+            guard let current = currentSession(),
+                  ObjectIdentifier(current as AnyObject) == configuredSessionID else {
+                Ghostty.logger.info("Ignoring disconnect from stale session: \(reason.description)")
+                return
+            }
+            Ghostty.logger.info("Session disconnected: \(reason.description)")
+            self.host?.terminalSessionWillChange()
+            let isGateway = self.isGateway
+            let wasWorking = isGateway && self.host?.terminalGatewayWasWorking == true
+            self.manager?.handleDisconnect(reason: reason, resumingAttempts: isGateway && !wasWorking)
+            // The multiplexer kept everything, so there is no reason to wait before
+            // dialing, unless the last connection already failed to reach it.
+            if wasWorking, reason.shouldAutoReconnect { self.manager?.triggerImmediateRetry() }
+        }
+
+        Ghostty.logger.info("Reconnection manager configured for session")
+    }
+
+    private func configureManager(
+        _ config: ReconnectionManager.Config, reconnect: @escaping @MainActor () async throws -> Void
+    ) -> ReconnectionManager {
         let manager: ReconnectionManager
         if let existingManager = self.manager {
             existingManager.config = config
@@ -43,7 +72,6 @@ final class TerminalReconnectionController {
             manager = ReconnectionManager(config: config)
             self.manager = manager
         }
-        let configuredSessionID = ObjectIdentifier(session as AnyObject)
 
         manager.onReconnectAttempt = { [weak self] in
             self?.host?.terminalSessionWillChange()
@@ -61,20 +89,12 @@ final class TerminalReconnectionController {
         manager.onReconnected = { [weak self] in
             self?.handleSuccess()
         }
+        return manager
+    }
 
-        session.onDisconnect = { [weak self] reason in
-            guard let self else { return }
-            guard let current = currentSession(),
-                  ObjectIdentifier(current as AnyObject) == configuredSessionID else {
-                Ghostty.logger.info("Ignoring disconnect from stale session: \(reason.description)")
-                return
-            }
-            Ghostty.logger.info("Session disconnected: \(reason.description)")
-            self.host?.terminalSessionWillChange()
-            self.manager?.handleDisconnect(reason: reason)
-        }
-
-        Ghostty.logger.info("Reconnection manager configured for session")
+    /// Projected panes depend on this one's connection.
+    private var isGateway: Bool {
+        host?.terminalHasTmuxController == true || host?.terminalCarriesRex == true
     }
 
     func handleConnected() {
@@ -86,6 +106,7 @@ final class TerminalReconnectionController {
     }
 
     func manualReconnect() {
+        if manager == nil { makeManualManager?() }
         manager?.manualReconnect()
     }
 
@@ -110,7 +131,12 @@ final class TerminalReconnectionController {
     }
 
     func resumeUI() {
-        manager?.resume()
+        // Projected panes have no overlay asking to reconnect, so ask for them.
+        if isGateway, manager?.config.enabled == true, case .manualReconnectRequired = manager?.state {
+            manager?.manualReconnect(immediate: true)
+        } else {
+            manager?.resume()
+        }
     }
 
     func resetUI() {
@@ -124,10 +150,19 @@ final class TerminalReconnectionController {
             case .disconnected, .waitingToReconnect, .reconnecting, .connected, .idle:
                 host.terminalIsLiveDisconnectionOverlay = false
                 host.terminalRestorationState = .none
-                host.terminalNotifyRestorationStateChanged()
             case .manualReconnectRequired, .failed:
                 break
             }
+        }
+
+        // The gateway tab is usually hidden, so its panes show a pill instead.
+        if isGateway { host.terminalGatewayReconnectionChanged(state) }
+        if host.terminalHasTmuxController {
+            if case .failed(let reason) = state {
+                host.terminalIsLiveDisconnectionOverlay = true
+                host.terminalRestorationState = .failed(reason)
+            }
+            return
         }
 
         switch state {
@@ -135,7 +170,7 @@ final class TerminalReconnectionController {
             disconnectStartTime = Date()
             stopCountdown()
 
-            let message = "Connection lost: \(reason.description)"
+            let message = "Connection lost: \(SSHBanner.terminalSafe(reason.description))"
             reconnectionSpinnerAnimator = InlineSpinnerAnimator()
             reconnectionSpinnerAnimator?.start(
                 message: message,
@@ -245,8 +280,10 @@ final class TerminalReconnectionController {
         }
     }
 
-    private func playFailureAnimation(reason: String) {
+    private func playFailureAnimation(reason rawReason: String) {
         guard let host else { return }
+        // The reason can carry server text (e.g. a jump host's channel-open refusal).
+        let reason = SSHBanner.terminalSafe(rawReason)
         let spinnerCleanup = reconnectionSpinnerAnimator?.getCleanupSequence() ?? ""
         reconnectionSpinnerAnimator?.stop()
         reconnectionSpinnerAnimator = nil
@@ -284,7 +321,6 @@ final class TerminalReconnectionController {
                 host.terminalWriteToGhostty("\r\n" + dimColor + centeredError + reset + "\r\n\r\n")
                 host.terminalIsLiveDisconnectionOverlay = true
                 host.terminalRestorationState = .failed(reason)
-                host.terminalNotifyRestorationStateChanged()
             }
         )
     }
@@ -294,7 +330,6 @@ final class TerminalReconnectionController {
         if host.terminalIsLiveDisconnectionOverlay {
             host.terminalIsLiveDisconnectionOverlay = false
             host.terminalRestorationState = .none
-            host.terminalNotifyRestorationStateChanged()
         }
 
         stopCountdown()
@@ -324,6 +359,5 @@ final class TerminalReconnectionController {
         host.terminalWriteToGhostty(cleanup)
         host.terminalIsLiveDisconnectionOverlay = true
         host.terminalRestorationState = .failed("Auto-reconnect failed after maximum attempts.")
-        host.terminalNotifyRestorationStateChanged()
     }
 }

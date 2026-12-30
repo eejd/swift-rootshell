@@ -21,7 +21,7 @@ struct CaptureSessionsView: View {
     var body: some View {
         List {
             if store.sessions.isEmpty {
-                Text(String(localized: "No capture sessions yet.", comment: "HTTP capture sessions empty")).foregroundStyle(.secondary)
+                Text(String(localized: "No capture sessions yet.", comment: "HTTP capture sessions empty")).themedDetail()
                     .themedRow()
             }
             ForEach(store.sessions) { meta in
@@ -32,7 +32,7 @@ struct CaptureSessionsView: View {
                     row(meta)
                 }
                 .buttonStyle(.plain)
-                .contextMenu { actions(meta) }
+                .contextMenuWithIcons { actions(meta) }
                 .swipeActions {
                     if !meta.isRecording {
                         Button(role: .destructive) {
@@ -48,10 +48,10 @@ struct CaptureSessionsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(String(localized: "Done", comment: "Done button")) { dismiss() }
+                PanelBarButton.close(title: String(localized: "Done", comment: "Done button")) { dismiss() }
             }
             ToolbarItem(placement: .primaryAction) {
-                Menu {
+                MenuWithIcons {
                     Button(role: .destructive) { confirmDeleteAll = true } label: {
                         Label(String(localized: "Delete All Sessions", comment: "HTTP capture action"), systemImage: "trash")
                     }
@@ -80,10 +80,10 @@ struct CaptureSessionsView: View {
     private func row(_ meta: CaptureSessionMeta) -> some View {
         HStack(spacing: 10) {
             Image(systemName: meta.isRecording ? "record.circle.fill" : "doc.text.magnifyingglass")
-                .foregroundStyle(meta.isRecording ? .red : .secondary)
+                .themedForeground(meta.isRecording ? .red : .secondary)
             VStack(alignment: .leading, spacing: 2) {
                 Text(meta.name).font(.body.weight(model.sessionID == meta.id ? .semibold : .regular))
-                Text(details(meta)).font(.caption).foregroundStyle(.secondary)
+                Text(details(meta)).font(.caption).themedDetail()
             }
             Spacer()
         }

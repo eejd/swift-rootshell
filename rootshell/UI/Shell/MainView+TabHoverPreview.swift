@@ -31,7 +31,7 @@ extension MainView {
         // The floating sidebar counts as a sheet, except to its own rows,
         // which are a preview surface; a top-bar card still yields to it.
         previews.canPresent = { source in
-            let sheetBlocks = source == .sidebar ? isSheetPresentedBesidesFloatingTabSidebar : isAnySheetPresented
+            let sheetBlocks = source != .topBar ? isSheetPresentedBesidesFloatingTabSidebar : isAnySheetPresented
             return !tabExpose.isActive && !sheetBlocks && appTabSwipeState == nil
                 && tabsModel.draggingTabID == nil && tabsModel.fullScreenPaneID == nil
         }
@@ -39,6 +39,10 @@ extension MainView {
             SettingsStore.shared.value(Settings.Tabs.barAnimationsDisabled) || UIAccessibility.isReduceMotionEnabled
         }
         previews.style = { tabHoverPreviewStyle() }
+        previews.tabBarEdge = {
+            SettingsStore.shared.value(Settings.Tabs.barPosition) == .bottom ? .above : .below
+        }
+        previews.unobscuredMaxY = { window in keyboardTop(in: window) }
         previews.captionProvider = { tab in AnyView(tabHoverPreviewCaption(for: tab)) }
         // Same contract as the exposé: wake the mirrored tab's renderer, and
         // let the reconcile (which treats the previewed tab as visible) put
@@ -77,6 +81,10 @@ extension MainView {
         // Keep the window's transparency in the mirrored picture.
         style.backgroundOpacity = transparencyManager.backgroundOpacity
         #endif
+        if effectManager.isTextAboveEffectActive {
+            style.glyphOnlyMirrors = true
+            style.tabBackgroundColors = glyphOnlyMirrorBackgrounds()
+        }
         style.isLight = theme.isLight
         if let accent = sheetAccentColor {
             style.accentColor = UIColor(accent)
@@ -98,7 +106,8 @@ extension MainView {
             shortcutFont: .system(size: 11, weight: .medium),
             textColor: .primary,
             showsBadges: true,
-            showsAttentionDot: SettingsStore.shared.get(Settings.CodingAgents.attentionBadges)
+            showsAttentionDot: SettingsStore.shared.get(Settings.CodingAgents.attentionBadges),
+            logoSize: 12
         )
     }
 }

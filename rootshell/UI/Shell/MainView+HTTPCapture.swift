@@ -99,6 +99,8 @@ extension MainView {
         showOpenInFolderOverlay = false
         showIPLookup = false
         yieldSlotToHTTPCapture(httpCapturePresentation)
+        yieldAgentInboxSlot(to: httpCapturePresentation)
+        yieldGitDiffSlot(to: httpCapturePresentation)
 
         if isPhone {
             resignFirstResponderForSheetPresentation()
@@ -134,6 +136,8 @@ extension MainView {
     func switchHTTPCapturePresentation(_ presentation: PanelPresentation) {
         guard presentation != httpCapturePresentation else { return }
         yieldSlotToHTTPCapture(presentation)
+        yieldAgentInboxSlot(to: presentation)
+        yieldGitDiffSlot(to: presentation)
         httpCapturePresentation = presentation
         SettingsStore.shared.set(Settings.HTTPCapture.presentation, presentation)
         setOverlayOwnsKeyboardForAllTerminals(isAnySheetPresented || httpCaptureOwnsKeyboard || fileManagerOwnsKeyboard)
@@ -154,6 +158,13 @@ extension MainView {
         closeHTTPCapture()
     }
 
+    /// The window's side rail carries the open panel's actions (Duo's inner display).
+    /// The file manager and git diff have the rail first.
+    var httpCaptureActionsInRail: Bool {
+        showsDuoSideRail && !fileManagerActionsInRail && !gitDiffActionsInRail
+            && (httpCaptureShowsSidebar || httpCaptureShowsOverlay)
+    }
+
     // MARK: - Views
 
     @ViewBuilder
@@ -165,6 +176,7 @@ extension MainView {
                 isDragging: $httpCaptureSidebarIsDragging,
                 totalWidth: totalWidth,
                 theme: resolvedSheetTheme(),
+                actionsInRail: httpCaptureActionsInRail,
                 onClose: { closeHTTPCapture() },
                 onSwitchPresentation: { switchHTTPCapturePresentation($0) }
             )
@@ -173,15 +185,18 @@ extension MainView {
         }
     }
 
+    /// `fullSize` picks the full-size panel's layer or the floating one.
     @ViewBuilder
-    func httpCaptureOverlays() -> some View {
-        if httpCaptureShowsOverlay, let model = httpCaptureModel {
+    func httpCaptureOverlays(fullSize: Bool) -> some View {
+        if httpCaptureShowsOverlay, (httpCapturePresentation == .full) == fullSize, let model = httpCaptureModel {
             HTTPCaptureHUD(
                 model: model,
-                fills: httpCapturePresentation == .full,
+                fills: fullSize,
                 theme: resolvedSheetTheme(),
                 onClose: { closeHTTPCapture() },
-                onSwitchPresentation: { switchHTTPCapturePresentation($0) }
+                onSwitchPresentation: { switchHTTPCapturePresentation($0) },
+                integratedTabJoin: integratedTabsJoinCards && showsHorizontalTabs ? integratedTabJoin : nil,
+                actionsInRail: httpCaptureActionsInRail
             )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             // A fresh host per presentation; the HUD host sets up dragging and resizing once.

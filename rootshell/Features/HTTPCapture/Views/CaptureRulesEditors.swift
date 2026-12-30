@@ -39,12 +39,12 @@ struct HostRulesEditor: View {
 
             Section(String(localized: "Rules", comment: "HTTP capture host rules section")) {
                 if rules.isEmpty {
-                    Text(String(localized: "No rules: HTTPS is never decrypted.", comment: "HTTP capture host rules empty")).foregroundStyle(.secondary)
+                    Text(String(localized: "No rules: HTTPS is never decrypted.", comment: "HTTP capture host rules empty")).themedDetail()
                 }
                 ForEach(Array(rules.enumerated()), id: \.offset) { _, rule in
                     HStack {
                         Image(systemName: rule.hasPrefix("-") ? "minus.circle" : "lock.open")
-                            .foregroundStyle(rule.hasPrefix("-") ? .orange : .green)
+                            .themedForeground(rule.hasPrefix("-") ? .orange : .green)
                         Text(rule).font(.body.monospaced())
                     }
                 }
@@ -64,7 +64,7 @@ struct HostRulesEditor: View {
                           ? String(localized: "Decrypted (rule \(match.rule ?? ""))", comment: "HTTP capture host rule test result")
                           : String(localized: "Not decrypted\(match.rule.map { " (rule \($0))" } ?? "")", comment: "HTTP capture host rule test result"),
                           systemImage: match.decrypt ? "lock.open" : "lock")
-                        .foregroundStyle(match.decrypt ? .green : .secondary)
+                        .themedForeground(match.decrypt ? .green : .secondary)
                 }
             } header: {
                 Text("Test")
@@ -109,47 +109,6 @@ struct HostRulesEditor: View {
     }
 }
 
-/// Swift mirror of vpntunnel/hostmatch.go, used only for the editor's tester.
-struct HostRuleMatcher {
-    let rules: [String]
-
-    func match(host: String, port: Int = 443) -> (decrypt: Bool, rule: String?) {
-        let host = host.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". "))
-        for raw in rules {
-            var s = raw.lowercased().trimmingCharacters(in: .whitespaces)
-            guard !s.isEmpty, !s.hasPrefix("#") else { continue }
-            let exclude = s.hasPrefix("-")
-            if exclude { s.removeFirst() }
-            var rulePort = -1
-            if s.filter({ $0 == ":" }).count == 1, let i = s.lastIndex(of: ":"), let p = Int(s[s.index(after: i)...]) {
-                rulePort = p
-                s = String(s[..<i])
-            }
-            let portOK = rulePort == -1 ? port == 443 : (rulePort == 0 || rulePort == port)
-            if portOK && Self.glob(s, host) { return (!exclude, raw) }
-        }
-        return (false, nil)
-    }
-
-    static func glob(_ pattern: String, _ s: String) -> Bool {
-        let p = Array(pattern), t = Array(s)
-        var pi = 0, ti = 0, star = -1, mark = 0
-        while ti < t.count {
-            if pi < p.count, p[pi] == "?" || p[pi] == t[ti] {
-                pi += 1; ti += 1
-            } else if pi < p.count, p[pi] == "*" {
-                star = pi; mark = ti; pi += 1
-            } else if star >= 0 {
-                pi = star + 1; mark += 1; ti = mark
-            } else {
-                return false
-            }
-        }
-        while pi < p.count, p[pi] == "*" { pi += 1 }
-        return pi == p.count
-    }
-}
-
 // MARK: - Rewrite rules
 
 struct RewriteRulesList: View {
@@ -162,13 +121,13 @@ struct RewriteRulesList: View {
             Section {
                 if rules.isEmpty {
                     Text(String(localized: "No rewrite rules. Add one here or from a request's menu.", comment: "HTTP capture rewrite rules empty"))
-                        .foregroundStyle(.secondary)
+                        .themedDetail()
                 }
                 ForEach($rules) { $rule in
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(rule.name.isEmpty ? rule.match : rule.name)
-                            Text(RewriteRuleEditor.summary(rule)).font(.caption).foregroundStyle(.secondary)
+                            Text(RewriteRuleEditor.summary(rule)).font(.caption).themedDetail()
                         }
                         Spacer()
                         Toggle("", isOn: $rule.enabled).labelsHidden()
@@ -264,7 +223,7 @@ struct RewriteRuleEditor: View {
             .themedRow()
 
             if let problem = validation {
-                Section { Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                Section { Label(problem, systemImage: "exclamationmark.triangle").themedForeground(.orange) }
                     .themedRow()
             }
 
@@ -279,10 +238,10 @@ struct RewriteRuleEditor: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) {
-                Button(String(localized: "Cancel", comment: "Cancel button")) { dismiss() }
+                PanelBarButton.close(title: String(localized: "Cancel", comment: "Cancel button")) { dismiss() }
             }
             ToolbarItem(placement: .confirmationAction) {
-                Button(String(localized: "Save", comment: "Save button")) {
+                PanelBarButton.confirm(title: String(localized: "Save", comment: "Save button")) {
                     onSave(rule)
                     dismiss()
                 }

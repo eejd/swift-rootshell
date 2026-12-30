@@ -19,7 +19,7 @@ extension MainView {
         guard let rawValue = notification.userInfo?[VNCReservedKeyboardShortcut.notificationUserInfoKey] as? String,
               let shortcut = VNCReservedKeyboardShortcut(rawValue: rawValue),
               terminals.indices.contains(selectedTabIndex),
-              let pane = terminals[selectedTabIndex].focusedPane as? VNCPaneView
+              let pane = terminals[selectedTabIndex].focusedPane as? any RemoteScreenPane
         else { return false }
         return pane.routeReservedKeyboardShortcutToVNC(shortcut)
     }
@@ -29,54 +29,43 @@ extension MainView {
     /// stamping and `isLogicallyFocused` before the pane joins the view
     /// hierarchy (`containingTabID` is stamped by the insertion cores).
     /// Window-state restore reuses it (stable `uuid`, `logicallyFocused:
-    /// false` — the restore path focuses only the selected tab's saved pane)
-    /// so host-key wiring stays in one place.
+    /// false` — the restore path focuses only the selected tab's saved pane).
     func makeVNCPane(
         config: VNCConnectionConfig,
         sourceProfileID: UUID?,
-        password: String?,
+        passwordHandoff: RemoteScreenPasswordHandoff? = nil,
         uuid: UUID = UUID(),
         logicallyFocused: Bool = true
     ) -> VNCPaneView {
         let pane = VNCPaneView(config: config, windowId: windowId, uuid: uuid)
         pane.sourceProfileID = sourceProfileID
-        pane.pendingPassword = password
+        pane.passwordHandoff = passwordHandoff
         pane.setWindowActive(isWindowFocused)
         pane.isLogicallyFocused = logicallyFocused
 
-        // Jump-tunnel host-key prompts ride the same per-window alert
-        // mechanism as SSH tabs. Captures the alert controller, not the
-        // view, so the closure survives MainView body re-evaluation.
-        let alerts = self.alerts
-        let sessionLabel = config.displayName
-        pane.onHostKeyValidation = { @Sendable request in
-            await alerts.handleHostKeyValidation(request: request, sessionLabel: sessionLabel)
-        }
-        pane.onCertificateValidation = { @Sendable request in
-            await alerts.handleVNCCertificateValidation(
-                request: request,
-                sessionLabel: sessionLabel)
-        }
         return pane
     }
 
-    /// Open a Screen Sharing session in a new tab. `password` is a one-shot
-    /// handoff from a profile password prompt (not saved to the Keychain).
-    func createVNCTab(with config: VNCConnectionConfig, sourceProfileID: UUID? = nil, password: String? = nil) {
-        let pane = makeVNCPane(config: config, sourceProfileID: sourceProfileID, password: password)
+    /// Open a Screen Sharing session in a new tab.
+    func createVNCTab(
+        with config: VNCConnectionConfig,
+        sourceProfileID: UUID? = nil,
+        passwordHandoff: RemoteScreenPasswordHandoff? = nil
+    ) {
+        let pane = makeVNCPane(config: config, sourceProfileID: sourceProfileID, passwordHandoff: passwordHandoff)
         insertPaneAsTab(pane, title: config.displayName, profileThemeSourceID: sourceProfileID)
     }
 
-    /// Open a Screen Sharing session as a split of the focused pane in the
+    /// Open a Screen Sharing session in a tiled or floating pane in the
     /// selected tab, falling back to a new tab when there is none.
-    func createVNCSplit(
+    func createVNCConnectionPane(
         with config: VNCConnectionConfig,
-        direction: SplitTree<SplitPaneView>.NewDirection,
+        placement: ConnectionPanePlacement,
         sourceProfileID: UUID? = nil,
-        password: String? = nil
+        passwordHandoff: RemoteScreenPasswordHandoff? = nil
     ) {
         guard terminals.indices.contains(selectedTabIndex) else {
-            createVNCTab(with: config, sourceProfileID: sourceProfileID, password: password)
+            createVNCTab(with: config, sourceProfileID: sourceProfileID, passwordHandoff: passwordHandoff)
             return
         }
 
@@ -88,16 +77,16 @@ extension MainView {
         }
 
         guard let targetPane = focusedPane else {
-            createVNCTab(with: config, sourceProfileID: sourceProfileID, password: password)
+            createVNCTab(with: config, sourceProfileID: sourceProfileID, passwordHandoff: passwordHandoff)
             return
         }
 
-        let pane = makeVNCPane(config: config, sourceProfileID: sourceProfileID, password: password)
-        insertPaneAsSplit(
+        let pane = makeVNCPane(config: config, sourceProfileID: sourceProfileID, passwordHandoff: passwordHandoff)
+        insertConnectionPane(
             pane,
             at: targetPane,
             inTab: selectedTabIndex,
-            direction: direction,
+            placement: placement,
             logLabel: "VNC",
             profileThemeSourceID: sourceProfileID
         )
@@ -110,7 +99,7 @@ extension MainView {
 
     /// HUD "Enter/Exit Full Screen" (via `.vncToggleFullScreen`): route to
     /// the per-window PaneFullScreenController.
-    func toggleVNCFullScreen(for pane: VNCPaneView) {
+    func toggleVNCFullScreen(for pane: any RemoteScreenPane) {
         if pane.isDetachedForFullScreen {
             paneFullScreen.exit(animated: true)
             return
@@ -121,11 +110,11 @@ extension MainView {
 
     /// Honor a profile's enter-on-connect preference without pulling a pane
     /// from a background tab over whatever the user is currently viewing.
-    func automaticallyEnterVNCFullScreen(for pane: VNCPaneView) {
+    func automaticallyEnterVNCFullScreen(for pane: any RemoteScreenPane) {
         enterVNCFullScreen(for: pane, requiresSelectedTab: true)
     }
 
-    private func enterVNCFullScreen(for pane: VNCPaneView, requiresSelectedTab: Bool) {
+    private func enterVNCFullScreen(for pane: any RemoteScreenPane, requiresSelectedTab: Bool) {
         guard !pane.isDetachedForFullScreen, !paneFullScreen.isActive else { return }
         guard let index = tabsModel.tabs.firstIndex(where: { tab in
             tab.splitTree.contains(where: { $0 === pane })
@@ -136,7 +125,7 @@ extension MainView {
                   tabsModel.tabs[index].focusedPane === pane else { return }
         }
 
-        paneFullScreen.enter(pane, tabsModel: tabsModel) { [self] exitedPane in
+        paneFullScreen.enter(pane, tabsModel: tabsModel, presentation: externalDisplay) { [self] exitedPane in
             // Restore focus through the standard path when the pane is
             // still hosted by the selected tab (teardown exits clear this
             // closure and never reach here). A tab-switch exit runs after
@@ -178,64 +167,95 @@ extension MainView {
     }
 }
 
-// MARK: - Host-Key Prompts for Non-Terminal Panes
+// MARK: - Certificate Prompts for Remote Screen Panes
 
 extension MainAlertController {
 
     func handleVNCCertificateValidation(
         request: VNCConfiguration.CertificateValidationRequest,
-        sessionLabel: String
+        sessionLabel: String,
+        owner: UUID
     ) async -> VNCConfiguration.CertificateValidationResult {
-        guard let leafCertificate = request.certificateChainDER.first else {
+        guard admitsPrompt(from: owner),
+              let leafCertificate = request.certificateChainDER.first else {
             return .reject
         }
         let fingerprint = VNCCertificateTrustStore.fingerprint(leafCertificate)
         let endpoint = VNCCertificateTrustStore.endpointKey(
             host: request.host,
             port: request.port)
-        if VNCCertificateTrustStore.savedFingerprint(for: endpoint) == fingerprint {
+        let saved = VNCCertificateTrustStore.savedFingerprint(for: endpoint)
+        if saved == fingerprint {
             return .acceptOnce
         }
 
         return await withCheckedContinuation { continuation in
-            vncCertificateValidationData = VNCCertificateValidationData(
+            vncCertificateQueue.append(VNCCertificateValidationRequest(
+                owner: owner,
                 endpoint: endpoint,
                 fingerprint: fingerprint,
                 sessionLabel: sessionLabel,
-                isChanged: VNCCertificateTrustStore.savedFingerprint(for: endpoint) != nil)
-            vncCertificateValidationContinuation = continuation
-            showVNCCertificateAlert = true
+                previouslyTrusted: saved,
+                continuation: continuation))
             enqueue(.vncCertificate)
         }
     }
+}
 
-    /// Host-key validation for connections without a terminal view
-    /// (Screen Sharing jump tunnels). Mirrors
-    /// `handleHostKeyValidation(request:terminalView:)` with a
-    /// caller-supplied session label, reusing the same alert flags,
-    /// continuation slot, and queue mechanics.
-    func handleHostKeyValidation(
-        request: HostKeyValidationRequest,
-        sessionLabel: String
-    ) async -> HostKeyValidationResult {
-        await withCheckedContinuation { continuation in
-            let alertContext = "(\(sessionLabel))"
+// MARK: - Pre-Disconnect Actions
 
-            validationData = MainView.ValidationData(
-                alertTitle: request.isKeyChanged
-                    ? "⚠️ WARNING: Host Key Changed \(alertContext)"
-                    : "New SSH Host \(alertContext)",
-                message: request.message,
-                isKeyChanged: request.isKeyChanged
-            )
+extension MainView {
 
-            hostKeyValidationContinuation = continuation
+    /// Run each remote-screen pane's pre-disconnect action in turn, then
+    /// `close`. Synchronous when no pane has one. A pane the user chooses to
+    /// keep connected ends the chain, so `close` never runs.
+    func runPreDisconnectActions(
+        for panes: [SplitPaneView],
+        then close: @escaping @MainActor () -> Void
+    ) {
+        let screenPanes = panes.compactMap { $0 as? any RemoteScreenPane }
+        guard let pane = screenPanes.first else {
+            close()
+            return
+        }
+        let rest = Array(screenPanes.dropFirst())
+        pane.runPreDisconnectAction { [self] in
+            runPreDisconnectActions(for: rest, then: close)
+        }
+    }
 
-            if request.isKeyChanged {
-                showKeyChangedAlert = true
-            } else {
-                showNewHostAlert = true
+    /// User-initiated pane close, after the pane's pre-disconnect action.
+    func closeSplitAfterPreDisconnect(_ pane: SplitPaneView) {
+        runPreDisconnectActions(for: [pane]) { [self] in
+            // closeSplit falls back to the focused pane for a missing target.
+            guard terminals.contains(where: { tab in
+                tab.splitTree.contains(where: { $0 === pane })
+            }) else { return }
+            closeSplit(targeting: pane)
+        }
+    }
+
+    /// User-initiated tab close, after its panes' pre-disconnect actions.
+    func closeTabAfterPreDisconnect(id tabID: UUID, dismissSwitcherWhenEmpty: Bool = false) {
+        guard let tab = terminals.first(where: { $0.id == tabID }) else { return }
+        runPreDisconnectActions(for: tab.splitTree.map { $0 }) { [self] in
+            guard let index = terminals.firstIndex(where: { $0.id == tabID }) else { return }
+            closeTab(at: index)
+            if dismissSwitcherWhenEmpty, terminals.isEmpty {
+                // Last tab closed: get out of the way before the
+                // connection sidebar takes over.
+                showingTabSwitcher = false
             }
         }
+    }
+
+    /// A failed pre-disconnect action asks the user what to do inside its
+    /// pane, so bring that pane forward.
+    func revealPaneForPreDisconnectFailure(_ pane: SplitPaneView) {
+        guard let tab = terminals.first(where: { tab in
+            tab.splitTree.contains(where: { $0 === pane })
+        }) else { return }
+        // Also clears a sibling's zoom or full-screen takeover.
+        navigateToTerminal(tabID: tab.id, surfaceID: pane.uuid)
     }
 }

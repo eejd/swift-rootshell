@@ -48,17 +48,35 @@ final class KeySequenceTracker: ObservableObject {
     /// install from a different view can't redirect an already-armed fallback.
     var onTimeoutDirectAction: ((Keybind) -> Void)?
 
+    /// Fires when a pending prefix times out, with or without a direct
+    /// action, passing the view that armed it and that arming's
+    /// `pendingGeneration`. Captured at arm-time too.
+    var onPrefixExpired: ((AnyObject?, UInt64) -> Void)?
+
     /// Identifies the view/caller that armed the current pending prefix. When a
     /// different owner dispatches a key — or when the owner deallocated without
     /// calling `resetIfOwnedBy` and this weak ref nil'd — the prior state is
     /// dropped so one terminal's Ctrl+A can't arm the next view.
     private weak var pendingOwner: AnyObject?
 
+    // Only the active prefix may borrow a native Edit shortcut. Publish
+    // after updating the owner so menu and responder queries agree.
+    let editCompletionsDidChange = PassthroughSubject<Void, Never>()
+    private var pendingEdits = Set<KeyTrigger>() {
+        didSet {
+            if pendingEdits != oldValue { editCompletionsDidChange.send() }
+        }
+    }
+
+    func editCompletions(for owner: AnyObject) -> Set<KeyTrigger> {
+        pendingOwner === owner ? pendingEdits : []
+    }
+
     /// Monotonic counter that timer tasks capture at arm-time. Checked inside
     /// the MainActor hop so a stale timer whose sleep completed just before
     /// `reset()` fired can't wipe a freshly-armed prefix and fire the previous
     /// prefix's fallback in its place.
-    private var pendingGeneration: UInt64 = 0
+    private(set) var pendingGeneration: UInt64 = 0
 
     /// Timeout for waiting for second key (1 second)
     private let timeout: TimeInterval = 1.0
@@ -150,6 +168,12 @@ final class KeySequenceTracker: ObservableObject {
             // consume() calls from a different view trigger the cross-view
             // reset and so resetIfOwnedBy can clean up on focus loss.
             pendingOwner = owner
+            pendingEdits = Set(possibleBindings.compactMap { binding in
+                guard let second = binding.sequence.second,
+                      let direct = keybindManager.action(for: second),
+                      direct == .paste_from_clipboard || direct == .copy_to_clipboard || direct == .select_all else { return nil }
+                return second
+            })
             return (true, nil)
         case .passthrough:
             // Can happen when an invalid second key falls through processFirstKey
@@ -237,6 +261,7 @@ final class KeySequenceTracker: ObservableObject {
         // prefix's direct action in its place.
         let capturedFallback = directKeybind
         let capturedCallback = onTimeoutDirectAction
+        let capturedExpiry = onPrefixExpired
         let timeoutInterval = timeout
 
         timeoutTask = Task { [weak self] in
@@ -252,10 +277,12 @@ final class KeySequenceTracker: ObservableObject {
                 guard self.pendingGeneration == generation else { return }
                 guard self.isAwaitingSecondKey else { return }
                 Self.logger.info("Sequence timeout, resetting")
+                let owner = self.pendingOwner
                 self.reset()
                 if let capturedFallback {
                     capturedCallback?(capturedFallback)
                 }
+                capturedExpiry?(owner, generation)
             }
         }
     }
@@ -276,6 +303,7 @@ final class KeySequenceTracker: ObservableObject {
         isAwaitingSecondKey = false
         possibleBindings = []
         pendingOwner = nil
+        pendingEdits = []
     }
 
     /// Get display string for current pending state (for UI indicator)

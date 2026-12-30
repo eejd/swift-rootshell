@@ -15,153 +15,86 @@ struct YubiKeyPINPromptView: View {
     let onSubmit: (String) -> Void
     let onCancel: () -> Void
 
-    @State private var pin = ""
-    @FocusState private var isPINFieldFocused: Bool
-
-    // PIV PINs are 6-8 bytes; submitting a longer value fails on the key
-    private var isValidPIN: Bool {
-        pin.count >= 6 && pin.count <= 8 && pin.utf8.count <= 8
-    }
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
 
     var body: some View {
-        NavigationStack {
-            ScrollView {
-                VStack(spacing: 24) {
-                    // Header
-                    VStack(spacing: 12) {
-                        Image(systemName: "key.viewfinder")
-                            .font(.system(size: 56))
-                            .foregroundStyle(.orange)
-
-                        Text("YubiKey PIN Required")
-                            .font(.title2)
-                            .fontWeight(.semibold)
-
-                        Text("Enter your PIN to use '\(request.keyName)'")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .padding(.top, 20)
-
-                    // PIN field
-                    VStack(spacing: 8) {
-                        SecureField("PIN", text: $pin)
-                            .textContentType(.password)
-                            .keyboardType(.numberPad)
-                            .focused($isPINFieldFocused)
-                            .font(.title3)
-                            .padding()
-                            .background(Color(uiColor: .secondarySystemBackground))
-                            .onSubmit {
-                                guard isValidPIN else { return }
-                                onSubmit(pin)
-                            }
-                            .cornerRadius(12)
-
-                        if !pin.isEmpty && !isValidPIN {
-                            HStack(spacing: 6) {
-                                Image(systemName: "exclamationmark.circle")
-                                    .foregroundStyle(.orange)
-                                Text("PIN must be 6-8 digits")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                            .padding(.top, 4)
-                        }
-
-                        // Attempts remaining warning
-                        if let attempts = request.attemptsRemaining {
-                            HStack(spacing: 6) {
-                                Image(systemName: attemptsWarningIcon(attempts))
-                                    .foregroundStyle(attemptsWarningColor(attempts))
-                                Text(attemptsWarningText(attempts))
-                                    .font(.caption)
-                                    .foregroundStyle(attemptsWarningColor(attempts))
-                            }
-                            .padding(.top, 4)
-                        }
-                    }
-                    .padding(.horizontal)
-
-                    // Buttons
-                    VStack(spacing: 12) {
-                        Button {
-                            onSubmit(pin)
-                        } label: {
-                            Text("Unlock")
-                                .font(.headline)
-                                .frame(maxWidth: .infinity)
-                                .padding()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(!isValidPIN)
-
-                        Button {
-                            onCancel()
-                        } label: {
-                            Text("Cancel")
-                                .frame(maxWidth: .infinity)
-                                .padding()
-                        }
-                        .buttonStyle(.bordered)
-                        .tint(.secondary)
-                    }
-                    .padding(.horizontal)
-                    .padding(.bottom, 20)
-                }
-                .frame(maxWidth: .infinity)
-            }
-            #if !os(visionOS)
-            .scrollDismissesKeyboard(.interactively)
-            #endif
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button {
-                        onCancel()
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-            }
-            .onAppear {
-                isPINFieldFocused = true
-            }
+        ScrollView {
+            SecurityKeyPINEntry(
+                purpose: .piv(request),
+                onSubmit: onSubmit,
+                onCancel: onCancel
+            )
+            .padding(24)
+            .frame(idealWidth: 360, maxWidth: 360)
+            .frame(maxWidth: .infinity)
         }
-        .frame(minWidth: 340, minHeight: 500)
-        .presentationDetents([.height(520), .large])
+        .scrollBounceBehavior(.basedOnSize)
+        #if !os(visionOS)
+        .scrollDismissesKeyboard(.interactively)
+        #endif
+        .background { sheetThemeColors?.background.ignoresSafeArea() }
+        .presentationSizing(.fitted)
         .interactiveDismissDisabled()
     }
+}
 
-    private func attemptsWarningIcon(_ attempts: Int) -> String {
-        if attempts <= 1 {
-            return "exclamationmark.triangle.fill"
-        } else if attempts <= 3 {
-            return "exclamationmark.circle.fill"
-        } else {
-            return "info.circle.fill"
-        }
+/// Management and GPG export can already be inside a modal, above MainView.
+/// Read the hosting scene locally because side panels use a separate SwiftUI root.
+struct YubiKeyPINSubSheet: ViewModifier {
+    @Environment(\.sheetThemeColors) private var sheetThemeColors
+    @State private var subSheetID = UUID()
+    @State private var isPresented = false
+    private let manager = YubiKeyConnectionManager.shared
+
+    func body(content: Content) -> some View {
+        let request = manager.pendingPINRequest(forSubSheet: subSheetID)
+        content
+            .background(SceneReader(id: subSheetID))
+            .onChange(of: request) { _, request in isPresented = request != nil }
+            .sheet(isPresented: $isPresented) {
+                if let request {
+                    YubiKeyPINPromptView(request: request) { pin in
+                        manager.completePINRequest(id: request.id, with: pin)
+                    } onCancel: {
+                        manager.completePINRequest(id: request.id, with: nil)
+                    }
+                    .id(request.id)
+                    .themedSubSheet(sheetThemeColors)
+                }
+            }
     }
 
-    private func attemptsWarningColor(_ attempts: Int) -> Color {
-        if attempts <= 1 {
-            return .red
-        } else if attempts <= 3 {
-            return .orange
-        } else {
-            return .secondary
-        }
-    }
+    private struct SceneReader: UIViewRepresentable {
+        let id: UUID
 
-    private func attemptsWarningText(_ attempts: Int) -> String {
-        if attempts == 0 {
-            return "PIN is blocked. Use PUK to reset."
-        } else if attempts == 1 {
-            return "Last attempt! PIN will be blocked if incorrect."
-        } else {
-            return "\(attempts) attempts remaining"
+        func makeUIView(context: Context) -> ReaderView {
+            let view = ReaderView()
+            view.isUserInteractionEnabled = false
+            view.presenterID = id
+            return view
+        }
+
+        func updateUIView(_ uiView: ReaderView, context: Context) {}
+
+        static func dismantleUIView(_ view: ReaderView, coordinator: ()) {
+            guard let id = view.presenterID else { return }
+            view.presenterID = nil
+            let manager = YubiKeyConnectionManager.shared
+            manager.registerPINSubSheet(id, in: nil)
+            if let request = manager.pendingPINRequest(forSubSheet: id) {
+                Task { @MainActor in manager.completePINRequest(id: request.id, with: nil) }
+            }
+        }
+
+        final class ReaderView: UIView {
+            var presenterID: UUID?
+
+            override func didMoveToWindow() {
+                super.didMoveToWindow()
+                guard let presenterID else { return }
+                YubiKeyConnectionManager.shared.registerPINSubSheet(
+                    presenterID, in: window?.windowScene?.session.persistentIdentifier)
+            }
         }
     }
 }
@@ -169,7 +102,9 @@ struct YubiKeyPINPromptView: View {
 #Preview {
     YubiKeyPINPromptView(
         request: YubiKeyPINRequest(
-            keyName: "Authentication (9a)",
+            sceneSessionID: "preview",
+            serial: 12_345_678,
+            slot: .authentication,
             attemptsRemaining: 3
         ) { _ in },
         onSubmit: { _ in },

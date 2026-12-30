@@ -37,6 +37,9 @@ final class YubiKeyKeyDiscovery {
     /// Discover all PIV keys on the connected YubiKey
     func discoverPIVKeys(yubiKeySerial: UInt32) async throws -> [DiscoveredYubiKeyKey] {
         let session = try await connectionManager.getPIVSession()
+        let onFIPSKey = connectionManager.lastReadDevice?.requiresPIVPIN == true
+        let supportsMetadata = await session.supports(.metadata)
+        let supportsDeletion = await session.supports(.moveDelete)
         var discoveredKeys: [DiscoveredYubiKeyKey] = []
 
         // Check each PIV slot
@@ -51,7 +54,13 @@ final class YubiKeyKeyDiscovery {
                 let algorithm: YubiKeyAlgorithm
                 let sshPublicKeyData: Data
 
-                if let ed25519Algorithm = detectAlgorithmFromCertificate(certificate), ed25519Algorithm == .ed25519 {
+                if let hybrid = try PIVHybridKey.parse(certificate) {
+                    algorithm = hybrid.algorithm
+                    sshPublicKeyData = try hybrid.publicBlob()
+                } else if case .mlDSA(let mldsaKey)? = certificate.publicKey {
+                    algorithm = YubiKeyKeyConverter.algorithm(for: mldsaKey.parameterSet)
+                    sshPublicKeyData = YubiKeyKeyConverter.sshPublicKeyBlob(for: mldsaKey)
+                } else if let ed25519Algorithm = detectAlgorithmFromCertificate(certificate), ed25519Algorithm == .ed25519 {
                     // Ed25519: extract raw key from certificate DER
                     algorithm = .ed25519
                     let rawKey = try extractEd25519PublicKey(from: certificate)
@@ -65,14 +74,18 @@ final class YubiKeyKeyDiscovery {
 
                 let fingerprint = generateFingerprint(sshPublicKeyData)
 
-                let discovered = DiscoveredYubiKeyKey(
+                var discovered = DiscoveredYubiKeyKey(
                     yubiKeySerial: yubiKeySerial,
                     slot: slot,
                     algorithm: algorithm,
                     publicKeyData: sshPublicKeyData,
                     fingerprint: fingerprint,
-                    requiresPIN: slot.requiresPIN
+                    hardwareSPKI: PIVHybridStorage.certificateSPKI(certificate)
                 )
+
+                await discovered.verifySlot(
+                    supportsMetadata: supportsMetadata, supportsDeletion: supportsDeletion, onFIPSKey: onFIPSKey
+                ) { try await session.getMetadata(in: $0) }
                 discoveredKeys.append(discovered)
 
                 Self.logger.info("Found PIV key in slot \(slot.rawValue): \(algorithm.rawValue)")
@@ -96,12 +109,21 @@ final class YubiKeyKeyDiscovery {
         name: String,
         yubiKeySerial: UInt32
     ) throws -> SSHKey {
+        try discovered.validateForImport()
         let keyManager = SSHKeyManager.shared
 
         // Check for duplicate by fingerprint
         if let existing = keyManager.findKey(byFingerprint: discovered.fingerprint) {
             Self.logger.info("YubiKey key already imported as '\(existing.name)' - returning existing key")
-            return existing
+            if let slot = discovered.slot {
+                keyManager.updateYubiKeyPolicies(
+                    serial: yubiKeySerial,
+                    slot: slot,
+                    pinPolicy: discovered.pinPolicy,
+                    touchPolicy: discovered.touchPolicy
+                )
+            }
+            return keyManager.findKey(id: existing.id) ?? existing
         }
 
         let keyType: SSHKey.KeyType = .yubiKeyPIV
@@ -111,7 +133,9 @@ final class YubiKeyKeyDiscovery {
             pivSlot: discovered.slot,
             algorithm: discovered.algorithm,
             lastConnectionMethod: nil,
-            deviceName: nil
+            deviceName: nil,
+            pinPolicy: discovered.pinPolicy,
+            touchPolicy: discovered.touchPolicy
         )
 
         var sshKey = SSHKey(
@@ -272,6 +296,9 @@ final class YubiKeyKeyDiscovery {
         case .ed25519:
             writeSSHString(&buffer, "ssh-ed25519")
             writeSSHBuffer(&buffer, publicKeyData)
+
+        case .mldsa44, .mldsa65, .mldsa87, .hybrid87, .hybrid44, .nativeHybrid44:
+            throw YubiKeyError.keyConversionFailed("ML-DSA keys have no SecKey form")
         }
 
         return buffer

@@ -12,7 +12,8 @@ struct TerminalTouchKeyboardPalette: Equatable {
     let isLight: Bool
 
     init?(colors: ThemeManager.ThemeInfo.ThemeColors) {
-        guard let base = Color(hex: colors.background), let derived = ThemeUIColorDerivation.derive(from: colors) else { return nil }
+        guard let base = EffectiveSurface.resolve(backgroundHex: colors.background)?.terminal,
+              let derived = ThemeUIColorDerivation.derive(from: colors) else { return nil }
         let key = derived.sheetRowBackground
         let preferred = Color(hex: colors.foreground) ?? derived.tabText
         func rgb(_ color: Color) -> TerminalTouchKeyboardModel.RGB {
@@ -21,6 +22,9 @@ struct TerminalTouchKeyboardPalette: Equatable {
             return .init(red: Double(r), green: Double(g), blue: Double(b))
         }
         func readable(on surface: Color) -> Color {
+            if PaletteManager.shared.improveTextContrast {
+                return ThemeContrast.ink(preferred, on: surface)
+            }
             let ink = rgb(surface).readableInk(preferred: rgb(preferred))
             return Color(red: ink.red, green: ink.green, blue: ink.blue)
         }
@@ -49,6 +53,22 @@ enum TerminalTouchKeyboardAppearance {
     }
 }
 
+/// Apple draws capitals smaller and a weight heavier than lowercase, so
+/// Shift doesn't swell letters to the key edges.
+enum TerminalTouchLegend {
+    static func isCapital(_ text: String?) -> Bool { text.map { $0.count == 1 && $0 != $0.lowercased() } ?? false }
+    static func scale(_ text: String?) -> CGFloat { isCapital(text) ? 0.88 : 1 }
+    static func weight(_ weight: UIFont.Weight, for text: String?) -> UIFont.Weight {
+        guard isCapital(text) else { return weight }
+        switch weight {
+        case .regular: return .medium
+        case .medium: return .semibold
+        case .semibold: return .bold
+        default: return weight
+        }
+    }
+}
+
 /// Rendering contract shared by keyboard styles. Input and hit testing stay in
 /// TerminalTouchKeyboardView; each style owns its keycaps, previews, and drawers.
 class TerminalTouchKeycap: UIView {
@@ -61,15 +81,60 @@ class TerminalTouchKeycap: UIView {
     var activate: (() -> Void)?
     var pressed = false
     var selected = false
+    private let glyphTint: UIColor?
 
     init(_ key: TerminalTouchKeyboardModel.Key, small: Bool = false) {
         self.key = key
+        glyphTint = key.glyphColor.flatMap { UIColor(hex: $0) }
         super.init(frame: .zero)
     }
+
+    /// The legend color for a style's `ink`. A chosen toolbar glyph color
+    /// replaces it, except on a cap the style draws as selected.
+    func legendInk(_ ink: UIColor, selected: Bool, on surface: @autoclosure () -> UIColor?) -> UIColor {
+        guard !selected, let glyphTint else { return ink }
+        return KeyboardToolbarManager.glyphInk(glyphTint, on: surface(), traits: traitCollection)
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    var legendScale: CGFloat { TerminalTouchLegend.scale(label.text) }
+    func legendWeight(_ weight: UIFont.Weight) -> UIFont.Weight { TerminalTouchLegend.weight(weight, for: label.text) }
+    func setLegend(_ text: String) {
+        guard label.text != text else { return }
+        label.text = text
+        setNeedsLayout()
+    }
     func setSymbol(_ name: String?) {
         icon.image = name.flatMap { UIImage(systemName: $0) }
         label.isHidden = icon.image != nil
+    }
+
+    private var badge: UILabel?
+    /// The badge's distance from the plate's right and bottom edges.
+    var badgeInset: CGSize { CGSize(width: 8, height: 3) }
+
+    /// A small muted tag pinned to the plate's bottom-right corner, like the
+    /// language code on Space. Callers refresh it after `updateColor()`.
+    func setBadge(_ text: String?) {
+        guard let text else {
+            badge?.removeFromSuperview()
+            badge = nil
+            return
+        }
+        let badge = self.badge ?? {
+            let badge = UILabel()
+            badge.font = .systemFont(ofSize: 11, weight: .medium, width: .condensed)
+            badge.isAccessibilityElement = false
+            badge.autoresizingMask = [.flexibleLeftMargin, .flexibleTopMargin]
+            plate.addSubview(badge)
+            self.badge = badge
+            return badge
+        }()
+        badge.text = text
+        badge.textColor = label.textColor.withAlphaComponent(0.45)
+        badge.sizeToFit()
+        // Flexible left/top margins keep it in the corner as the plate resizes.
+        badge.frame.origin = CGPoint(x: plate.bounds.width - badge.frame.width - badgeInset.width,
+                                     y: plate.bounds.height - badge.frame.height - badgeInset.height)
     }
     func updateColor() {}
     func finishVisualTransition() {}
@@ -79,7 +144,18 @@ class TerminalTouchKeycap: UIView {
 class TerminalTouchKeyPreview: UIView {
     let label = UILabel()
     var palette: TerminalTouchKeyboardPalette?
-    var text: String? { get { label.text } set { label.text = newValue } }
+    /// The lowercase legend at the phone size; capitals derive from it as keycaps do.
+    var legend: (size: CGFloat, weight: UIFont.Weight) = (32, .regular)
+    func legendFont(size: CGFloat, weight: UIFont.Weight) -> UIFont { .systemFont(ofSize: size, weight: weight) }
+    var text: String? {
+        get { label.text }
+        set {
+            label.text = newValue
+            let grown = bounds.height / TerminalTouchKeyboardModel.phonePreviewSize.height
+            label.font = legendFont(size: legend.size * grown * TerminalTouchLegend.scale(newValue),
+                                    weight: TerminalTouchLegend.weight(legend.weight, for: newValue))
+        }
+    }
 }
 
 class TerminalTouchDrawerButton: TerminalTouchRepeatingButton {

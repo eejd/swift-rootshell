@@ -246,13 +246,20 @@ extension Ghostty {
             // terminal, so the CGS radius must be 0. The renderer still draws
             // the theme background at `opacity`; the glass shows through it.
             return (
-                opacity: transparencyManager.backgroundOpacity,
+                opacity: transparencyManager.terminalSurfaceOpacity,
                 blur: transparencyManager.usesGlass ? 0 : Int(transparencyManager.backgroundBlurRadius)
             )
 #else
             // Glass is a SwiftUI layer over the backdrop; there is no radius blur.
-            return (opacity: TransparencyManager.shared.effectiveBackgroundOpacity, blur: 0)
+            return (opacity: TransparencyManager.shared.terminalSurfaceOpacity, blur: 0)
 #endif
+        }
+
+        /// Over the Theme Gradient backdrop, OSC 11 reports the composited color.
+        static func backdropConfigLines(themeName: String) -> [String] {
+            EffectiveSurface.ghosttyConfigLines(
+                backgroundHex: ThemeManager.shared.themeInfo(for: themeName)?.colors.background
+            )
         }
 
         /// Write a config file with the specified theme, font size, and/or font family
@@ -350,8 +357,10 @@ extension Ghostty {
 
             // Per-font cell box adjustments (adjust-cell-width / -height)
             configLines.append(contentsOf: fontManager.cellAdjustmentConfigLines())
+            configLines.append(contentsOf: fontManager.fontWeightConfigLines())
+            configLines.append(contentsOf: fontManager.fontFaceConfigLines())
 
-            configLines.append("font-thicken = true")
+            configLines.append(contentsOf: fontManager.renderingConfigLines)
             configLines.append(contentsOf: SelectionManager.shared.generateSelectionConfigLines())
             configLines.append(contentsOf: CursorManager.shared.generateCursorConfigLines())
             configLines.append(contentsOf: PaletteManager.shared.generatePaletteConfigLines())
@@ -361,6 +370,7 @@ extension Ghostty {
             let transparency = Self.effectiveTransparencySettings()
             configLines.append("background-opacity = \(transparency.opacity)")
             configLines.append("background-blur = \(transparency.blur)")
+            configLines.append(contentsOf: Self.backdropConfigLines(themeName: themeName ?? ThemeManager.shared.currentTheme))
 
             // Window padding for text inset from edges (background still renders to edges).
             // Padding balance stays off so the terminal grid remains pinned during
@@ -517,8 +527,10 @@ extension Ghostty {
 
             // Per-font cell box adjustments (adjust-cell-width / -height)
             configLines.append(contentsOf: fontManager.cellAdjustmentConfigLines())
+            configLines.append(contentsOf: fontManager.fontWeightConfigLines())
+            configLines.append(contentsOf: fontManager.fontFaceConfigLines())
 
-            configLines.append("font-thicken = true")
+            configLines.append(contentsOf: fontManager.renderingConfigLines)
             configLines.append(contentsOf: SelectionManager.shared.generateSelectionConfigLines())
             configLines.append(contentsOf: CursorManager.shared.generateCursorConfigLines())
             configLines.append(contentsOf: PaletteManager.shared.generatePaletteConfigLines())
@@ -526,6 +538,7 @@ extension Ghostty {
             let transparency = Self.effectiveTransparencySettings()
             configLines.append("background-opacity = \(transparency.opacity)")
             configLines.append("background-blur = \(transparency.blur)")
+            configLines.append(contentsOf: backdropConfigLines(themeName: themeName))
 
             // Window padding for text inset from edges (background still renders to edges).
             // Keep this in sync with app config generation above.

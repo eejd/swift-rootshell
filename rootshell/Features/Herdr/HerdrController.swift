@@ -54,7 +54,7 @@ final class HerdrController {
 
     let gatewayUUID: UUID
     private(set) weak var gateway: Ghostty.TerminalView?
-    private weak var weakTabsModel: TabsModel?
+    private(set) weak var weakTabsModel: TabsModel?
     var tabsModel: TabsModel {
         guard let model = weakTabsModel else {
             preconditionFailure("HerdrController.tabsModel accessed after its TabsModel was released")
@@ -77,6 +77,8 @@ final class HerdrController {
     private(set) var streamGeneration = UUID()
     var topologyRefreshTask: Task<Void, Never>?
     var topologyRefreshWanted = false
+    /// `tab.created` arrived before this stream's snapshot was applied.
+    private var tabCreatedWhileOpening = false
     private(set) var bootId: String?
     private(set) var serverVersion: String?
     private(set) var serverPid: Int?
@@ -219,6 +221,10 @@ final class HerdrController {
     /// lost server-side, so no redraw is guaranteed to restore them.
     var clientDetourMinimums: [String: (cols: Int, rows: Int)] = [:]
     var geometryTasks: [String: Task<Void, Never>] = [:]
+    /// Sizes a keyboard change produced; a push of exactly that size skips the tick.
+    var keyboardSettledGeometry: [String: HerdrTabGeometryState.Size] = [:]
+    /// Keyboard change each tab last took a settled size from.
+    var keyboardSettledGenerations: [String: UInt64] = [:]
     var activation = HerdrActivation()
     /// Undrained output or a client-only resize needs a fresh server snapshot.
     var resizeRecoveries: [String: HerdrResizeRecovery] = [:]
@@ -233,10 +239,22 @@ final class HerdrController {
     var agentStatuses: [String: HerdrControl.AgentStatusChangedData] = [:]
     var agentStatusRevision: UInt64 = 0
     var agentStatusRevisions: [String: UInt64] = [:]
+    /// Live directory events (`pane_updated`, `pane_created`, `pane_moved`,
+    /// endpoint metadata), keyed by `terminal_id`, so a snapshot reply never
+    /// overwrites a newer event.
+    var paneDirectoryRevision: UInt64 = 0
+    var paneDirectoryRevisions: [String: UInt64] = [:]
+    /// Monotonic send order of `session.snapshot` requests, plus the newest
+    /// request applied per `terminal_id`, so an older overlapping snapshot
+    /// reply cannot overwrite a newer one or cause it to be discarded.
+    var paneDirectoryRequestSeq: UInt64 = 0
+    var paneDirectoryAppliedSeq: [String: UInt64] = [:]
     var agentSubscriptionTask: Task<Void, Never>?
     var subscribedAgentPanes = Set<String>()
     var focusWatchdog: Task<Void, Never>?
     var gatewayTabID: UUID?
+
+    private(set) lazy var link = MultiplexerLinkMonitor(gatewayUUID: gatewayUUID) { "herdr" }
 
     // MARK: - Lifecycle
 
@@ -395,7 +413,7 @@ final class HerdrController {
     }
 
     var gatewayConnectionInfo: ConnectionInfo? {
-        gateway?.session?.connectionInfo
+        .gateway(of: gateway?.session)
     }
 
     /// herdr layer over the gateway's transport for the Connection Info sheet.
@@ -463,6 +481,7 @@ final class HerdrController {
             let generation = UUID()
             resetPushRouteIdentity()
             streamGeneration = generation
+            tabCreatedWhileOpening = false
             let router = HerdrOutputRouter()
             self.router = router
             let gatewayUUID = self.gatewayUUID
@@ -561,6 +580,7 @@ final class HerdrController {
                 ]))
             }
             let statusRevision = agentStatusRevision
+            let directoryToken = beginPaneDirectorySnapshotRequest()
             let snapshot = try await channel.request(
                 "session.snapshot",
                 HerdrControl.EmptyParams(),
@@ -572,10 +592,13 @@ final class HerdrController {
                 takeoverRequested.removeAll()
                 Self.logger.info("herdr server restarted (boot \(previousBoot) -> \(opened.boot_id)); rebuilding")
             }
+            if resolveDuplicateGateways() { return }
             isActive = true
             connectionError = nil
+            link.confirm()
             refreshPushRouteIdentity()
-            applySnapshot(snapshot, preservingAgentUpdatesAfter: statusRevision)
+            applySnapshot(snapshot, preservingAgentUpdatesAfter: statusRevision, directoryToken: directoryToken)
+            if tabCreatedWhileOpening { refreshTopology() }
             subscribeAgentStatus()
             // Optional additions must not make an older control server fail
             // its otherwise compatible topology subscription handshake.
@@ -674,12 +697,23 @@ final class HerdrController {
                 do {
                     try await channel.request("ping", HerdrControl.EmptyParams(), timeout: .seconds(10))
                 } catch {
+                    if self.pingTimedOutDuringTransportOutage(error) { continue }
                     Self.logger.warning("herdr health ping failed: \(error.localizedDescription)")
                     await self.streamDidFail(channel, error: error)
                     return
                 }
             }
         }
+    }
+
+    /// tssh carries this stream across a roam and redelivers once the
+    /// transport is back, so a ping lost to a known outage is no verdict.
+    private func pingTimedOutDuringTransportOutage(_ error: Error) -> Bool {
+        guard let channelError = error as? HerdrChannelError,
+              case .timedOut = channelError,
+              let gateway,
+              let trzsz = TmuxController.gatewayTrzszSession(for: gateway.session) else { return false }
+        return !trzsz.transportBelievesHealthy
     }
 
     /// Closes a stream we decided is dead. `close()` suppresses the reader's
@@ -740,8 +774,9 @@ final class HerdrController {
             stop()
             return
         }
+        link.suspect(.reconnecting)
         reconnectAttempt += 1
-        let delay = min(30.0, pow(2.0, Double(min(reconnectAttempt, 5))))
+        let delay = min(30.0, pow(2.0, Double(min(reconnectAttempt, 6) - 1)))
         Self.logger.info("herdr control reconnect in \(delay)s (attempt \(self.reconnectAttempt))")
         reconnectTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(delay))
@@ -754,6 +789,19 @@ final class HerdrController {
             }
             self.connect()
         }
+    }
+
+    /// The gateway's session was replaced and is ready to carry the stream.
+    func gatewayDidReconnect() {
+        guard !didEnd, mode == .raw, channel == nil else { return }
+        reconnectNow()
+    }
+
+    private func reconnectNow() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        reconnectAttempt = 0
+        connect()
     }
 
     /// The app came back to the foreground: verify the stream is alive.
@@ -771,10 +819,9 @@ final class HerdrController {
             }
             return
         }
-        if channel == nil {
-            reconnectTask?.cancel()
-            reconnectTask = nil
-            connect()
+        guard let channel else {
+            link.suspect(.reconnecting, resuming: true)
+            reconnectNow()
             return
         }
         for terminalId in attachIds.keys {
@@ -785,12 +832,17 @@ final class HerdrController {
         // An idle application's last title may have arrived while Ghostty's
         // background gate discarded callbacks, with no further OSC to replay.
         refreshTopology()
-        Task { [weak self] in
-            guard let self, let channel = self.channel else { return }
+        // Each retry waits out a full timeout. A new background cycle hands
+        // the stream back to the health ping.
+        link.verify(isCurrent: { [weak self] in self?.isActive == true && self?.channel === channel }) { [weak self] in
             do {
                 try await channel.request("ping", HerdrControl.EmptyParams(), timeout: .seconds(5))
+                return .answered
             } catch {
+                guard let self, self.channel === channel else { return .lost }
+                if self.pingTimedOutDuringTransportOutage(error) { return .waiting }
                 await self.streamDidFail(channel, error: error)
+                return .lost
             }
         }
     }
@@ -828,7 +880,7 @@ final class HerdrController {
         gatewayTabID.flatMap { tabsModel.tab(withID: $0) }?.isHiddenTmuxWindow == true
     }
 
-    private var firstVisibleWindowTab: TabModel? {
+    var firstVisibleWindowTab: TabModel? {
         let mine = Set(tabs.values.map(\.id))
         return tabsModel.tabs.first { mine.contains($0.id) && !$0.isHiddenTmuxWindow }
     }
@@ -884,6 +936,8 @@ final class HerdrController {
         guard !didEnd else { return }
         didEnd = true
         isActive = false
+        link.confirm()
+        weakTabsModel?.finishHerdrRestore(owner: gatewayUUID)
         cancelNewTabRequests()
         healthTask?.cancel()
         connectTask?.cancel()
@@ -998,6 +1052,8 @@ final class HerdrController {
         agentSubscriptionTask = nil
         subscribedAgentPanes.removeAll()
         agentStatusRevisions.removeAll()
+        paneDirectoryRevisions.removeAll()
+        paneDirectoryAppliedSeq.removeAll()
         streamGeneration = UUID()
         suspendActivation()
         for view in paneViews.values { view.endHerdrTitleAttachment() }
@@ -1097,6 +1153,12 @@ final class HerdrController {
         case .paneMoved(let moved):
             paneDidMove(moved)
         case .tabCreated(let tab):
+            // Until the snapshot settles which gateway keeps the session, a tab
+            // here could double one another gateway already shows.
+            guard isActive else {
+                tabCreatedWhileOpening = true
+                break
+            }
             ensureTab(tab)
             reorderTabs()
             refreshTopology()
@@ -1150,6 +1212,7 @@ final class HerdrController {
                 self.topologyRefreshWanted = false
                 let managementRevision = self.managementRevision
                 let statusRevision = self.agentStatusRevision
+                let directoryToken = self.beginPaneDirectorySnapshotRequest()
                 do {
                     let snapshot = try await channel.request(
                         "session.snapshot", HerdrControl.EmptyParams(),
@@ -1157,7 +1220,7 @@ final class HerdrController {
                     ).snapshot
                     guard self.channel === channel, !Task.isCancelled else { return }
                     guard managementRevision == self.managementRevision, !self.management.isBusy else { continue }
-                    self.applySnapshot(snapshot, preservingAgentUpdatesAfter: statusRevision)
+                    self.applySnapshot(snapshot, preservingAgentUpdatesAfter: statusRevision, directoryToken: directoryToken)
                 } catch {
                     guard self.channel === channel, !Task.isCancelled else { return }
                     if self.refuseUnsupportedVersion(error) { return }

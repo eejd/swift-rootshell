@@ -16,6 +16,7 @@ enum KeybindCategory: String, CaseIterable, Identifiable {
     case view = "View"
     case shell = "Shell"
     case terminal = "Terminal"
+    case browser = "Browser"
 
     var id: String { rawValue }
 
@@ -28,6 +29,7 @@ enum KeybindCategory: String, CaseIterable, Identifiable {
         case .view: return String(localized: "View", comment: "Keybind category: view options")
         case .shell: return String(localized: "Shell", comment: "Keybind category: shell actions")
         case .terminal: return String(localized: "Terminal", comment: "Keybind category: terminal actions")
+        case .browser: return String(localized: "Browser", comment: "Keybind category: browser actions")
         }
     }
 
@@ -40,6 +42,7 @@ enum KeybindCategory: String, CaseIterable, Identifiable {
         case .view: return 4
         case .shell: return 5
         case .terminal: return 6
+        case .browser: return 7
         }
     }
 }
@@ -92,6 +95,8 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
     case new_window = "new_window"
     /// Close current tab/split
     case close_tab = "close_tab"
+    /// Reopen the last closed local shell tab on macOS
+    case reopen_closed_tab = "reopen_closed_tab"
     /// Duplicate the focused session in a new tab
     case duplicate_ssh_tab = "duplicate_ssh_tab"
     /// Switch to previous tab
@@ -141,6 +146,25 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
     case choose_pane_to_zoom = "choose_tmux_pane_to_zoom"
     /// Swap the focused tmux control-mode pane with a numbered target.
     case choose_pane_to_swap = "choose_tmux_pane_to_swap"
+    /// Floating panes (Rex, tmux 3.8, local tabs): open one, float or dock the focused pane, and
+    /// minimize or show one or all of them, as toggles.
+    case new_floating_pane = "new_floating_pane"
+    case toggle_floating_pane = "toggle_floating_pane"
+    case toggle_floating_pane_minimized = "toggle_floating_pane_minimized"
+    case toggle_all_floating_panes_minimized = "toggle_all_floating_panes_minimized"
+
+    // Browser
+    /// Open a browser page in a new tab.
+    case new_browser = "new_browser"
+    /// Open a private browser page (no cookies, history or restore).
+    case new_private_browser = "new_private_browser"
+    /// Open a browser page in a floating pane.
+    case new_floating_browser = "new_floating_browser"
+    /// Only while a browser pane has focus.
+    case browser_focus_address = "browser_focus_address"
+    case browser_reload = "browser_reload"
+    case browser_back = "browser_back"
+    case browser_forward = "browser_forward"
 
     // Shell Operations
     /// Open settings
@@ -155,6 +179,11 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
     case toggle_ip_lookup = "toggle_ip_lookup"
     /// Show or hide HTTP capture (MITM request inspector; not on China builds)
     case toggle_http_capture = "toggle_http_capture"
+    /// Show or hide the agent inbox (hook messages from coding agents)
+    case toggle_agent_inbox = "toggle_agent_inbox"
+    case toggle_git_diff = "toggle_git_diff"
+    /// Show or hide the images the pane's programs have shown
+    case toggle_image_gallery = "toggle_image_gallery"
     /// Open host browser
     case browse_hosts = "browse_hosts"
     /// Open profiles browser
@@ -318,7 +347,7 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .scroll_page_up, .scroll_page_down, .scroll_to_top, .scroll_to_bottom:
             return .navigation
 
-        case .new_local_shell, .new_tab, .new_window, .close_tab, .duplicate_ssh_tab,
+        case .new_local_shell, .new_tab, .new_window, .close_tab, .reopen_closed_tab, .duplicate_ssh_tab,
              .previous_tab, .next_tab, .show_tmux_sessions, .discover_sessions,
              .detach_session, .detach_other_clients, .toggle_tab_switcher,
              .toggle_tab_expose, .previous_group, .next_group, .select_tab_1, .select_tab_2, .select_tab_3, .select_tab_4, .select_tab_5,
@@ -327,7 +356,9 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
 
         case .split_right, .split_down,
              .navigate_split_left, .navigate_split_right, .navigate_split_up, .navigate_split_down,
-             .toggle_split_zoom, .equalize_splits, .choose_pane_to_zoom, .choose_pane_to_swap:
+             .toggle_split_zoom, .equalize_splits, .choose_pane_to_zoom, .choose_pane_to_swap,
+             .new_floating_pane, .toggle_floating_pane, .toggle_floating_pane_minimized,
+             .toggle_all_floating_panes_minimized:
             return .splits
 
         case .increase_font_size, .decrease_font_size, .reset_font_size, .start_search,
@@ -336,7 +367,7 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
              .toggle_auto_redact:
             return .view
 
-        case .toggle_visor, .open_settings, .toggle_quick_settings, .open_in_folder, .toggle_file_manager, .toggle_ip_lookup, .toggle_http_capture, .browse_hosts, .browse_profiles, .open_profile, .toggle_ai_agent, .toggle_voice_agent,
+        case .toggle_visor, .open_settings, .toggle_quick_settings, .open_in_folder, .toggle_file_manager, .toggle_ip_lookup, .toggle_http_capture, .toggle_agent_inbox, .toggle_git_diff, .toggle_image_gallery, .browse_hosts, .browse_profiles, .open_profile, .toggle_ai_agent, .toggle_voice_agent,
              .toggle_dictation:
             return .shell
 
@@ -347,6 +378,10 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
              .ctrl_o, .ctrl_p, .ctrl_q, .ctrl_r, .ctrl_s, .ctrl_t, .ctrl_u,
              .ctrl_v, .ctrl_w, .ctrl_x, .ctrl_y, .ctrl_z:
             return .terminal
+
+        case .new_browser, .new_private_browser, .new_floating_browser,
+             .browser_focus_address, .browser_reload, .browser_back, .browser_forward:
+            return .browser
 
         case .unbind:
             return .shell
@@ -374,6 +409,7 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .new_local_shell: return String(localized: "New Tab", comment: "Keybind action")
         case .new_tab: return String(localized: "Open Connections", comment: "Keybind action")
         case .new_window: return String(localized: "New Window", comment: "Keybind action")
+        case .reopen_closed_tab: return String(localized: "Reopen Closed Tab", comment: "Keybind action")
         case .close_tab: return String(localized: "Close Tab", comment: "Keybind action")
         case .duplicate_ssh_tab: return String(localized: "Duplicate Focused Tab", comment: "Keybind action")
         case .previous_tab: return String(localized: "Previous Tab", comment: "Keybind action")
@@ -403,6 +439,17 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .equalize_splits: return String(localized: "Equalize Splits", comment: "Keybind action")
         case .choose_pane_to_zoom: return String(localized: "Choose Pane to Zoom", comment: "Keybind action")
         case .choose_pane_to_swap: return String(localized: "Choose Pane to Swap", comment: "Keybind action")
+        case .new_floating_pane: return String(localized: "New Floating Pane", comment: "Keybind action: floating pane")
+        case .new_browser: return String(localized: "New Browser Tab", comment: "Keybind action: browser")
+        case .new_private_browser: return String(localized: "New Private Browser Tab", comment: "Keybind action: browser")
+        case .new_floating_browser: return String(localized: "New Floating Browser", comment: "Keybind action: browser")
+        case .browser_focus_address: return String(localized: "Focus Address Bar", comment: "Keybind action: browser")
+        case .browser_reload: return String(localized: "Reload Page", comment: "Keybind action: browser")
+        case .browser_back: return String(localized: "Back", comment: "Keybind action: browser")
+        case .browser_forward: return String(localized: "Forward", comment: "Keybind action: browser")
+        case .toggle_floating_pane: return String(localized: "Float or Dock Pane", comment: "Keybind action: floating pane")
+        case .toggle_floating_pane_minimized: return String(localized: "Minimize or Show Floating Pane", comment: "Keybind action: floating pane")
+        case .toggle_all_floating_panes_minimized: return String(localized: "Minimize or Show All Floating Panes", comment: "Keybind action: floating panes")
 
         case .toggle_visor: return String(localized: "Toggle Visor")
         case .toggle_quick_settings: return String(localized: "Quick Settings")
@@ -410,6 +457,9 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .toggle_file_manager: return String(localized: "File Manager", comment: "Keybind action: show or hide the SFTP file manager")
         case .toggle_ip_lookup: return String(localized: "IP Lookup", comment: "Keybind action: show or hide the IP geo lookup HUD")
         case .toggle_http_capture: return String(localized: "HTTP Capture", comment: "Keybind action: show or hide the HTTP capture panel")
+        case .toggle_agent_inbox: return String(localized: "Agent Inbox", comment: "Keybind action: show or hide the agent inbox panel")
+        case .toggle_git_diff: return String(localized: "Git Diff", comment: "Keybind action: show or hide the git diff panel")
+        case .toggle_image_gallery: return String(localized: "Image Gallery", comment: "Keybind action: show or hide the images a pane's programs have shown")
         case .open_settings: return String(localized: "Settings", comment: "Keybind action: open settings")
         case .browse_hosts: return String(localized: "Browse Hosts", comment: "Keybind action")
         case .browse_profiles: return String(localized: "Browse Profiles", comment: "Keybind action")
@@ -483,6 +533,7 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .new_tab: return .newTab
         case .new_window: return .newWindow
         case .close_tab: return .closeSplit
+        case .reopen_closed_tab: return .reopenClosedTab
         case .duplicate_ssh_tab: return .duplicateTabWithSSH
         case .previous_tab: return .previousTab
         case .next_tab: return .nextTab
@@ -509,6 +560,9 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .toggle_file_manager: return .toggleFileManager
         case .toggle_ip_lookup: return .toggleIPLookup
         case .toggle_http_capture: return .toggleHTTPCapture
+        case .toggle_agent_inbox: return .toggleAgentInbox
+        case .toggle_git_diff: return .toggleGitDiff
+        case .toggle_image_gallery: return .toggleImageGallery
         case .browse_hosts: return .browseHosts
         case .browse_profiles: return .browseProfiles
         case .open_profile: return .openConnectionProfile
@@ -528,6 +582,7 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .toggle_clipboard_manager: return .toggleClipboardManager
         case .toggle_background_effect: return .toggleBackgroundEffect
         case .toggle_full_screen: return .toggleFullScreen
+        case .new_browser, .new_private_browser, .new_floating_browser: return .newBrowserPage
 
         // toggle_compose and toggle_mouse_capture are handled directly in executeKeybindAction (not via notification)
         case .toggle_compose: return nil
@@ -598,7 +653,7 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
     /// Whether this action needs wantsPriorityOverSystemBehavior
     var needsSystemPriority: Bool {
         switch self {
-        case .toggle_visor, .close_tab, .new_tab, .new_window, .new_local_shell, .start_search, .toggle_compose,
+        case .toggle_visor, .close_tab, .reopen_closed_tab, .new_tab, .new_window, .new_local_shell, .start_search, .toggle_compose,
              .send_text, .send_esc, .send_csi, .open_profile,
              // ⌘⌥[ / ⌘⌥]: Option composes a different character, so the menu
              // key-equivalent path can't claim the press before the terminal
@@ -614,6 +669,9 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
     static var customizableActions: [KeybindAction] {
         allCases.filter { action in
             switch action {
+            #if !targetEnvironment(macCatalyst)
+            case .reopen_closed_tab: return false
+            #endif
             case .toggle_visor: return supportsVisorOverlay
             case .unbind, .send_text, .send_esc, .send_csi, .open_profile:
                 // Profile shortcuts are assigned per-profile in the profile editor.
@@ -639,8 +697,8 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .new_local_shell, .new_tab, .new_window, .duplicate_ssh_tab:
             return true
 
-        // close_tab is handled by system Close menu item
-        case .close_tab:
+        // CatalystAppDelegate installs both in the system Close group.
+        case .close_tab, .reopen_closed_tab:
             return true
 
         // Menu bar actions WITH keyboard shortcuts in SwiftUI Commands (AppCommands.swift)
@@ -649,8 +707,11 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
              .select_tab_9, .split_right, .split_down, .navigate_split_left,
              .navigate_split_right, .navigate_split_up, .navigate_split_down,
              .toggle_split_zoom, .equalize_splits, .choose_pane_to_zoom, .choose_pane_to_swap,
+             .new_browser, .new_private_browser, .new_floating_browser,
+             .new_floating_pane, .toggle_floating_pane, .toggle_floating_pane_minimized,
+             .toggle_all_floating_panes_minimized,
              .open_settings, .toggle_quick_settings, .open_in_folder,
-             .toggle_file_manager, .toggle_ip_lookup, .toggle_http_capture, .browse_hosts,
+             .toggle_file_manager, .toggle_ip_lookup, .toggle_http_capture, .toggle_agent_inbox, .toggle_git_diff, .toggle_image_gallery, .browse_hosts,
              .browse_profiles, .toggle_ai_agent, .toggle_voice_agent, .toggle_dictation, .toggle_tab_bar, .toggle_group_mode,
              .toggle_transparency, .toggle_titlebar, .toggle_auto_redact,
              .toggle_background_effect, .toggle_tab_switcher, .toggle_tab_expose, .show_tmux_sessions,
@@ -678,6 +739,10 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
         case .toggle_visor, .reset_terminal, .send_text, .send_esc, .send_csi, .open_profile:
             return false
 
+        // A focused browser pane owns these; they are never global.
+        case .browser_focus_address, .browser_reload, .browser_back, .browser_forward:
+            return false
+
         // Control characters are handled separately
         case .ctrl_a, .ctrl_b, .ctrl_c, .ctrl_d, .ctrl_e, .ctrl_f, .ctrl_g,
              .ctrl_h, .ctrl_i, .ctrl_j, .ctrl_k, .ctrl_l, .ctrl_m, .ctrl_n,
@@ -687,6 +752,17 @@ enum KeybindAction: String, CaseIterable, Codable, Identifiable, Hashable {
 
         case .unbind:
             return false
+        }
+    }
+}
+
+extension KeybindAction {
+    /// Chords only a focused browser pane answers, so they never claim a
+    /// key in terminals.
+    var isBrowserPaneAction: Bool {
+        switch self {
+        case .browser_focus_address, .browser_reload, .browser_back, .browser_forward: return true
+        default: return false
         }
     }
 }

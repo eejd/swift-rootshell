@@ -2,24 +2,18 @@
 import UIKit
 import QuartzCore
 
-/// One noninteractive bed per keyboard for the retro styles. Neon Grid's floor
-/// scrolls only while typing coasts down; Circuit Board pulses are Core Animation.
+/// One noninteractive bed per keyboard for the retro styles. Neon Grid's is a
+/// live scene; Circuit Board's pulses and Beige Box's activity light are Core
+/// Animation.
 @MainActor
 final class TerminalTouchRetroBackdropView: UIView {
     private typealias Art = TerminalTouchRetroArtwork
 
-    @MainActor
-    private final class ClockTarget: NSObject {
-        weak var owner: TerminalTouchRetroBackdropView?
-        @objc func tick(_ link: CADisplayLink) {
-            guard let owner else { link.invalidate(); return }
-            owner.tick(link)
-        }
-    }
     private struct Prepared: Equatable {
         let size: CGSize
         let scale: CGFloat
         let rows: [CGRect]
+        let wells: [CGRect]
         let design: Art.Design
         let accent: Art.RGB
         let theme: Art.Theme
@@ -29,20 +23,18 @@ final class TerminalTouchRetroBackdropView: UIView {
 
     private let bed = UIImageView()
     private let visibleBandMask = CAShapeLayer()
-    private let gridSpokes = CAShapeLayer()
-    private let gridRungs = CAShapeLayer()
+    private var neon: NeonGridSurfaceView?
     private var pulses: [CALayer] = []
+    /// Beige Box's activity light, which flickers with the keys like a disk at work.
+    private let activity = CALayer()
     private var nextPulse = 0
     private var prepared: Prepared?
     private var design = Art.Design.phosphor
     private var palette: TerminalTouchKeyboardPalette?
     private var rowBands: [CGRect] = []
+    private var keyLights: [Art.KeyLight] = []
+    private var wells: [CGRect] = []
     private var active = false
-    private var link: CADisplayLink?
-    private let clockTarget = ClockTarget()
-    private var previousTick: CFTimeInterval?
-    private var gridPhase = 0.0
-    private var gridSpeed = 0.0
 
     init() {
         super.init(frame: .zero)
@@ -54,24 +46,25 @@ final class TerminalTouchRetroBackdropView: UIView {
         layer.mask = visibleBandMask
         bed.isUserInteractionEnabled = false
         addSubview(bed)
-        for shape in [gridSpokes, gridRungs] {
-            shape.fillColor = UIColor.clear.cgColor
-            shape.lineWidth = 1
-            layer.addSublayer(shape)
-        }
-        clockTarget.owner = self
+        activity.opacity = 0
+        layer.addSublayer(activity)
         registerForTraitChanges([UITraitDisplayScale.self, UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) {
             (self: TerminalTouchRetroBackdropView, _: UITraitCollection) in self.setNeedsLayout()
         }
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(design: TerminalTouchRetroArtwork.Design, palette: TerminalTouchKeyboardPalette?, rows: [CGRect], active: Bool) {
+    /// `keys` are the typing keys that light the floor under Neon Grid; `wells`
+    /// are the openings the keys stand in on Beige Box.
+    func configure(design: TerminalTouchRetroArtwork.Design, palette: TerminalTouchKeyboardPalette?, rows: [CGRect],
+                   keys: [TerminalTouchRetroArtwork.KeyLight] = [], wells: [CGRect] = [], active: Bool) {
         self.design = design
         self.palette = palette
         rowBands = rows.filter { !$0.isEmpty && !$0.isNull && !$0.isInfinite }
+        keyLights = design == .neonGrid ? keys.filter { !$0.rect.isEmpty && !$0.rect.isNull && !$0.rect.isInfinite } : []
+        self.wells = wells
         self.active = active
-        if !active || !motionAllowed { stopClock() }
+        if !active || !motionAllowed { neon?.halt() }
         setNeedsLayout()
     }
 
@@ -102,31 +95,33 @@ final class TerminalTouchRetroBackdropView: UIView {
         case .neonGrid: Art.Neon.pink(dark: theme.dark)
         case .beigeBox: Art.RGB(0.36, 0.34, 0.31)
         }
-        let next = Prepared(size: bounds.size, scale: scale, rows: rowBands, design: design, accent: accent, theme: theme,
+        if showNeon(theme: theme, scale: scale) { return }
+        let next = Prepared(size: bounds.size, scale: scale, rows: rowBands, wells: wells, design: design, accent: accent, theme: theme,
                             solid: UIAccessibility.isReduceTransparencyEnabled, highContrast: highContrast)
         guard prepared != next, bounds.width > 1, bounds.height > 1 else { return }
         prepared = next
-        stopClock()
         CATransaction.begin(); CATransaction.setDisableActions(true)
         let visible = UIBezierPath()
         for band in rowBands {
             let rect = band.intersection(bounds)
             if !rect.isNull && !rect.isEmpty { visible.append(UIBezierPath(rect: rect)) }
         }
+        layer.mask = visibleBandMask
         visibleBandMask.frame = bounds
         visibleBandMask.path = visible.cgPath
         bed.frame = bounds
         bed.image = Art.bed(size: bounds.size, scale: scale, design: design, accent: accent, rows: rowBands,
-                            theme: theme, solid: next.solid, highContrast: next.highContrast)
-        let neon = design == .neonGrid && !next.highContrast
-        gridSpokes.isHidden = !neon; gridRungs.isHidden = !neon
-        gridSpokes.frame = bounds; gridRungs.frame = bounds
-        let gridColor = (theme.dark ? Art.RGB(1.0, 0.30, 0.80) : Art.Neon.pink(dark: false)).ui
-            .withAlphaComponent(theme.dark ? 0.55 : 0.4).cgColor
-        gridSpokes.strokeColor = gridColor
-        gridRungs.strokeColor = gridColor
-        gridSpokes.path = neon ? spokesPath() : nil
-        gridRungs.path = neon ? rungsPath() : nil
+                            wells: wells, theme: theme, solid: next.solid, highContrast: next.highContrast)
+        // Still without its image, the next layout asks again.
+        if design == .beigeBox, bed.image == nil { prepared = nil }
+        activity.isHidden = true
+        if design == .beigeBox, !next.highContrast, let lights = Art.BeigeTrim(size: bounds.size, wells: wells).lights {
+            activity.isHidden = false
+            activity.contents = Art.beigeActivityLight(scale: scale)?.cgImage
+            activity.contentsScale = scale
+            activity.bounds = CGRect(x: 0, y: 0, width: 28, height: 24)
+            activity.position = CGPoint(x: lights.x, y: lights.y + 4)
+        }
         pulses.forEach { $0.removeFromSuperlayer() }; pulses.removeAll()
         if design == .circuitBoard && !next.highContrast {
             let dot = Art.pulse(scale: scale, color: accent)?.cgImage
@@ -140,26 +135,77 @@ final class TerminalTouchRetroBackdropView: UIView {
         CATransaction.commit()
     }
 
+    /// False when this isn't Neon Grid, or its world can't or shouldn't be shown.
+    private func showNeon(theme: Art.Theme, scale: CGFloat) -> Bool {
+        guard design == .neonGrid, !highContrast, bounds.width > 1, bounds.height > 1,
+              let neon = neon ?? NeonGridGPU.shared.map(NeonGridSurfaceView.init) else {
+            neon?.removeFromSuperview()
+            neon = nil
+            return false
+        }
+        if self.neon == nil {
+            neon.allowsMotion = { [weak self] in self.map { $0.motionAllowed && $0.hierarchyVisible } ?? false }
+            addSubview(neon)
+            self.neon = neon
+            prepared = nil
+            bed.image = nil
+            activity.isHidden = true
+            pulses.forEach { $0.removeFromSuperlayer() }; pulses.removeAll()
+            // The scene leaves gaps between bands clear itself; a mask would cost every frame.
+            layer.mask = nil
+        }
+        neon.frame = bounds
+        neon.show(NeonGridPlan(size: bounds.size, scale: scale, bands: rowBands, keys: keyLights, theme: theme,
+                               solid: UIAccessibility.isReduceTransparencyEnabled, brightness: Art.Neon.brightness))
+        return true
+    }
+
     /// Contact, not successful input: never dispatches or delays a key.
     func strike(from source: TerminalTouchKeycap) {
-        guard active, source.window === window, window != nil, bounds.width > 1, hierarchyVisible,
-              !UIAccessibility.isReduceMotionEnabled, !ProcessInfo.processInfo.isLowPowerModeEnabled, !highContrast else { return }
+        guard source.window === window, bounds.width > 1, motionAllowed, hierarchyVisible else { return }
         let rect = source.convert(source.bounds, to: self)
         guard bounds.intersects(rect), rect.midX.isFinite else { return }
         switch design {
         case .neonGrid:
-            gridSpeed = min(5, gridSpeed + 1.4)
-            startClock()
+            guard let neon, let plan = neon.plan, let cap = source as? TerminalTouchRetroKeycap else { return }
+            let light = cap.floorLight
+            let kind: NeonGridMotion.Kind = switch cap.key.action {
+            case .key("\r"): .enter
+            case .key("\u{7f}"): .erase
+            default: .letter
+            }
+            neon.strike(plan.press(id: Int(bitPattern: ObjectIdentifier(source)),
+                                   light: .init(rect: light.rect.offsetBy(dx: rect.minX - source.frame.minX, dy: rect.minY - source.frame.minY),
+                                                tone: light.tone), kind: kind))
         case .circuitBoard:
             firePulse(from: rect)
-        case .phosphor, .beigeBox:
+        case .beigeBox:
+            flickerActivity()
+        case .phosphor:
             break
         }
     }
 
+    /// The key came back up. Safe to call for a key that never struck.
+    func lift(_ source: TerminalTouchKeycap) {
+        neon?.lift(Int(bitPattern: ObjectIdentifier(source)))
+    }
+
     func resetContactFeedback() {
-        stopClock()
+        neon?.liftAll()
         pulses.forEach { $0.removeAllAnimations(); $0.opacity = 0 }
+        activity.removeAllAnimations()
+    }
+
+    // MARK: Beige Box
+
+    private func flickerActivity() {
+        guard !activity.isHidden else { return }
+        let flicker = CAKeyframeAnimation(keyPath: "opacity")
+        flicker.values = [1, 0.25, 0.9, 0.9, 0]
+        flicker.keyTimes = [0, 0.25, 0.4, 0.6, 1]
+        flicker.duration = 0.22
+        activity.add(flicker, forKey: "retro.activity")
     }
 
     // MARK: Circuit Board
@@ -189,62 +235,6 @@ final class TerminalTouchRetroBackdropView: UIView {
         group.timingFunction = CAMediaTimingFunction(name: .easeIn)
         pulse.removeAllAnimations()
         pulse.add(group, forKey: "retro.pulse")
-    }
-
-    // MARK: Neon Grid
-
-    private var horizon: CGFloat { Art.neonHorizon(rows: rowBands, height: bounds.height) }
-
-    private func spokesPath() -> CGPath {
-        let path = UIBezierPath()
-        let vanishing = CGPoint(x: bounds.midX, y: horizon)
-        let spacing = max(24, bounds.width / 9)
-        for index in -12...12 {
-            path.move(to: vanishing)
-            path.addLine(to: CGPoint(x: bounds.midX + CGFloat(index) * spacing * 2.2, y: bounds.maxY))
-        }
-        return path.cgPath
-    }
-
-    /// Rungs sit at depths z = k + 1 - phase and project to horizon + floor / z.
-    private func rungsPath() -> CGPath {
-        let path = UIBezierPath()
-        let floor = bounds.maxY - horizon
-        guard floor > 1 else { return path.cgPath }
-        for k in 0..<16 {
-            let z = Double(k) + 1 - gridPhase
-            guard z > 0.35 else { continue }
-            let y = horizon + floor * CGFloat(0.55 / z)
-            guard y <= bounds.maxY else { continue }
-            path.move(to: CGPoint(x: 0, y: y)); path.addLine(to: CGPoint(x: bounds.width, y: y))
-        }
-        return path.cgPath
-    }
-
-    private func startClock() {
-        guard link == nil, motionAllowed, hierarchyVisible else { return }
-        previousTick = nil
-        let clock = CADisplayLink(target: clockTarget, selector: #selector(ClockTarget.tick(_:)))
-        clock.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
-        clock.add(to: .main, forMode: .common)
-        link = clock
-    }
-
-    private func stopClock() {
-        link?.invalidate(); link = nil; previousTick = nil
-        gridSpeed = 0
-    }
-
-    private func tick(_ link: CADisplayLink) {
-        guard motionAllowed, hierarchyVisible else { stopClock(); return }
-        let dt = previousTick.map { min(1.0 / 15.0, max(0, link.timestamp - $0)) } ?? 0
-        previousTick = link.timestamp
-        gridPhase = (gridPhase + gridSpeed * dt).truncatingRemainder(dividingBy: 1)
-        gridSpeed *= exp(-2.6 * dt)
-        CATransaction.begin(); CATransaction.setDisableActions(true)
-        gridRungs.path = rungsPath()
-        CATransaction.commit()
-        if gridSpeed < 0.02 { stopClock() }
     }
 
     override func didMoveToWindow() {

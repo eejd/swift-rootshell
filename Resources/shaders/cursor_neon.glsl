@@ -1,3 +1,4 @@
+// rootshell: cursor-trail
 // Neon: Glowing neon trail with layered glow halos and cyan-magenta color pulse
 // -- CONFIGURATION --
 const float DURATION = 0.35;
@@ -23,6 +24,12 @@ float ease(float x) {
 float getSdfRectangle(in vec2 p, in vec2 xy, in vec2 b) {
     vec2 d = abs(p - xy) - b;
     return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+}
+
+// The cursor's own rect, with its corners rounded as they are drawn.
+float getSdfCursor(in vec2 p, in vec2 xy, in vec2 b) {
+    float r = min(iCursorRadius * 2.0 / iResolution.y, min(b.x, b.y));
+    return getSdfRectangle(p, xy, b - r) - r;
 }
 
 float seg(in vec2 p, in vec2 a, in vec2 b, inout float s, float d) {
@@ -69,6 +76,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     #if !defined(WEB)
     fragColor = texture(iChannel0, fragCoord.xy / iResolution.xy);
     #endif
+    if (iTime - iTimeCursorChange >= DURATION) return;
 
     vec2 vu = normalize(fragCoord, 1.);
     vec2 offsetFactor = vec2(-.5, 0.5);
@@ -79,7 +87,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
     vec2 centerCC = currentCursor.xy - (currentCursor.zw * offsetFactor);
     vec2 centerCP = previousCursor.xy - (previousCursor.zw * offsetFactor);
 
-    float sdfCurrentCursor = getSdfRectangle(vu, centerCC, currentCursor.zw * 0.5);
+    float sdfCurrentCursor = getSdfCursor(vu, centerCC, currentCursor.zw * 0.5);
 
     float lineLength = distance(centerCC, centerCP);
     float minDist = currentCursor.w * 1.5;

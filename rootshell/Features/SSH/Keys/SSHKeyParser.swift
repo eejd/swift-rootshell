@@ -47,8 +47,8 @@ nonisolated final class SSHKeyParser {
         }
     }
 
-    /// RSA CRT (Chinese Remainder Theorem) parameters for YubiKey import
-    /// YubiKey PIV requires all CRT parameters for RSA key import
+    /// RSA CRT (Chinese Remainder Theorem) parameters, normalized to p > q.
+    /// YubiKey PIV import requires all of them; software signing uses them for the CRT path.
     struct RSACRTParameters: Sendable {
         let n: Data       // Modulus
         let e: Data       // Public exponent
@@ -83,6 +83,8 @@ nonisolated final class SSHKeyParser {
         /// needs it to produce EdDSA JWS signatures, which NIOSSHPrivateKey
         /// doesn't expose.
         let underlyingEd25519Key: Curve25519.Signing.PrivateKey?
+        /// The 32-byte FIPS 204 seed of a pure ML-DSA key, for YubiKey PIV import.
+        let mldsaSeed: Data?
 
         init(
             nioSSHKey: NIOSSHPrivateKey?,
@@ -92,7 +94,8 @@ nonisolated final class SSHKeyParser {
             isEncrypted: Bool,
             rsaCRTParams: RSACRTParameters?,
             underlyingP256Key: P256.Signing.PrivateKey? = nil,
-            underlyingEd25519Key: Curve25519.Signing.PrivateKey? = nil
+            underlyingEd25519Key: Curve25519.Signing.PrivateKey? = nil,
+            mldsaSeed: Data? = nil
         ) {
             self.nioSSHKey = nioSSHKey
             self.rsaKey = rsaKey
@@ -102,6 +105,7 @@ nonisolated final class SSHKeyParser {
             self.rsaCRTParams = rsaCRTParams
             self.underlyingP256Key = underlyingP256Key
             self.underlyingEd25519Key = underlyingEd25519Key
+            self.mldsaSeed = mldsaSeed
         }
     }
 
@@ -284,18 +288,17 @@ nonisolated final class SSHKeyParser {
 
         // Avoid logging key material in production.
 
-        // Create RSA private key
-        let rsaPrivateKey = try RSAPrivateKey(n: n, e: e, d: d)
-
-        // Generate fingerprint from public key (e + n)
-        let fingerprint = generateFingerprint(publicKeyData: rsaPrivateKey.publicKeyData())
-
         // Normalize CRT parameters: pass file's dP/dQ so they're used if no prime swap is needed
         // PKCS#1 files contain correct dP/dQ values that should be trusted when p > q
         let crtParams = try computeRSACRTParameters(
             n: n, e: e, d: d, p: p, q: q, qInv: qInv,
             fileDp: dP, fileDq: dQ
         )
+
+        let rsaPrivateKey = try RSAPrivateKey(n: n, e: e, d: d, crt: crtParams)
+
+        // Generate fingerprint from public key (e + n)
+        let fingerprint = generateFingerprint(publicKeyData: rsaPrivateKey.publicKeyData())
 
         return ParsedKey(
             nioSSHKey: nil,
@@ -315,24 +318,37 @@ nonisolated final class SSHKeyParser {
         }
 
         let firstByte = derData[offset]
+        let length: Int
+        let contentOffset: Int
 
         if firstByte & 0x80 == 0 {
             // Short form: length is in the first byte
-            return (Int(firstByte), offset + 1)
+            length = Int(firstByte)
+            contentOffset = offset + 1
         } else {
-            // Long form: first byte tells us how many bytes encode the length
+            // Long form: at most 4 length bytes keeps the value non-negative; 0x80 (indefinite) is not DER.
             let numLengthBytes = Int(firstByte & 0x7F)
-            guard offset + 1 + numLengthBytes <= derData.count else {
+            guard numLengthBytes >= 1, numLengthBytes <= 4 else {
+                throw ParserError.parseError("Unsupported ASN.1 length encoding")
+            }
+            guard numLengthBytes <= derData.count - offset - 1 else {
                 throw ParserError.parseError("Truncated ASN.1 long length")
             }
 
-            var length = 0
+            var value = 0
             for i in 0..<numLengthBytes {
-                length = (length << 8) | Int(derData[offset + 1 + i])
+                value = (value << 8) | Int(derData[offset + 1 + i])
             }
-
-            return (length, offset + 1 + numLengthBytes)
+            length = value
+            contentOffset = offset + 1 + numLengthBytes
         }
+
+        // Callers add length to contentOffset, so it must fit in what remains.
+        guard length <= derData.count - contentOffset else {
+            throw ParserError.parseError("ASN.1 length exceeds data")
+        }
+
+        return (length, contentOffset)
     }
 
     private static func parseASN1Integer(derData: Data, offset: Int) throws -> (Data, Int) {
@@ -571,6 +587,8 @@ nonisolated final class SSHKeyParser {
             return try parseOpenSSHEd25519Buffer(buffer: &buffer, wasEncrypted: wasEncrypted)
         } else if keyType == MLDSA44Ed25519SSH.algorithmName || keyType == LegacyMLDSA44Ed25519SSH.algorithmName {
             return try parseOpenSSHMLDSA44Ed25519Buffer(buffer: &buffer, keyType: keyType, wasEncrypted: wasEncrypted)
+        } else if keyType == MLDSA87P384SSH.algorithmName {
+            return try parseOpenSSHMLDSA87P384Buffer(buffer: &buffer, wasEncrypted: wasEncrypted)
         } else if keyType == "ssh-mldsa44" || keyType == "ssh-mldsa65" || keyType == "ssh-mldsa87" {
             return try parseOpenSSHPureMLDSABuffer(buffer: &buffer, keyType: keyType, wasEncrypted: wasEncrypted)
         } else if keyType.hasPrefix("ecdsa-sha2-") {
@@ -727,17 +745,16 @@ nonisolated final class SSHKeyParser {
         let e = Data(eBytes)
         let d = Data(dBytes)
 
-        // Create RSA private key from raw bytes (n, e, d)
-        let rsaPrivateKey = try RSAPrivateKey(n: n, e: e, d: d)
-
-        let fingerprint = generateFingerprint(publicKeyData: Data(eBytes + nBytes))
-
         // Compute CRT parameters dP and dQ using BoringSSL BIGNUM
         // dP = d mod (p-1), dQ = d mod (q-1)
         let crtParams = try computeRSACRTParameters(
             n: n, e: e, d: d,
             p: pData, q: qData, qInv: iqmpData
         )
+
+        let rsaPrivateKey = try RSAPrivateKey(n: n, e: e, d: d, crt: crtParams)
+
+        let fingerprint = generateFingerprint(publicKeyData: Data(eBytes + nBytes))
 
         return ParsedKey(
             nioSSHKey: nil,  // RSA not supported by Apple's NIOSSH
@@ -948,6 +965,41 @@ nonisolated final class SSHKeyParser {
         )
     }
 
+    /// OpenSSH ML-DSA-87 + ECDSA P-384 composite: the private section carries
+    /// `string pk` then `string sk`, where sk is the 32-byte ML-DSA seed
+    /// followed by the P-384 scalar as an mpint.
+    private static func parseOpenSSHMLDSA87P384Buffer(buffer: inout ByteBuffer, wasEncrypted: Bool) throws -> ParsedKey {
+        guard let publicKeyBuffer = buffer.readSSHBuffer(),
+              let publicKeyData = publicKeyBuffer.getData(at: 0, length: publicKeyBuffer.readableBytes) else {
+            throw ParserError.parseError("Missing ML-DSA-87+P-384 public key")
+        }
+        guard let privateKeyBuffer = buffer.readSSHBuffer(),
+              let secretData = privateKeyBuffer.getData(at: 0, length: privateKeyBuffer.readableBytes) else {
+            throw ParserError.parseError("Missing ML-DSA-87+P-384 private key")
+        }
+
+        let privateKey: MLDSA87P384SSH.PrivateKey
+        do {
+            privateKey = try MLDSA87P384SSH.PrivateKey(secretRepresentation: secretData)
+        } catch {
+            throw ParserError.parseError("Invalid ML-DSA-87+P-384 private key")
+        }
+        // The stored public key must match the one the private halves derive:
+        // a mismatch means a corrupted or tampered key file.
+        guard privateKey.compositePublicKey.rawRepresentation == publicKeyData else {
+            throw ParserError.parseError("ML-DSA-87+P-384 public key does not match its private key")
+        }
+
+        return ParsedKey(
+            nioSSHKey: NIOSSHPrivateKey(custom: privateKey),
+            rsaKey: nil,
+            keyType: .mldsa87P384,
+            fingerprint: generateFingerprint(publicKeyData: publicKeyData),
+            isEncrypted: wasEncrypted,
+            rsaCRTParams: nil
+        )
+    }
+
     /// Pure ML-DSA (ssh-mldsa44/65/87): `string pk || string sk` where sk is
     /// the 32-byte FIPS 204 seed. Expanded-key encodings (OQS ssh-keygen
     /// stores the multi-KB expanded secret) are rejected — the seed cannot be
@@ -1019,7 +1071,8 @@ nonisolated final class SSHKeyParser {
             keyType: sshKeyType,
             fingerprint: generateFingerprint(publicKeyData: publicKeyData),
             isEncrypted: wasEncrypted,
-            rsaCRTParams: nil
+            rsaCRTParams: nil,
+            mldsaSeed: seedData
         )
     }
 

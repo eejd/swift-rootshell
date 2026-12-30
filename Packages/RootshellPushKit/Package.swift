@@ -23,6 +23,11 @@ let package = Package(
             resources: [
                 .copy("Resources/ClaudeLogo.png"),
                 .copy("Resources/CodexLogo.png"),
+                .copy("Resources/PiLogo.png"),
+                .copy("Resources/OMPLogo.png"),
+                .copy("Resources/DeepSeekLogo.png"),
+                .copy("Resources/HermesLogo.png"),
+                .copy("Resources/AntigravityLogo.png"),
             ]
         ),
         .testTarget(

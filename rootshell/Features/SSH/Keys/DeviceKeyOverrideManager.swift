@@ -7,6 +7,7 @@
 //
 
 import Foundation
+import Observation
 import os.log
 
 @MainActor
@@ -20,8 +21,11 @@ final class DeviceKeyOverrideManager {
 
     private let fileURL: URL
 
-    private init() {
-        let fileURL = GhosttyStorageLocation.url(forRelativePath: "device_key_overrides.json")
+    private convenience init() {
+        self.init(fileURL: GhosttyStorageLocation.url(forRelativePath: "device_key_overrides.json"))
+    }
+
+    init(fileURL: URL) {
 
         // Ensure directory exists
         try? FileManager.default.createDirectory(
@@ -58,6 +62,21 @@ final class DeviceKeyOverrideManager {
             overrides.append(override)
         }
         persist()
+    }
+
+    /// Clear superseded device choices and follow retained keys through hop moves.
+    func reconcile(_ edits: SSHRetryProfileUpdate.KeyEdits, forProfile id: UUID) {
+        guard let current = self.override(forProfile: id) else { return }
+        var updated = current
+        edits.apply(to: &updated)
+        guard updated != current else { return }
+        if updated.targetKeyID == nil && updated.jumpHostKeyID == nil &&
+            updated.extraJumpHostKeyIDs == nil && updated.targetFallbackKeyIDs == nil &&
+            updated.jumpHostFallbackKeyIDs == nil {
+            remove(forTarget: current.target)
+        } else {
+            save(updated)
+        }
     }
 
     /// Remove an override by target

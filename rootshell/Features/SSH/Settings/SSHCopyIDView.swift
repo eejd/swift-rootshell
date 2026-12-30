@@ -137,7 +137,7 @@ struct SSHCopyIDView: View {
                             Text("Saved for")
                             Spacer()
                             Text(verbatim: "\(effectiveUsername)@\(host)")
-                                .foregroundColor(.secondary)
+                                .themedForeground(.secondary)
                         }
                         .themedRow()
 
@@ -158,15 +158,9 @@ struct SSHCopyIDView: View {
                 // Key to install
                 Section("Key to Install") {
                     HStack {
-                        Label(key.name, systemImage: "key")
+                        Label(key.badgedName, systemImage: key.yubiKeyInfo == nil ? "key" : "key.viewfinder")
                         Spacer()
-                        Text(key.keyType.shortName)
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(sheetThemeColors?.rowBackground ?? Color(uiColor: .tertiarySystemGroupedBackground))
-                            .cornerRadius(4)
+                        KeyTypeBadge(key: key)
                     }
                     .themedRow()
                 }
@@ -206,14 +200,14 @@ struct SSHCopyIDView: View {
                         if !result.installedKeys.isEmpty {
                             ForEach(result.installedKeys, id: \.self) { name in
                                 Label(name, systemImage: "checkmark.circle.fill")
-                                    .foregroundColor(.green)
+                                    .themedForeground(.green)
                                     .themedRow()
                             }
                         }
                         if !result.skippedKeys.isEmpty {
                             ForEach(result.skippedKeys, id: \.self) { name in
                                 Label("\(name) (already installed)", systemImage: "minus.circle")
-                                    .foregroundColor(.secondary)
+                                    .themedForeground(.secondary)
                                     .themedRow()
                             }
                         }
@@ -224,7 +218,7 @@ struct SSHCopyIDView: View {
                 if let error {
                     Section {
                         Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundColor(.red)
+                            .themedForeground(.red)
                             .themedRow()
                     }
                 }
@@ -235,7 +229,7 @@ struct SSHCopyIDView: View {
                         ForEach(Array(logEntries.enumerated()), id: \.offset) { _, entry in
                             Text(entry)
                                 .font(.system(.caption, design: .monospaced))
-                                .foregroundColor(.secondary)
+                                .themedForeground(.secondary)
                                 .themedRow()
                         }
                     }
@@ -246,14 +240,14 @@ struct SSHCopyIDView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         cancelInstall()
                         dismiss()
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     if result != nil && error == nil {
-                        Button("Done") { dismiss() }
+                        PanelBarButton.confirm("Done") { dismiss() }
                     }
                 }
             }

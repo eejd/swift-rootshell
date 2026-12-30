@@ -75,7 +75,7 @@ struct WiFiAPProvidersSettingsView: View {
                         Text("Add Account")
                     }
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.readableProminent)
                 .padding(.top, 8)
             }
             .frame(maxWidth: .infinity)
@@ -91,6 +91,7 @@ struct WiFiAPProvidersSettingsView: View {
             ForEach(accountManager.accounts) { account in
                 NavigationLink {
                     WiFiAPAccountDetailView(account: account)
+                        .settingsCloseItem()
                 } label: {
                     WiFiAPAccountRowView(account: account)
                 }

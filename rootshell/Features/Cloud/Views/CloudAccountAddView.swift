@@ -94,7 +94,7 @@ struct CloudAccountAddView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .navigationBarLeading) {
-                Button("Cancel") {
+                PanelBarButton.close("Cancel") {
                     oauthManager.cancel()
                     awsSSOManager.cancel()
                     azureFlowManager.cancel()
@@ -110,7 +110,7 @@ struct CloudAccountAddView: View {
             }
 
             ToolbarItem(placement: .navigationBarTrailing) {
-                Button("Add") {
+                PanelBarButton.confirm("Add") {
                     addAccount()
                 }
                 .disabled(!canAdd || isValidating)
@@ -166,7 +166,7 @@ struct CloudAccountAddView: View {
 
                     if let url = awsSSOManager.verificationURL {
                         Link("Open Browser", destination: url)
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.readableProminent)
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -681,12 +681,12 @@ struct CloudAccountAddView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         showingAccountRoleSelection = false
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Continue") {
+                    PanelBarButton.confirm("Continue") {
                         completeAWSSSOFlow()
                     }
                     .disabled(selectedAWSAccount == nil || selectedAWSRole == nil)
@@ -785,12 +785,12 @@ struct CloudAccountAddView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         showingSubscriptionSelection = false
                     }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("Continue") {
+                    PanelBarButton.confirm("Continue") {
                         completeAzureDeviceCodeFlow()
                     }
                     .disabled(selectedAzureSubscription == nil)
@@ -841,7 +841,7 @@ struct CloudAccountAddView: View {
                             } label: {
                                 Label("Open Browser", systemImage: "safari")
                             }
-                            .buttonStyle(.borderedProminent)
+                            .buttonStyle(.readableProminent)
                         }
                     }
                 } else {
@@ -867,7 +867,7 @@ struct CloudAccountAddView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         azureFlowManager.cancel()
                         isAzureFlowActive = false
                         azureUserCode = nil
@@ -1223,7 +1223,15 @@ struct CloudAccountAddView: View {
         session.presentationContextProvider = presenter
         session.prefersEphemeralWebBrowserSession = false
         azureAuthSession = session
-        session.start()
+        guard session.start() else {
+            azureFlowManager.cancel()
+            azureAuthSession = nil
+            azureAuthPresenter = nil
+            clearAzureFlowState()
+            validationError = ASWebAuthSessionProvider.SessionError.failedToStart.localizedDescription
+            showingError = true
+            return
+        }
 
         // Start polling concurrently
         Task {
@@ -1347,11 +1355,7 @@ struct CloudAccountAddView: View {
 /// Required because SwiftUI structs cannot conform to NSObject protocols
 private class AuthSessionPresenter: NSObject, ASWebAuthenticationPresentationContextProviding {
     func presentationAnchor(for session: ASWebAuthenticationSession) -> ASPresentationAnchor {
-        guard let windowScene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
-              let window = windowScene.windows.first else {
-            fatalError("No window available for ASWebAuthenticationSession")
-        }
-        return window
+        .webAuthentication
     }
 }
 

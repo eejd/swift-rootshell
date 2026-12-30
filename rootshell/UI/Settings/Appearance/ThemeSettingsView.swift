@@ -9,7 +9,10 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct ThemeSettingsView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.horizontalSizeClass) var horizontalSizeClass
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @Environment(\.sheetThemeColors) private var sheetThemeColors
     var themeManager = ThemeManager.shared
     @ObservedObject private var dayNightManager = DayNightThemeManager.shared
@@ -17,7 +20,8 @@ struct ThemeSettingsView: View {
     @ObservedObject private var customThemeManager = CustomThemeManager.shared
     @State private var searchText = ""
     @State private var filterMode: ThemeManager.ThemeFilterMode = .all
-    @State private var editingMode: ThemeEditingMode = .day
+    // The room animates slot changes, so its first frame needs the active slot.
+    @State private var editingMode: ThemeEditingMode = .active
     @State private var activeEditorMode: ThemeEditorView.EditorMode?
     @State private var showingFilePicker = false
     @State private var showingImportNameSheet = false
@@ -28,11 +32,79 @@ struct ThemeSettingsView: View {
     @State private var showingDeleteConfirmation = false
     @State private var themeToDelete: ThemeManager.ThemeInfo?
     @State private var uiOverridesEditTarget: ThemeManager.ThemeInfo?
+    @State private var roomFold = ThemeRoomFold()
+    @State private var modeHeight: CGFloat = 0
+    @State private var filterHeight: CGFloat = 0
+    @State private var locateRequest = 0
+
+    private let roomTopPadding: CGFloat = 8
+
+    private var customBadgeInk: Color {
+        guard let labels = sheetThemeColors?.rowLabels else { return .white }
+        // The translucent capsule sits on the row, not the page background.
+        var environment = EnvironmentValues()
+        environment.colorScheme = labels.scheme
+        let fill = Color(Color.blue.resolve(in: environment)).opacity(0.7)
+        return ThemeContrast.ink(.white, on: fill.composited(over: labels.background))
+    }
+
+    private func rowIcon(_ color: Color) -> Color {
+        guard let labels = sheetThemeColors?.rowLabels else { return color }
+        return ThemeContrast.ink(color, on: labels.background, minimum: 3, scheme: labels.scheme)
+    }
+
+    private let cardStarDisc = Color.black.opacity(0.3)
+
+    /// The star sits on a translucent disc over the card's own theme, not the page.
+    private func cardStarInk(_ theme: ThemeManager.ThemeInfo, isFavorite: Bool) -> Color {
+        let disc = cardStarDisc.composited(over: Color(hex: theme.colors.background) ?? .black)
+        return ThemeContrast.ink(isFavorite ? .yellow : .white.opacity(0.7), on: disc, minimum: 3)
+    }
+
+    @State private var containerSize: CGSize = .zero
+
+    /// The room keeps its 360 × 150 proportions as the card widens, and grows
+    /// a little taller (up to 1.4×) in tall, narrow panels such as the Mac sheet,
+    /// within about a third of the height so the list keeps room to scroll.
+    private var roomMetrics: (expanded: CGFloat, collapsed: CGFloat) {
+        let collapsed: CGFloat = verticalSizeClass == .compact ? 44 : (horizontalSizeClass == .compact ? 52 : 56)
+        let width = containerSize.width - 32
+        guard width > 0, containerSize.height > 0 else {
+            return (verticalSizeClass == .compact ? 110 : 150, collapsed)
+        }
+        let tallness = min(max(1 + (containerSize.height / width - 2) * 0.3, 1), 1.4)
+        var natural = width * 150 / 360 * tallness
+        // iPhone portrait: enough headroom that the name chip sits above the wall art.
+        if horizontalSizeClass == .compact, verticalSizeClass != .compact {
+            natural = max(natural, ThemeRoomScene.heightClearingChip(width: width))
+        }
+        let cap = min(300, max(110, containerSize.height * 0.38))
+        return (min(max(natural, 110), cap), collapsed)
+    }
+
+    private func locateTheme() {
+        guard let theme = displayedTheme else { return }
+        if !theme.name.localizedCaseInsensitiveContains(searchText) { searchText = "" }
+        if (filterMode == .light && !theme.isLight) || (filterMode == .dark && theme.isLight) {
+            filterMode = .all
+        }
+        roomFold.setPeek(false, reduceMotion: reduceMotion)
+        locateRequest += 1
+    }
+
+    /// The theme for the slot being chosen, which the room shows.
+    private var displayedTheme: ThemeManager.ThemeInfo? {
+        editingMode.selectedTheme
+    }
 
     /// Which theme slot we're editing when day/night mode is enabled
     enum ThemeEditingMode: String, CaseIterable {
         case day = "Day"
         case night = "Night"
+
+        @MainActor static var active: Self {
+            DayNightThemeManager.shared.isCurrentlyLight ? .day : .night
+        }
 
         var localizedName: String {
             switch self {
@@ -47,33 +119,82 @@ struct ThemeSettingsView: View {
             case .night: return "moon.fill"
             }
         }
+
+        /// The theme chosen for this slot, or the one theme in use when there are no slots.
+        @MainActor var selectedThemeName: String {
+            let dayNight = DayNightThemeManager.shared
+            guard dayNight.enabled else { return ThemeManager.shared.currentTheme }
+            return self == .day ? dayNight.dayTheme : dayNight.nightTheme
+        }
+
+        @MainActor var selectedTheme: ThemeManager.ThemeInfo? {
+            let name = selectedThemeName
+            return ThemeManager.shared.availableThemes.first { $0.name == name }
+        }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            // Header: Search + Light/Dark filter
-            filterHeader
+        PanelSideRailReader { inRail in
+            // The room and controls float over the list, which reserves room
+            // for them fully expanded, so rows stay attached as the room shrinks.
+            ZStack(alignment: .top) {
+                Group {
+                    if horizontalSizeClass == .compact {
+                        // iPhone: List layout with inline terminal preview
+                        themeList
+                    } else {
+                        // iPad/Mac/unfolded Duo: 2-column grid
+                        themeGrid
+                    }
+                }
+                .themeRoomScrolling(roomFold, inset: modeHeight + roomMetrics.expanded + roomTopPadding + filterHeight,
+                                    range: roomMetrics.expanded - roomMetrics.collapsed)
 
-            // Responsive content
-            if horizontalSizeClass == .compact {
-                // iPhone: List layout with inline terminal preview
-                themeList
-            } else {
-                // iPad/Mac: 2-column grid
-                themeGrid
+                VStack(spacing: 0) {
+                    themeMode
+                        .padding(.leading, 16)
+                        .padding(.trailing, inRail && horizontalSizeClass == .compact ? 0 : 16)
+                        .padding(.top, 8)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { modeHeight = $0 }
+
+                    ThemeSettingsRoom(
+                        slot: editingMode,
+                        fold: roomFold,
+                        expandedHeight: roomMetrics.expanded,
+                        collapsedHeight: roomMetrics.collapsed,
+                        slotSymbol: dayNightManager.enabled ? editingMode.icon : nil,
+                        onLocate: locateTheme
+                    )
+                    .padding(.top, roomTopPadding)
+                    .padding(.leading, 16)
+                    .padding(.trailing, inRail && horizontalSizeClass == .compact ? 0 : 16)
+
+                    filterHeader(inRail: inRail)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { filterHeight = $0 }
+                }
+                .background {
+                    (sheetThemeColors?.background ?? Color(uiColor: .systemGroupedBackground))
+                        .ignoresSafeArea(edges: .top)
+                }
             }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { containerSize = $0 }
         }
         // Awaits the background parse if the browser is opened before it lands;
         // normally it has already finished and this returns immediately.
         .task { await themeManager.ensureThemesLoaded() }
         .background((sheetThemeColors?.background ?? Color(uiColor: .systemGroupedBackground)).ignoresSafeArea())
+        .onChange(of: dayNightManager.enabled) { _, enabled in
+            if enabled {
+                editingMode = .active
+            }
+        }
         .navigationTitle("Theme")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Menu {
+                MenuWithIcons {
                     Button {
-                        activeEditorMode = .new
+                        activeEditorMode = .new()
                     } label: {
                         Label("Create Theme", systemImage: "paintbrush")
                     }
@@ -84,17 +205,20 @@ struct ThemeSettingsView: View {
                         Label("Import Theme File...", systemImage: "square.and.arrow.down")
                     }
                 } label: {
-                    Image(systemName: "plus")
+                    Label("Add Theme", systemImage: "plus")
                 }
+                .labelStyle(.iconOnly)
             }
             SettingsScreenPinMenu(groups: [.theme])
         }
         .sheet(item: $activeEditorMode) { mode in
             ThemeEditorView(mode: mode)
+                .presentationDragIndicator(.visible)
                 .themedSubSheet(sheetThemeColors)
         }
         .sheet(item: $uiOverridesEditTarget) { theme in
             ThemeUIOverridesEditorView(theme: theme)
+                .presentationDragIndicator(.visible)
                 .themedSubSheet(sheetThemeColors)
         }
         .fileImporter(
@@ -106,6 +230,7 @@ struct ThemeSettingsView: View {
         }
         .sheet(isPresented: $showingImportNameSheet) {
             themeImportNameSheet
+                .presentationDragIndicator(.visible)
                 .themedSubSheet(sheetThemeColors)
         }
         .alert("Import Error", isPresented: $showingImportError) {
@@ -128,82 +253,141 @@ struct ThemeSettingsView: View {
         }
     }
 
-    // MARK: - Filter Header
+    // MARK: - Theme mode
 
-    private var filterHeader: some View {
-        VStack(spacing: 12) {
-            Toggle(isOn: $dayNightManager.enabled) {
-                Label("Match System Light/Dark Mode", systemImage: "circle.lefthalf.filled")
-            }
-
-            // Day/Night mode picker (when enabled)
-            if dayNightManager.enabled {
-                Picker("Editing", selection: $editingMode) {
-                    ForEach(ThemeEditingMode.allCases, id: \.self) { mode in
-                        Label(mode.localizedName, systemImage: mode.icon)
-                    }
-                }
-                .pickerStyle(.segmented)
-
-                // Show which theme is currently set
-                HStack {
-                    Image(systemName: editingMode.icon)
-                        .foregroundColor(editingMode == .day ? .orange : .indigo)
-                    Text(editingMode == .day
-                        ? String(localized: "Setting day theme:")
-                        : String(localized: "Setting night theme:"))
-                        .font(.caption)
-                    Text(editingMode == .day ? dayNightManager.dayTheme : dayNightManager.nightTheme)
-                        .font(.caption)
-                        .fontWeight(.medium)
-                    Spacer()
-                }
-                .foregroundColor(.secondary)
-
-                Label(
-                    dayNightManager.isCurrentlyLight ? "Currently: Light Mode" : "Currently: Dark Mode",
-                    systemImage: dayNightManager.isCurrentlyLight ? "sun.max" : "moon.stars"
-                )
-                .font(.caption)
-                .foregroundColor(.secondary)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-
-            // Search bar
-            HStack {
-                Image(systemName: "magnifyingglass")
-                    .foregroundColor(.secondary)
-                TextField("Search themes", text: $searchText)
-                    .textFieldStyle(.plain)
-                    .autocorrectionDisabled()
-                if !searchText.isEmpty {
-                    Button { searchText = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(.secondary)
-                    }
-                }
-            }
-            .padding(10)
-            .background(sheetThemeColors?.rowBackground ?? Color(uiColor: .systemGray6))
-            .cornerRadius(10)
-
-            // Light/Dark filter
-            Picker("Filter", selection: $filterMode) {
-                ForEach(ThemeManager.ThemeFilterMode.allCases, id: \.self) { mode in
-                    Label(mode.localizedName, systemImage: mode.icon)
-                }
+    private var themeMode: some View {
+        VStack(spacing: 6) {
+            Picker("Theme Mode", selection: $dayNightManager.enabled) {
+                Text("Static").tag(false)
+                Text("Day & Night").tag(true)
             }
             .pickerStyle(.segmented)
 
-            // Theme count
-            HStack {
-                Text("\(filteredThemes.count) themes")
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                Spacer()
+            if verticalSizeClass != .compact {
+                Group {
+                    if dayNightManager.enabled {
+                        Text("Use Day in Light Mode and Night in Dark Mode.")
+                    } else {
+                        Text("Use one theme in both Light and Dark Mode.")
+                    }
+                }
+                .font(.caption)
+                .themedDetail()
+                .multilineTextAlignment(.center)
             }
         }
-        .padding()
+    }
+
+    private var themeSlots: some View {
+        let layout = dynamicTypeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 10))
+        return layout {
+            ForEach(ThemeEditingMode.allCases, id: \.self) { mode in
+                let selected = mode == editingMode
+                let active = mode == .active
+                Button {
+                    editingMode = mode
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 5) {
+                            Image(systemName: mode.icon)
+                            Text(mode.localizedName)
+                            if active {
+                                Text("Active")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(.quaternary, in: Capsule())
+                            }
+                            Spacer(minLength: 0)
+                            if selected {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(sheetThemeColors?.rowAccent ?? Color.accentColor)
+                            }
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(sheetThemeColors?.rowLabels?.primary ?? Color.primary)
+                        Text(mode == .day ? dayNightManager.dayTheme : dayNightManager.nightTheme)
+                            .font(.caption)
+                            .foregroundStyle(sheetThemeColors?.rowLabels?.secondary ?? Color.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .background(sheetThemeColors?.rowBackground ?? Color(uiColor: .secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 12))
+                    .overlay {
+                        if selected {
+                            RoundedRectangle(cornerRadius: 12).strokeBorder(sheetThemeColors?.rowAccent ?? Color.accentColor, lineWidth: 2)
+                        }
+                    }
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                .accessibilityHint("Choose a theme for this appearance from the list.")
+            }
+        }
+    }
+
+    // MARK: - Filter Header
+
+    private func filterHeader(inRail: Bool) -> some View {
+        let isShort = verticalSizeClass == .compact
+        let layout = isShort ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 12))
+        return layout {
+            if dayNightManager.enabled {
+                themeSlots
+            }
+
+            HStack {
+                // Search bar
+                HStack {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(sheetThemeColors?.rowLabels?.secondary ?? .secondary)
+                    TextField("Search themes", text: $searchText, prompt: sheetThemeColors?.rowLabels.map {
+                        Text("Search themes").foregroundStyle($0.secondary)
+                    })
+                        .foregroundColor(sheetThemeColors?.rowLabels?.primary)
+                        .themeTint(sheetThemeColors?.rowAccent)
+                        .textFieldStyle(.plain)
+                        .autocorrectionDisabled()
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(sheetThemeColors?.rowLabels?.secondary ?? .secondary)
+                                .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 32, minHeight: 32)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text("Clear search"))
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, isShort ? 8 : 10)
+                .background(sheetThemeColors?.rowBackground ?? Color(uiColor: .systemGray6))
+                .cornerRadius(10)
+
+                Picker("Filter", selection: $filterMode) {
+                    ForEach(ThemeManager.ThemeFilterMode.allCases, id: \.self) { mode in
+                        Text(mode.localizedName).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+                .labelsHidden()
+            }
+
+            if !isShort {
+                Text("\(filteredThemes.count) themes")
+                    .font(.caption)
+                    .themedForeground(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .padding(.leading, 16)
+        // Inset-grouped lists align flush with the side rail's safe edge on Duo;
+        // matching that trailing inset prevents the header from looking indented.
+        .padding(.trailing, inRail && horizontalSizeClass == .compact ? 0 : 16)
+        .padding(.vertical, isShort ? 8 : 12)
     }
 
     // MARK: - Theme Selection
@@ -218,32 +402,6 @@ struct ThemeSettingsView: View {
             }
         } else {
             themeManager.currentTheme = theme.name
-        }
-    }
-
-    private func isThemeSelected(_ theme: ThemeManager.ThemeInfo) -> Bool {
-        if dayNightManager.enabled {
-            switch editingMode {
-            case .day:
-                return dayNightManager.dayTheme == theme.name
-            case .night:
-                return dayNightManager.nightTheme == theme.name
-            }
-        } else {
-            return themeManager.currentTheme == theme.name
-        }
-    }
-
-    private var selectedThemeName: String {
-        if dayNightManager.enabled {
-            switch editingMode {
-            case .day:
-                return dayNightManager.dayTheme
-            case .night:
-                return dayNightManager.nightTheme
-            }
-        } else {
-            return themeManager.currentTheme
         }
     }
 
@@ -264,7 +422,7 @@ struct ThemeSettingsView: View {
                         }
                     } header: {
                         Label("Favorites", systemImage: "star.fill")
-                            .foregroundColor(.yellow)
+                            .themedForeground(.yellow)
                     }
                 }
 
@@ -277,24 +435,25 @@ struct ThemeSettingsView: View {
                 } header: {
                     if showFavoritesSection {
                         Text("All Themes")
+                            .themedForeground(.secondary)
                     }
                 }
             }
             .listStyle(.insetGrouped)
+            #if !os(visionOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
             .themedList()
-            .onAppear {
-                scrollToSelectedTheme(proxy: proxy)
-            }
-            .onChange(of: editingMode) { _, _ in
+            .onChange(of: locateRequest) { _, _ in
                 scrollToSelectedTheme(proxy: proxy)
             }
         }
     }
 
     private func scrollToSelectedTheme(proxy: ScrollViewProxy) {
-        if let selectedTheme = filteredThemes.first(where: { $0.name == selectedThemeName }) {
+        if let selectedTheme = filteredThemes.first(where: { $0.name == editingMode.selectedThemeName }) {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                withAnimation {
+                withAnimation(reduceMotion ? nil : .default) {
                     proxy.scrollTo(selectedTheme.id, anchor: .center)
                 }
             }
@@ -306,23 +465,23 @@ struct ThemeSettingsView: View {
         return Button {
             selectTheme(theme)
         } label: {
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 // Terminal preview (compact)
                 TerminalSnippetView(colors: theme.colors, compact: true)
-                    .frame(width: 120, height: 45)
+                    .frame(width: 108, height: 45)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
 
                 // Theme name and family
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 4) {
                         Text(theme.displayName)
-                            .foregroundColor(.primary)
+                            .foregroundColor(sheetThemeColors?.rowLabels?.primary ?? .primary)
                             .lineLimit(2)
                         if theme.isCustom {
                             Text("Custom")
                                 .font(.caption2)
                                 .fontWeight(.medium)
-                                .foregroundColor(.white)
+                                .foregroundColor(customBadgeInk)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1)
                                 .background(Capsule().fill(.blue.opacity(0.7)))
@@ -331,7 +490,7 @@ struct ThemeSettingsView: View {
                     if theme.family != theme.displayName {
                         Text(theme.family)
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .themedForeground(.secondary)
                     } else {
                         Text(" ")
                             .font(.caption)
@@ -339,27 +498,33 @@ struct ThemeSettingsView: View {
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
-                // Favorite button
-                Button {
-                    favoriteManager.toggleFavorite(theme.id)
-                } label: {
-                    Image(systemName: isFavorite ? "star.fill" : "star")
-                        .foregroundColor(isFavorite ? .yellow : .secondary.opacity(0.5))
-                }
-                .buttonStyle(.plain)
+                HStack(spacing: 2) {
+                    // Favorite button
+                    Button {
+                        favoriteManager.toggleFavorite(theme.id)
+                    } label: {
+                        Image(systemName: isFavorite ? "star.fill" : "star")
+                            .foregroundColor(rowIcon(isFavorite ? .yellow : .secondary.opacity(0.5)))
+                            .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 36, minHeight: 40)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(isFavorite
+                        ? Text("Remove from Favorites")
+                        : Text("Add to Favorites"))
 
-                if isThemeSelected(theme) {
-                    Image(systemName: "checkmark")
-                        .foregroundColor(.blue)
+                    IfThemeSelected(name: theme.name, slot: editingMode) {
+                        Image(systemName: "checkmark")
+                            .foregroundColor(rowIcon(.blue))
+                    }
                 }
             }
             .padding(.vertical, 4)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contextMenu { themeContextMenu(theme) }
+        .contextMenuWithIcons { themeContextMenu(theme) }
         .swipeActions(edge: .trailing) {
             if theme.isCustom {
                 Button(role: .destructive) {
@@ -376,6 +541,19 @@ struct ThemeSettingsView: View {
                     Label("Edit", systemImage: "pencil")
                 }
                 .tint(.orange)
+            } else {
+                Button {
+                    activeEditorMode = .duplicate(theme)
+                } label: {
+                    Label("Duplicate", systemImage: "doc.on.doc")
+                }
+                .tint(.blue)
+                Button {
+                    uiOverridesEditTarget = theme
+                } label: {
+                    Label("UI Colors", systemImage: "paintpalette")
+                }
+                .tint(.purple)
             }
         }
         .themedRow()
@@ -398,7 +576,7 @@ struct ThemeSettingsView: View {
                             Label("Favorites", systemImage: "star.fill")
                                 .font(.subheadline)
                                 .fontWeight(.semibold)
-                                .foregroundColor(.yellow)
+                                .themedForeground(.yellow)
 
                             LazyVGrid(columns: gridColumns, spacing: 12) {
                                 ForEach(favoriteManager.favoriteThemes()) { theme in
@@ -413,7 +591,7 @@ struct ThemeSettingsView: View {
                         Text("All Themes")
                             .font(.subheadline)
                             .fontWeight(.semibold)
-                            .foregroundColor(.secondary)
+                            .themedForeground(.secondary)
                     }
 
                     // Main theme grid
@@ -426,18 +604,17 @@ struct ThemeSettingsView: View {
                 }
                 .padding()
             }
+            #if !os(visionOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
             .id(searchText + filterMode.rawValue)
-            .onAppear {
-                scrollToSelectedTheme(proxy: proxy)
-            }
-            .onChange(of: editingMode) { _, _ in
+            .onChange(of: locateRequest) { _, _ in
                 scrollToSelectedTheme(proxy: proxy)
             }
         }
     }
 
     private func themeCard(_ theme: ThemeManager.ThemeInfo) -> some View {
-        let isSelected = isThemeSelected(theme)
         let isFavorite = favoriteManager.isFavorite(theme.id)
         return Button {
             selectTheme(theme)
@@ -454,13 +631,17 @@ struct ThemeSettingsView: View {
                     } label: {
                         Image(systemName: isFavorite ? "star.fill" : "star")
                             .font(.system(size: 14))
-                            .foregroundColor(isFavorite ? .yellow : .white.opacity(0.7))
+                            .foregroundColor(cardStarInk(theme, isFavorite: isFavorite))
                             .padding(6)
-                            .background(Color.black.opacity(0.3))
+                            .background(cardStarDisc)
                             .clipShape(Circle())
+                            .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 36, minHeight: 36)
                     }
                     .buttonStyle(.plain)
-                    .padding(4)
+                    .accessibilityLabel(isFavorite
+                        ? Text("Remove from Favorites")
+                        : Text("Add to Favorites"))
+                    .padding(PanelTouch.isTouchPlatform ? 0 : 4)
                 }
 
                 // Theme name
@@ -469,41 +650,45 @@ struct ThemeSettingsView: View {
                         .font(.caption)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                        .foregroundColor(.primary)
+                        .foregroundColor(sheetThemeColors?.rowLabels?.primary ?? .primary)
                     if theme.isCustom {
                         Text("Custom")
                             .font(.system(size: 9))
                             .fontWeight(.medium)
-                            .foregroundColor(.white)
+                            .foregroundColor(customBadgeInk)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
                             .background(Capsule().fill(.blue.opacity(0.7)))
                     }
                     Spacer()
-                    if isSelected {
+                    IfThemeSelected(name: theme.name, slot: editingMode) {
                         Image(systemName: "checkmark.circle.fill")
-                            .foregroundColor(.blue)
+                            .foregroundColor(rowIcon(.blue))
                             .font(.caption)
                     }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 6)
             }
+            .transformEnvironment(\.colorScheme) { scheme in
+                if let labels = sheetThemeColors?.rowLabels { scheme = labels.scheme }
+            }
             .background(sheetThemeColors?.rowBackground ?? Color(uiColor: .secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: 10))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .stroke(isSelected ? Color.blue : Color.clear, lineWidth: 2)
-            )
+            .overlay {
+                IfThemeSelected(name: theme.name, slot: editingMode) {
+                    RoundedRectangle(cornerRadius: 10).stroke(Color.blue, lineWidth: 2)
+                }
+            }
         }
         .buttonStyle(.plain)
-        .contextMenu { themeContextMenu(theme) }
+        .contextMenuWithIcons { themeContextMenu(theme) }
     }
 
     // MARK: - Theme Import
 
     private var themeImportNameSheet: some View {
-        NavigationView {
+        NavigationStack {
             Form {
                 Section {
                     TextField("Theme Name", text: $importName)
@@ -511,8 +696,10 @@ struct ThemeSettingsView: View {
                         .themedRow()
                 } header: {
                     Text("Name")
+                        .themedForeground(.secondary)
                 } footer: {
                     Text("Give your imported theme a name.")
+                        .themedForeground(.secondary)
                 }
             }
             .themedList()
@@ -520,14 +707,14 @@ struct ThemeSettingsView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
+                    PanelBarButton.close("Cancel") {
                         showingImportNameSheet = false
                         pendingImportURL = nil
                         importName = ""
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Import") {
+                    PanelBarButton.confirm("Import") {
                         performThemeImport()
                     }
                     .disabled(importName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -653,6 +840,42 @@ struct ThemeSettingsView: View {
         }
 
         return themes
+    }
+}
+
+// MARK: - Selection
+
+/// The room for the slot being edited. It follows the selection itself: were the page to read it,
+/// every change of theme would rebuild the whole list.
+private struct ThemeSettingsRoom: View {
+    let slot: ThemeSettingsView.ThemeEditingMode
+    let fold: ThemeRoomFold
+    let expandedHeight: CGFloat
+    let collapsedHeight: CGFloat
+    let slotSymbol: String?
+    let onLocate: () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @ObservedObject private var dayNightManager = DayNightThemeManager.shared
+
+    var body: some View {
+        let theme = slot.selectedTheme
+        ThemeRoomHeader(theme: theme, fold: fold, expandedHeight: expandedHeight, collapsedHeight: collapsedHeight,
+                        slotSymbol: slotSymbol, onLocate: onLocate)
+            .onChange(of: theme?.id) { _, _ in fold.themeChanged(reduceMotion: reduceMotion) }
+    }
+}
+
+/// Marks the row of the theme in use, following the selection on its own.
+private struct IfThemeSelected<Mark: View>: View {
+    let name: String
+    let slot: ThemeSettingsView.ThemeEditingMode
+    @ViewBuilder let mark: () -> Mark
+
+    @ObservedObject private var dayNightManager = DayNightThemeManager.shared
+
+    var body: some View {
+        if slot.selectedThemeName == name { mark() }
     }
 }
 

@@ -46,9 +46,14 @@ enum ASNResolver {
     }
 
     private static func performTXTLookup(_ queryName: String) -> GeoInfo? {
+        // Concurrent lookups must not share the global resolver state.
+        var state = __res_9_state.init()
+        guard res_9_ninit(&state) == 0 else { return nil }
+        defer { res_9_ndestroy(&state) }
+
         var answer = [UInt8](repeating: 0, count: 1024)
         // ns_c_in = 1 (Internet class), ns_t_txt = 16 (TXT record type)
-        let len = res_9_query(queryName, 1, 16, &answer, Int32(answer.count))
+        let len = res_9_nquery(&state, queryName, 1, 16, &answer, Int32(answer.count))
         guard len > 0 else { return nil }
 
         let responseLen = Int(len)
@@ -111,7 +116,8 @@ enum ASNResolver {
 
     /// Parse Team Cymru response: "12345 | 1.2.3.0/24 | US | arin | 2001-01-01"
     private static func parseASResponse(_ txt: String) -> GeoInfo? {
-        let parts = txt.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+        // The TXT answer arrives over unauthenticated DNS and is printed to the terminal.
+        let parts = txt.split(separator: "|").map { SSHBanner.terminalSafe(String($0)).trimmingCharacters(in: .whitespaces) }
         guard !parts.isEmpty else { return nil }
 
         let asNumber = parts[0].isEmpty ? "?" : "AS\(parts[0])"

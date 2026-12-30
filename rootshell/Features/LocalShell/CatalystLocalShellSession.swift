@@ -39,6 +39,7 @@ public class CatalystLocalShellSession: TerminalSession {
     public var isRunning = true
     var recoverySupported = false
     var recoveryAccepted = false
+    var workingDirectoryUnavailable = false
 
     // Callback-based output pattern (matches SSHSession)
     // NOTE: These callbacks may be called from a background thread (PTY read queue).
@@ -62,6 +63,9 @@ public class CatalystLocalShellSession: TerminalSession {
 
     // Write queue for PTY writes (prevents main thread blocking during large pastes)
     private let writeQueue = DispatchQueue(label: "com.rootshell.catalyst.write", qos: .userInitiated)
+    /// Checked on `writeQueue` before every write while a tmux gateway runs.
+    /// ROOTSHELL-TMUX (id=tmux-gateway-job-guard)
+    private let gatewayJobGate = GatewayJobGate()
     private var closeScheduled = false
 
     // Coalesced resize state (to avoid hammering the helper during live resizing)
@@ -189,6 +193,7 @@ public class CatalystLocalShellSession: TerminalSession {
 
                         session.recoverySupported = createResult.recoverySupported
                         session.recoveryAccepted = createResult.recoveryAccepted
+                        session.workingDirectoryUnavailable = createResult.workingDirectoryUnavailable
 
                         // Output monitoring is started by the caller after callbacks are configured
                         completion(.success(session))
@@ -212,6 +217,11 @@ public class CatalystLocalShellSession: TerminalSession {
         paneToken: String?,
         completion: @escaping (Result<CatalystLocalShellSession, Error>) -> Void
     ) {
+        var environment = SocketHelperConnection.extraShellEnvironment ?? [:]
+        if enableShellIntegration, SettingsStore.shared.value(Settings.SessionRestore.localShellHistory),
+           let paneToken, let id = UUID(uuidString: paneToken) {
+            environment["ROOTSHELL_HISTORY_DIR"] = LocalShellHistory.prepare(id, shell: shell)
+        }
         let request = NativeLocalShellSpawner.Request(
             rows: size.rows,
             cols: size.cols,
@@ -226,7 +236,7 @@ public class CatalystLocalShellSession: TerminalSession {
             termType: TerminalTypeSettings.local,
             version: TerminalIdentity.shortVersion,
             versionWithBuild: TerminalIdentity.version,
-            extraEnvironment: SocketHelperConnection.extraShellEnvironment
+            extraEnvironment: environment.isEmpty ? nil : environment
         )
         DispatchQueue.global(qos: .userInitiated).async {
             let result = Result { try NativeLocalShellSpawner.spawn(request) }
@@ -240,6 +250,7 @@ public class CatalystLocalShellSession: TerminalSession {
                         shell: shell
                     )
                     session.nativeShellPID = spawned.pid
+                    session.workingDirectoryUnavailable = spawned.workingDirectoryUnavailable
                     completion(.success(session))
                 case .failure(let error):
                     Ghostty.logger.error("Failed to start local shell: \(error.localizedDescription)")
@@ -389,8 +400,10 @@ public class CatalystLocalShellSession: TerminalSession {
 
         // Capture fd as value type for async dispatch
         let fd = masterFD
+        let gate = gatewayJobGate
 
         writeQueue.async {
+            guard gate.allowsWrite() else { return }
             Self.writeAll(fd: fd, data: data)
         }
     }
@@ -458,7 +471,49 @@ public class CatalystLocalShellSession: TerminalSession {
         guard isRunning, masterFD >= 0 else { return nil }
         let fd = masterFD
         let q = writeQueue
-        return { data in q.async { Self.writeAll(fd: fd, data: data) } }
+        let gate = gatewayJobGate
+        return { data in
+            q.async {
+                guard gate.allowsWrite() else { return }
+                Self.writeAll(fd: fd, data: data)
+            }
+        }
+    }
+
+    /// The PTY's foreground process group, for the pane's program identity.
+    func foregroundProcessGroup() -> pid_t? {
+        guard isRunning else { return nil }
+        return LocalForegroundProcessProbe.foregroundProcessGroup(masterFD: masterFD)
+    }
+
+    /// Guards writes while a tmux gateway runs in this terminal: the job in
+    /// the foreground now is the one speaking tmux. When the group leaves
+    /// the foreground or its last member exits, unread input is flushed, later
+    /// writes are dropped, and `onGone` runs once. See `TmuxGatewayJobGuard`.
+    /// ROOTSHELL-TMUX (id=tmux-gateway-job-guard)
+    func installGatewayJobGuard(onGone: @escaping @Sendable () -> Void) {
+        guard isRunning, masterFD >= 0 else { return }
+        let fd = masterFD
+        guard let jobGuard = TmuxGatewayJobGuard(
+            foregroundGroup: { LocalForegroundProcessProbe.foregroundProcessGroup(masterFD: fd) },
+            groupExists: TmuxGatewayJobGuard.processGroupExists,
+            flushInput: { _ = tcflush(fd, TCIFLUSH) },
+            onGone: onGone
+        ) else { return }
+        // On the write queue, so the flush comes after every write queued
+        // before the exit and before any queued after it.
+        let exitSource = DispatchSource.makeProcessSource(
+            identifier: jobGuard.gatewayGroup, eventMask: .exit, queue: writeQueue)
+        exitSource.setEventHandler { [weak jobGuard, writeQueue] in
+            jobGuard?.checkAfterLeaderExit(on: writeQueue)
+        }
+        gatewayJobGate.install(jobGuard, exitSource: exitSource)
+        exitSource.resume()
+    }
+
+    /// ROOTSHELL-TMUX (id=tmux-gateway-job-guard)
+    func removeGatewayJobGuard() {
+        gatewayJobGate.install(nil, exitSource: nil)
     }
 
     public func setSize(_ size: TerminalPTY.TerminalSize) throws {
@@ -596,10 +651,35 @@ public class CatalystLocalShellSession: TerminalSession {
         if masterFD >= 0, !closeScheduled {
             closeScheduled = true
             let fd = masterFD
-            writeQueue.async {
+            writeQueue.async { [gatewayJobGate] in
+                gatewayJobGate.install(nil, exitSource: nil)
                 close(fd)
             }
         }
+    }
+}
+
+/// The tmux gateway's write guard and the watch on its job's exit, shared
+/// with the write closures. ROOTSHELL-TMUX (id=tmux-gateway-job-guard)
+private nonisolated final class GatewayJobGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var jobGuard: TmuxGatewayJobGuard?
+    private var exitSource: DispatchSourceProcess?
+
+    func install(_ jobGuard: TmuxGatewayJobGuard?, exitSource: DispatchSourceProcess?) {
+        lock.lock()
+        let old = self.exitSource
+        self.jobGuard = jobGuard
+        self.exitSource = exitSource
+        lock.unlock()
+        old?.cancel()
+    }
+
+    func allowsWrite() -> Bool {
+        lock.lock()
+        let jobGuard = self.jobGuard
+        lock.unlock()
+        return jobGuard?.allowsWrite() ?? true
     }
 }
 

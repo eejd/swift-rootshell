@@ -67,6 +67,11 @@ final class TerminalSessionController {
         // plumbing (coalescer / gate / buffered writer) and runs on the
         // session's background queue, so it must not hop to the main actor.
         let outputSink = host.makeSessionOutputSink()
+        #if !targetEnvironment(macCatalyst)
+        if let local = session as? LocalShellSession {
+            local.embeddedTrzszOutput = host.terminalOutputPipeline.remoteOutput
+        }
+        #endif
         session.onOutputData = { outputSink($0) }
         session.onOutput = { outputSink(Data($0.utf8)) }
 
@@ -168,7 +173,7 @@ final class TerminalSessionController {
         }
 
         if case .ssh(let sshConfig) = host.terminalConnectionConfig,
-           sshConfig.authMethod.isSavedPassword || sshConfig.jumpHost?.authMethod.isSavedPassword == true {
+           sshConfig.authMethod.isSavedPassword || sshConfig.jumpChain.contains(where: { $0.authMethod.isSavedPassword }) {
             resolveSavedPasswordAndRetry(for: sshConfig)
             return true
         }
@@ -181,8 +186,8 @@ final class TerminalSessionController {
         case .ssh, .kubernetes, .console, .ec2Console, .mosh, .trzsz:
             assertionFailure("Direct session was not started by TerminalSessionController")
             return true
-        case .vnc:
-            // VNC panes are not terminal sessions; VNCPaneView owns its own
+        case .vnc, .kvm, .browser:
+            // Remote-screen panes are not terminal sessions; VNCPaneView owns its own
             // VNCSession. A terminal surface should never carry this config.
             return false
         case .local:
@@ -262,36 +267,11 @@ final class TerminalSessionController {
         }
 
         func checkSSHPasswordAndUpdate(_ sshConfig: inout SSHConfig) -> Bool {
-            if case .password(let pwd) = sshConfig.authMethod, pwd.isEmpty {
-                if SSHPasswordManager.shared.hasPassword(
-                    host: sshConfig.host,
-                    port: sshConfig.port,
-                    username: sshConfig.username
-                ) {
-                    sshConfig.authMethod = .savedPassword
-                } else {
-                    Ghostty.logger.info("SSH requires password - showing overlay")
-                    host.terminalRestorationState = .needsPassword(sshConfig)
-                    return false
-                }
-            }
-
-            if let jump = sshConfig.jumpHost,
-               case .password(let pwd) = jump.authMethod,
-               pwd.isEmpty {
-                if SSHPasswordManager.shared.hasPassword(
-                    host: jump.host,
-                    port: jump.port,
-                    username: jump.username
-                ) {
-                    var updatedJump = jump
-                    updatedJump.authMethod = .savedPassword
-                    sshConfig.jumpHost = updatedJump
-                } else {
-                    Ghostty.logger.info("SSH jump host requires password - showing overlay")
-                    host.terminalRestorationState = .needsPassword(sshConfig)
-                    return false
-                }
+            guard TerminalRestorationReconnector.fillSavedPasswords(&sshConfig) else {
+                // Password entry resumes from this config, keeping the saved-password fills.
+                Ghostty.logger.info("SSH requires password - showing overlay")
+                host.terminalRestorationState = .needsPassword(sshConfig)
+                return false
             }
             return true
         }
@@ -320,7 +300,6 @@ final class TerminalSessionController {
         Ghostty.logger.info("Auto-reconnecting restored terminal: \(host.terminalConnectionConfig.displayName)")
         ResumeDebugLogger.shared.log("pendingReconnection -> connectingFromRestore: uuid=\(host.terminalUUID.uuidString.prefix(8))")
         host.terminalRestorationState = .connectingFromRestore
-        host.terminalNotifyRestorationStateChanged()
         return true
     }
 
@@ -347,16 +326,17 @@ final class TerminalSessionController {
             fallbackConfig.authMethod = .password("")
         }
 
-        if var jump = fallbackConfig.jumpHost, jump.authMethod.isSavedPassword {
-            jump.authMethod = .password("")
-            fallbackConfig.jumpHost = jump
+        fallbackConfig.jumpChain = fallbackConfig.jumpChain.map { jump in
+            var jump = jump
+            if jump.authMethod.isSavedPassword { jump.authMethod = .password("") }
+            return jump
         }
 
         if host.terminalRestorationState == .pendingReconnection || host.terminalRestorationState == .connectingFromRestore {
             host.terminalRestorationState = .needsPassword(fallbackConfig)
-            host.terminalNotifyRestorationStateChanged()
         } else {
-            host.terminalClearProgressAndSpinner()
+            // Keep recovery available if the editor is busy or dismissed.
+            host.terminalShowSSHFailure(.authentication)
             host.terminalRequestAuthentication(fallbackConfig)
         }
     }
@@ -428,6 +408,8 @@ final class TerminalSessionController {
                 await launchEmbeddedSession(localSession, isRestoring)
 
                 self.responsePipeline.start(for: localSession)
+            } catch is CancellationError {
+                Ghostty.logger.info("Shell-launched session stopped before start")
             } catch {
                 Ghostty.logger.error("Failed to start shell-launched session: \(error)")
                 host.terminalSetError(error)
@@ -454,7 +436,9 @@ final class TerminalSessionController {
             // here so a restored/reconnected session never re-opens the editor.
             if let fileToOpen = host.terminalPendingFileToOpen {
                 localSession.startupFileToEdit = fileToOpen
+                localSession.startupEditorCommand = host.terminalPendingEditorCommand
                 host.terminalPendingFileToOpen = nil
+                host.terminalPendingEditorCommand = nil
             }
         }
         localSession.onEmbeddedConnectionConfigChanged = { [weak self, weak localSession] embeddedConfig in
@@ -491,7 +475,15 @@ final class TerminalSessionController {
         localSessionCreateGeneration &+= 1
         let generation = localSessionCreateGeneration
         let recovery = host.terminalLocalMultiplexerRecovery
-        let shell = LocalShellSettings.command
+        let shellOverride = host.terminalPendingLocalShellCommand
+        host.terminalPendingLocalShellCommand = nil
+        let shell: String?
+        if shellOverride == nil, recovery == nil, host.terminalRestorationState == .connectingFromRestore,
+           SettingsStore.shared.value(Settings.SessionRestore.localShellHistory) {
+            shell = LocalShellHistory.restoredShell(host.terminalUUID, fallback: LocalShellSettings.command)
+        } else {
+            shell = shellOverride ?? LocalShellSettings.command
+        }
         Ghostty.logger.info("Creating Catalyst shell session: \(surfaceSize.cols)x\(surfaceSize.rows), cwd=\(workingDirectory ?? "nil"), shell=\(shell ?? "login")")
 
         CatalystLocalShellSession.create(
@@ -501,7 +493,7 @@ final class TerminalSessionController {
             pixelHeight: surfacePixels.height,
             workingDirectory: workingDirectory,
             shell: shell,
-            enableShellIntegration: true,
+            enableShellIntegration: shellOverride == nil,
             paneToken: host.terminalUUID.uuidString,
             recoveryAttachment: recovery
         ) { [weak self] result in
@@ -522,8 +514,13 @@ final class TerminalSessionController {
                 session.startMonitoring()
                 self.responsePipeline.start(for: session)
                 // Taken now so a later restore/reconnect never re-runs it.
-                let startupCommand = host.terminalPendingStartupCommand
+                let pendingCommand = host.terminalPendingStartupCommand
                 host.terminalPendingStartupCommand = nil
+                // The shell fell back to HOME (the helper prints why); the command targeted another directory.
+                let startupCommand = session.workingDirectoryUnavailable ? nil : pendingCommand
+                if startupCommand == nil, pendingCommand?.isEmpty == false {
+                    Ghostty.logger.warning("Skipping startup command: cwd \(workingDirectory ?? "nil") unavailable")
+                }
 
                 Task {
                     do {
@@ -567,22 +564,6 @@ final class TerminalSessionController {
         case .ssh(let sshConfig):
             let sshSession = SSHSessionFactory.createSession(
                 pty: newPTY, config: sshConfig, paneToken: host.terminalUUID.uuidString)
-
-            sshSession.onError = { [weak self] error in
-                Task { @MainActor in
-                    guard let self, let host = self.host else { return }
-                    let isAuthError = (error as? SSHError)?.isAuthenticationRelated == true ||
-                        ((error as? SSHJumpError)?.isJumpHostError == false &&
-                         error.localizedDescription.lowercased().contains("authentication"))
-
-                    if isAuthError {
-                        host.terminalClearProgressAndSpinner()
-                        host.terminalRequestAuthentication(sshConfig)
-                    } else {
-                        host.terminalHandleSessionError(error, prefix: "SSH Error")
-                    }
-                }
-            }
 
             if let sshTerminalSession = sshSession as? SSHTerminalSession {
                 sshTerminalSession.onHostKeyValidation = { [weak self] request in
@@ -802,7 +783,14 @@ final class TerminalSessionController {
                     switch state {
                     case .running:
                         hasBeenRunning = true
-                        host.terminalProgressFinish(.clearIfSpinnerRan)
+                        if trzszSession.wasResumed {
+                            // Cleanup contains ED (ESC[J). It would be replayed
+                            // after the attach redraw and erase the restored UI.
+                            // Match the embedded tssh resume path: stop silently.
+                            host.terminalProgressReset()
+                        } else {
+                            host.terminalProgressFinish(.clearIfSpinnerRan)
+                        }
                         for raw in trzszSession.consumeAuthBanners() {
                             let rendered = SSHBanner.renderAuthBanner(raw)
                             if !rendered.isEmpty { host.terminalWriteToGhostty(rendered) }
@@ -894,6 +882,10 @@ final class TerminalSessionController {
         // reconnect attempt, and the old subscription points at the replaced
         // session.
         host.terminalNotifySessionDidChange()
+        // A new tmux client is answered the moment its first output arrives,
+        // which is before start() returns.
+        let isTmuxGateway = host.terminalHasTmuxController
+        if isTmuxGateway { responsePipeline.start(for: newSession) }
         try await newSession.start()
 
         // Cancellation is cooperative: "Cancel Recovery" (or pause on
@@ -905,7 +897,7 @@ final class TerminalSessionController {
             throw CancellationError()
         }
 
-        responsePipeline.start(for: newSession)
+        if !isTmuxGateway { responsePipeline.start(for: newSession) }
         historyRecorder.start(connectionConfig: host.terminalConnectionConfig) { [weak self] in
             self?.session
         }
@@ -938,6 +930,7 @@ final class TerminalSessionController {
                 }
 
                 if let citadelSession = sshSession as? CitadelSSHSession {
+                    citadelSession.limitsHandshakeSilence = host.terminalHasTmuxController || host.terminalCarriesRex
                     citadelSession.onKeyboardInteractiveChallenge = { [weak self] challenge in
                         guard let self, let host = self.host else { return nil }
                         return await host.terminalHandleKeyboardInteractive(challenge)
@@ -1003,7 +996,7 @@ final class TerminalSessionController {
             host.terminalWireAgentForwardingApprovals(on: trzszSession)
             return trzszSession
 
-        case .local, .shellLaunchedSSH, .shellLaunchedMosh, .shellLaunchedTrzsz, .trzszTransfer, .vnc:
+        case .local, .shellLaunchedSSH, .shellLaunchedMosh, .shellLaunchedTrzsz, .trzszTransfer, .vnc, .kvm, .browser:
             throw ReconnectionError.unsupportedSessionType
         }
     }
@@ -1042,14 +1035,15 @@ final class TerminalSessionController {
         Task { @MainActor [weak self, weak session] in
             try? await Task.sleep(nanoseconds: 100_000_000)
 
-            guard let self, let session, let host = self.host else { return }
+            guard let self, let session, self.session === session, let host = self.host else { return }
             guard host.terminalSurfaceAvailable else {
                 Ghostty.logger.error("Surface not ready, cannot start session")
                 return
             }
 
+            let restoring = host.terminalRestorationState == .connectingFromRestore
             do {
-                if host.terminalRestorationState == .connectingFromRestore {
+                if restoring {
                     if let moshSession = session as? MoshSession {
                         try await moshSession.start(restoringFromTerminalId: host.terminalUUID)
                     } else if let trzszSession = session as? TrzszSession {
@@ -1064,6 +1058,12 @@ final class TerminalSessionController {
                     }
                 } else {
                     try await session.start()
+                }
+                guard self.session === session else { return }
+                if case .ssh = connectionConfig {
+                    // Both SSH backends call onError and throw on startup. Let
+                    // catch own that failure and only listen for later errors here.
+                    self.wireStandardError(on: session, prefix: "SSH Error")
                 }
                 if case .local = connectionConfig {
                     let command = host.terminalPendingStartupCommand
@@ -1085,14 +1085,29 @@ final class TerminalSessionController {
             } catch is CancellationError {
                 Ghostty.logger.info("Session start cancelled (tab closing)")
             } catch {
+                guard self.session === session, !Task.isCancelled else { return }
                 Ghostty.logger.error("Failed to start session: \(error)")
                 host.terminalSetError(error)
 
-                if let sshError = error as? SSHError, sshError.isAuthenticationRelated,
+                if case .ssh(let config) = connectionConfig {
+                    let failure = SSHConnectionFailure(error)
+                    if !restoring {
+                        host.terminalShowSSHFailure(failure)
+                        host.terminalWriteToGhostty("\r\n\(SSHBanner.terminalSafe(error.localizedDescription))\r\n")
+                    } else if failure == .authentication {
+                        host.terminalOutputPipeline.cancelScrollbackRestoreGate()
+                        host.terminalClearProgressAndSpinner()
+                        host.terminalRestorationState = .needsAuthentication
+                        host.terminalRequestAuthentication(config)
+                    } else {
+                        host.terminalHandleSessionError(error, prefix: "SSH Error")
+                    }
+                } else if let sshError = error as? SSHError, sshError.isAuthenticationRelated,
                    let config = connectionConfig.sshConfig {
                     host.terminalRequestAuthentication(config)
                 } else {
-                    host.terminalWriteToGhostty("\r\n❌ Connection failed: \(error.localizedDescription)\r\n")
+                    // The description can carry server text (e.g. a channel-open refusal).
+                    host.terminalWriteToGhostty("\r\n❌ Connection failed: \(SSHBanner.terminalSafe(error.localizedDescription))\r\n")
                 }
             }
         }
@@ -1165,6 +1180,11 @@ final class TerminalSessionController {
 
     func clearGatewayFastPath() {
         responsePipeline.clearGatewayFastPath()
+        #if targetEnvironment(macCatalyst)
+        // Control mode is over: the shell's input is the shell's again.
+        // ROOTSHELL-TMUX (id=tmux-gateway-job-guard)
+        (session as? CatalystLocalShellSession)?.removeGatewayJobGuard()
+        #endif
     }
 
     func startConnectionSuccessTimer(connectionConfig: ConnectionConfig) {

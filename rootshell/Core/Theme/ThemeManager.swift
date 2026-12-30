@@ -149,14 +149,9 @@ final class ThemeManager {
             // Common patterns for theme families
             let components = name.split(separator: " ")
 
-            // If only one word, that's the family
-            if components.count == 1 {
-                return name
-            }
-
-            // For multi-word names, use first word as family
-            // This handles: "Catppuccin Mocha", "Gruvbox Dark", "Solarized Light", etc.
-            return String(components[0])
+            // First word is the family: "Catppuccin Mocha", "Gruvbox Dark", "Dracula".
+            // An empty or all-space name (a restored backup can carry one) has no words.
+            return components.first.map(String.init) ?? name
         }
 
         static func == (lhs: ThemeInfo, rhs: ThemeInfo) -> Bool {
@@ -246,6 +241,12 @@ final class ThemeManager {
         if keys.contains(Settings.Theme.selected.name) {
             currentTheme = SettingsStore.shared.get(Settings.Theme.selected)
         }
+    }
+
+    /// Colors for the theme a tab or window shows after overrides.
+    func resolvedColors(tabId: UUID?, windowId: String?) -> ThemeInfo.ThemeColors? {
+        let (name, _) = ThemeOverrideManager.shared.resolveTheme(tabId: tabId, windowId: windowId)
+        return name == currentTheme ? currentThemeInfo?.colors : themeInfo(for: name)?.colors
     }
 
     /// Get ThemeInfo for a specific theme name, parsing the single backing file

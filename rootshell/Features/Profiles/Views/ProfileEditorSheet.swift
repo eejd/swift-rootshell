@@ -89,6 +89,7 @@ struct ProfileEditorSheet: View {
     // Manager
     private var profileManager: ConnectionProfileManager { ConnectionProfileManager.shared }
     @ObservedObject private var locationDiaryManager = LocationDiaryManager.shared
+    @ObservedObject private var sshKeyManager = SSHKeyManager.shared
 
     // Editing state
     @State private var name: String = ""
@@ -98,7 +99,20 @@ struct ProfileEditorSheet: View {
     @State private var folderPath: String = ""
     @State private var tags: Set<String> = []
     @State private var newTag: String = ""
-    @FocusState private var isTagFieldFocused: Bool
+
+    private enum Field: Hashable {
+        case name, host, username, port, authentication, advanced, tag
+    }
+
+    @FocusState private var focusedField: Field?
+    @State private var attemptedSave = false
+
+    private var usesSSH: Bool {
+        switch connectionProtocol {
+        case .ssh, .mosh, .trzsz: true
+        case .local, .vnc, .kvm, .browser: false
+        }
+    }
 
     // Connection protocol state
     @State private var localConfig = LocalProfileConfig()
@@ -112,9 +126,18 @@ struct ProfileEditorSheet: View {
     // Screen Sharing (VNC) state — form fields shared with the connect form
     @State private var vncForm = VNCFormState()
     @State private var hasExistingVNCPassword: Bool = false
+    @State private var kvmForm = KVMFormState()
+    @State private var browserConfig = BrowserProfileConfig()
+    @State private var hasExistingKVMPassword: Bool = false
+    @State private var hasExistingKVMHostPassword: Bool = false
+    /// The Screen Sharing or KVM route the saved-password status above was
+    /// read for. Turning Save Password off removes that route's password only,
+    /// never one the edited route may share with another profile.
+    @State private var loadedPasswordRoute: RemoteScreenRoute?
     @State private var trzszTransportMode: ProfileTransportMode = .default
     @State private var trzszMTU: String = ""
     @State private var trzszConnectTimeoutSec: String = ""
+    @State private var moshPorts = ""
     @State private var trzszPortMin: String = ""
     @State private var trzszPortMax: String = ""
     @State private var trzszServerPath: String = ""
@@ -126,21 +149,14 @@ struct ProfileEditorSheet: View {
     @State private var username: String = ""
     @State private var authMethod: AuthMethodType = .key
     @State private var selectedKeyID: UUID?
-    @State private var hasExistingPassword: Bool = false
+    // A synced primary key may resolve to a different UUID on this device.
+    @State private var loadedKeyID: UUID?
+    @State private var savedPasswordKey: String?
     @State private var isChangingPassword: Bool = false  // true when editing existing password
     @State private var newPassword: String = ""
 
-    // Jump host state
-    @State private var tsshRelay: TSSHRelaySettings?
-    @State private var useJumpHost: Bool = false
-    @State private var jumpHost: String = ""
-    @State private var jumpPort: String = "22"
-    @State private var jumpUsername: String = ""
-    @State private var jumpAuthMethod: AuthMethodType = .key
-    @State private var jumpKeyID: UUID?
-    @State private var hasExistingJumpPassword: Bool = false
-    @State private var isChangingJumpPassword: Bool = false  // true when editing existing jump password
-    @State private var newJumpPassword: String = ""
+    // Jump hosts, in connection order
+    @State private var jumpHops: [JumpHostDraft] = []
 
     // Port forwarding state
     @State private var portForwards: [PortForwardConfig.PortForward] = []
@@ -175,6 +191,11 @@ struct ProfileEditorSheet: View {
     // herdr auto-attach (mutually exclusive with enableTmux via the picker)
     @State private var enableHerdr: Bool = false
     @State private var enableZmx: Bool = false
+    @State private var enableHerdrCore: Bool = false
+    // The host's Rex server (in the same picker)
+    @State private var enableRex: Bool = false
+    @State private var rexServerKind: RexServerKind = .rex
+    @State private var rexSessionJoinMode: RexSessionJoinMode = .server
 
     // Globals the multiplexer captions fall back to. Observed rather than read
     // directly so the captions refresh when Settings change; the values
@@ -212,6 +233,7 @@ struct ProfileEditorSheet: View {
     @State private var showingFolderPicker: Bool = false
     @State private var showingShortcutEditor: Bool = false
     @State private var errorMessage: String?
+    @State private var saveFailure: String?
 
     /// Draft keyboard shortcut for this profile. nil = no shortcut (the default).
     /// Applied to KeybindManager only when the profile is saved.
@@ -220,6 +242,8 @@ struct ProfileEditorSheet: View {
 
     // Existing profile (nil for new)
     private let existingProfile: ConnectionProfile?
+    /// Seeds the form only. All save paths still create a fresh profile.
+    private var duplicateSource: ConnectionProfile?
     private let initialFolderPath: String
     private let historyEntry: SSHConnectionHistoryEntry?
 
@@ -260,18 +284,6 @@ struct ProfileEditorSheet: View {
             set: { authMethod = $0 ? .keyboardInteractive : .password }
         )
     }
-    private var jumpMethodSelection: Binding<AuthMethodType> {
-        Binding(
-            get: { jumpAuthMethod == .keyboardInteractive ? .password : jumpAuthMethod },
-            set: { jumpAuthMethod = $0 }
-        )
-    }
-    private var jumpUsesKeyboardInteractive: Binding<Bool> {
-        Binding(
-            get: { jumpAuthMethod == .keyboardInteractive },
-            set: { jumpAuthMethod = $0 ? .keyboardInteractive : .password }
-        )
-    }
 
     /// Create a new profile
     init(folderPath: String = "", embedded: Bool = false) {
@@ -287,6 +299,16 @@ struct ProfileEditorSheet: View {
         self.initialFolderPath = profile.folderPath
         self.historyEntry = nil
         self.embedded = embedded
+    }
+
+    init(duplicating profile: ConnectionProfile, embedded: Bool = false) {
+        self.init(folderPath: profile.folderPath, embedded: embedded)
+        duplicateSource = profile
+    }
+
+    private var editorTitle: LocalizedStringKey {
+        if duplicateSource != nil { return "Duplicate Profile" }
+        return existingProfile == nil ? "New Profile" : "Edit Profile"
     }
 
     /// Create a profile from a history entry
@@ -307,97 +329,75 @@ struct ProfileEditorSheet: View {
         }
     }
 
-    @ViewBuilder
     private var formContent: some View {
-        Form {
-            // Profile Info Section
-            profileInfoSection
+        // Read the sheet's own bar. The window can use a different edge, and
+        // folding must keep the same form, draft and keyboard focus.
+        PanelSideRailReader { inRail in
+            editorForm(inRail: inRail)
+        }
+    }
 
-            // Organization Section
-            organizationSection
-
-            appearanceSection
-
-            if connectionProtocol == .local {
-                localConnectionSection
-            } else if connectionProtocol == .vnc {
-                // Screen Sharing: protocol picker plus the shared VNC form
-                // sections; the SSH-specific sections don't apply.
-                vncConnectionSection
-                VNCConnectionFormSections(
-                    form: $vncForm,
-                    hasSavedPassword: hasExistingVNCPassword
-                )
-            } else {
-                // Connection Section
-                connectionSection
-
-                // Advanced TSSH Section (only for TSSH protocol)
-                if connectionProtocol == .trzsz {
-                    advancedTSSHSection
+    private func editorForm(inRail: Bool) -> some View {
+        ScrollViewReader { proxy in
+            Form {
+                profileInfoSection
+                connectionSections
+                organizationSection
+                appearanceSection
+                if usesSSH {
+                    sshOptions
                 }
-
-                // Device Override Section (only when editing a profile with an override)
-                deviceOverrideSection
-
-                // Jump Host Section
-                jumpHostSection
-
-                // Agent Forwarding Section
-                agentForwardingSection
-
-                // GPG Agent Forwarding Section — SSH / tssh only. Mosh's
-                // UDP transport doesn't carry the Unix-socket forward
-                // channel the GPG agent rides on, so showing the toggle
-                // there is misleading.
-                if connectionProtocol != .mosh {
-                    gpgAgentForwardingSection
-                    askpassSection
-                }
-
-                // Port Forwarding Section
-                portForwardingSection
-
-                #if !CHINA_BUILD
-                // VPN Section (SSH and TSSH only, not Mosh)
-                if connectionProtocol != .mosh {
-                    vpnSection
-                }
-                #endif
-
-                // Terminal Options Section
-                terminalOptionsSection
             }
-
-            // Error display
-            if let errorMessage {
-                Section {
-                    Text(errorMessage)
-                        .foregroundColor(.red)
-                        .themedRow()
+            .themedList()
+            #if !os(visionOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
+            .navigationTitle(editorTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                if !embedded {
+                    ToolbarItem(placement: .cancellationAction) {
+                        if inRail {
+                            Button("Cancel", systemImage: "xmark") { dismiss() }
+                        } else {
+                            Button("Cancel") { dismiss() }
+                        }
+                    }
                 }
+
+                ToolbarItem(placement: .confirmationAction) {
+                    if inRail {
+                        Button("Save", systemImage: "checkmark") { attemptSave(using: proxy) }
+                            .buttonStyle(.borderedProminent)
+                    } else {
+                        Button("Save") { attemptSave(using: proxy) }
+                    }
+                }
+            }
+            .alert(duplicateSource == nil ? "Couldn’t Save Profile" : "Couldn’t Save Copy", isPresented: Binding(
+                get: { saveFailure != nil },
+                set: { if !$0 { saveFailure = nil } }
+            )) {
+                Button("Retry") { Task { @MainActor in attemptSave(using: proxy) } }
+                Button("Keep Editing", role: .cancel) {}
+            } message: {
+                Text(saveFailure ?? "")
             }
         }
-        .themedList()
-        .navigationTitle(existingProfile == nil ? "New Profile" : "Edit Profile")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            if !embedded {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
-                }
-            }
-
-            ToolbarItem(placement: .confirmationAction) {
-                Button("Save") { saveProfile() }
-                    .disabled(!isFormValid)
-            }
+        .alert("Error", isPresented: Binding(
+            get: { errorMessage != nil },
+            set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
         }
         .onAppear {
             loadExistingProfile()
         }
         .task { await ThemeManager.shared.ensureThemesLoaded() }
         .onChange(of: connectionProtocol) { oldValue, newValue in
+            attemptedSave = false
             carryEndpointAcrossProtocolChange(from: oldValue, to: newValue)
         }
         .navigationDestination(isPresented: $showingIconPicker) {
@@ -460,66 +460,186 @@ struct ProfileEditorSheet: View {
     /// Host used for the website-icon option; VNC profiles keep their
     /// endpoint in vncForm, not the SSH host field
     private var iconHost: String {
-        connectionProtocol == .vnc ? vncForm.hostname : host
+        switch connectionProtocol {
+        case .vnc: vncForm.hostname
+        case .kvm: kvmForm.hostname
+        case .browser: browserConfig.homepageURL?.host() ?? ""
+        default: host
+        }
     }
 
+    private var profileAccent: Color { sheetThemeColors?.accentColor ?? .accentColor }
+
     private var profileInfoSection: some View {
-        Section("Profile Info") {
-            TextField("Name", text: $name)
-                .autocapitalization(.words)
-                .themedRow()
-
-            validationMessage(nameValidationMessage)
-
-            TextField("Notes (optional)", text: $notes, axis: .vertical)
-                .lineLimit(2...4)
-                .themedRow()
-
-            HStack {
-                Text("Icon")
-                Spacer()
+        Section {
+            HStack(spacing: 14) {
                 Button {
                     showingIconPicker = true
                 } label: {
-                    HStack {
-                        ProfileIconView(
-                            storageString: iconName,
-                            tint: colorTag.map(color(for:)) ?? .accentColor,
-                            host: iconHost
-                        )
-                        Text(ProfileIconCatalog.displayName(for: ProfileIcon(storageString: iconName)))
-                            .foregroundColor(.secondary)
-                            .lineLimit(1)
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .contentShape(Rectangle())
+                    let tint = colorTag.map(color(for:)) ?? profileAccent
+                    ProfileIconView(storageString: iconName, tint: tint, size: 24, host: iconHost)
+                        .frame(width: 48, height: 48)
+                        .background(tint.opacity(0.13), in: RoundedRectangle(cornerRadius: 13))
+                        .overlay(alignment: .bottomTrailing) {
+                            Image(systemName: "pencil.circle.fill")
+                                .font(.system(size: 18))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, profileAccent)
+                                .offset(x: 3, y: 3)
+                        }
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Choose Icon")
+                .accessibilityValue(ProfileIconCatalog.displayName(for: ProfileIcon(storageString: iconName)))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    TextField("Name", text: $name)
+                        .font(.headline)
+                        .autocapitalization(.words)
+                        .focused($focusedField, equals: .name)
+                        .submitLabel(usesSSH ? .next : .done)
+                        .onSubmit { focusedField = usesSSH ? .host : nil }
+                    validationMessage(nameValidationMessage)
+                }
+            }
+            .padding(.vertical, 4)
+            .themedRow()
+            .id(Field.name)
+
+            protocolPickerRow
+        } footer: {
+            if let protocolConversionNotice { Text(protocolConversionNotice) }
+        }
+    }
+
+    private var colorPicker: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text("Color")
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 0) {
+                    colorOptions
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 44), spacing: 0)], spacing: 0) {
+                    colorOptions
+                }
+                .frame(maxWidth: 5 * 44)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private var colorOptions: some View {
+        colorButton(nil, label: "None")
+        ForEach(ProfileColorTag.allCases, id: \.self) { tag in
+            colorButton(tag, label: tag.displayName)
+        }
+    }
+
+    private func colorButton(_ tag: ProfileColorTag?, label: LocalizedStringKey) -> some View {
+        let selected = colorTag == tag
+        return Button {
+            colorTag = tag
+        } label: {
+            Circle()
+                .fill(tag.map(color(for:)) ?? .clear)
+                .frame(width: 26, height: 26)
+                .overlay {
+                    if tag == nil {
+                        Image(systemName: "circle.slash")
+                            .font(.system(size: 25))
+                            .foregroundStyle(.secondary)
+                    }
+                    if selected {
+                        Circle().strokeBorder(.primary, lineWidth: 2).padding(-5)
+                    }
+                }
+                .frame(minWidth: 44, minHeight: 44)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    // MARK: - Organization Section
+
+    private var organizationSection: some View {
+        Section("Organization") {
+            Button {
+                showingFolderPicker = true
+            } label: {
+                LabeledContent("Folder") {
+                    HStack(spacing: 6) {
+                        Text(folderPath.isEmpty ? String(localized: "None") : folderPath)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .themedRow()
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Tags")
+                if !tags.isEmpty {
+                    FlowLayout(spacing: 6) {
+                        ForEach(tags.sorted(), id: \.self) { tag in
+                            Button {
+                                tags.remove(tag)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Text(tag)
+                                        .lineLimit(2)
+                                        .truncationMode(.middle)
+                                    Image(systemName: "xmark.circle.fill")
+                                }
+                                .font(.subheadline)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 7)
+                                .background(profileAccent.opacity(0.13), in: RoundedRectangle(cornerRadius: 12))
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove tag \(tag)")
+                        }
+                    }
+                }
+                HStack {
+                    TextField("Add tag...", text: $newTag)
+                        .autocapitalization(.none)
+                        .autocorrectionDisabled()
+                        .focused($focusedField, equals: .tag)
+                        .onSubmit { addTag() }
+
+                    Button {
+                        addTag()
+                        focusedField = .tag
+                    } label: {
+                        Image(systemName: "plus.circle.fill")
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Add tag")
+                }
             }
             .themedRow()
 
-            HStack {
-                Text("Color")
-                Spacer()
-                colorPicker
-            }
-            .themedRow()
+            TextField("Notes (optional)", text: $notes, axis: .vertical)
+                .lineLimit(1...5)
+                .themedRow()
 
             Button {
                 presentShortcutEditor()
             } label: {
-                HStack {
-                    Text("Keyboard Shortcut")
-                        .foregroundColor(.primary)
-                    Spacer()
-                    Text(draftShortcut?.symbolDescription ?? String(localized: "None"))
-                        .font(.system(.body, design: .monospaced))
-                        .foregroundColor(.secondary)
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
+                LabeledContent("Keyboard Shortcut") {
+                    HStack(spacing: 6) {
+                        Text(draftShortcut?.symbolDescription ?? String(localized: "None"))
+                            .font(.system(.body, design: .monospaced))
+                        Image(systemName: "chevron.right").font(.caption)
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -528,120 +648,62 @@ struct ProfileEditorSheet: View {
         }
     }
 
-    private var colorPicker: some View {
-        HStack(spacing: 8) {
-            // None option
-            Button {
-                colorTag = nil
-            } label: {
-                Circle()
-                    .stroke(Color.secondary, lineWidth: 1)
-                    .frame(width: 20, height: 20)
-                    .overlay {
-                        if colorTag == nil {
-                            Image(systemName: "checkmark")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
-                        }
-                    }
-            }
-            .buttonStyle(.plain)
-
-            ForEach(ProfileColorTag.allCases, id: \.self) { tag in
-                Button {
-                    colorTag = tag
-                } label: {
-                    Circle()
-                        .fill(color(for: tag))
-                        .frame(width: 20, height: 20)
-                        .overlay {
-                            if colorTag == tag {
-                                Image(systemName: "checkmark")
-                                    .font(.caption2)
-                                    .foregroundColor(.white)
-                            }
-                        }
+    @ViewBuilder
+    private var connectionSections: some View {
+        switch connectionProtocol {
+        case .local:
+            localConnectionSection
+        case .vnc:
+            VNCConnectionFormSections(form: $vncForm, hasSavedPassword: hasExistingVNCPassword)
+        case .kvm:
+            KVMConnectionFormSections(
+                form: $kvmForm,
+                hasSavedPassword: hasExistingKVMPassword,
+                showsHostPassword: true,
+                hasSavedHostPassword: hasExistingKVMHostPassword
+                    && (duplicateSource == nil || sameComputerAsSource(try? kvmForm.buildConfig()))
+            )
+        case .browser:
+            BrowserProfileFormSections(config: $browserConfig)
+        case .ssh, .mosh, .trzsz:
+            connectionSection
+            if connectionProtocol == .trzsz {
+                advancedTSSHSection
+            } else if connectionProtocol == .mosh {
+                Section {
+                    MoshPortField(text: $moshPorts, fallback: MoshConfig.preferredUDPPorts)
+                        .id(Field.advanced)
+                } footer: {
+                    Text("Leave blank to use the UDP port range from Roam settings.")
                 }
-                .buttonStyle(.plain)
             }
+            deviceOverrideSection
         }
     }
 
-    // MARK: - Organization Section
-
-    private var organizationSection: some View {
-        Section("Organization") {
-            HStack {
-                Text("Folder")
-                Spacer()
-                Button {
-                    showingFolderPicker = true
-                } label: {
-                    HStack {
-                        Text(folderPath.isEmpty ? String(localized: "None", comment: "Profile folder: no folder selected") : folderPath)
-                            .foregroundColor(folderPath.isEmpty ? .secondary : .primary)
-                        Image(systemName: "chevron.right")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            }
-            .themedRow()
-
-            // Tags
-            VStack(alignment: .leading, spacing: 16) {
-                Text("Tags")
-
-                if !tags.isEmpty {
-                    FlowLayout(spacing: 10) {
-                        ForEach(Array(tags).sorted(), id: \.self) { tag in
-                            HStack(spacing: 4) {
-                                Text(tag)
-                                    .font(.caption)
-                                Button {
-                                    tags.remove(tag)
-                                } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .font(.caption)
-                                }
-                                .buttonStyle(.borderless)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 8)
-                            .background(Color.accentColor.opacity(0.15))
-                            .cornerRadius(12)
-                        }
-                    }
-                }
-
-                HStack {
-                    TextField("Add tag...", text: $newTag)
-                        .autocapitalization(.none)
-                        .focused($isTagFieldFocused)
-                        .onSubmit {
-                            addTag()
-                        }
-
-                    Button {
-                        isTagFieldFocused = true
-                    } label: {
-                        Image(systemName: "plus.circle.fill")
-                            .frame(minWidth: 44, minHeight: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.borderless)
-                }
-            }
-            .themedRow()
+    @ViewBuilder
+    private var sshOptions: some View {
+        jumpHostSection
+        agentForwardingSection
+        // Mosh's UDP transport doesn't carry Unix-socket forwarding.
+        if connectionProtocol != .mosh {
+            gpgAgentForwardingSection
+            askpassSection
         }
+        portForwardingSection
+        #if !CHINA_BUILD
+        if connectionProtocol != .mosh {
+            vpnSection
+        }
+        #endif
+        terminalOptionsSection
     }
-
-    // MARK: - Connection Section
 
     private var appearanceSection: some View {
-        Section("Appearance") {
+        Section {
+            colorPicker
+                .themedRow()
+
             Picker("Theme", selection: $profileThemeName) {
                 Text("Use Default").tag("")
                 if !profileThemeName.isEmpty,
@@ -653,16 +715,15 @@ struct ProfileEditorSheet: View {
                 }
             }
             .themedRow()
+        } header: {
+            Text("Appearance")
+        } footer: {
             Text("Applied to the entire tab when this profile opens, including split panes.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .themedRow()
         }
     }
 
     private var localConnectionSection: some View {
         Section {
-            protocolPickerRow
             Picker("Platform", selection: $localConfig.platform) {
                 ForEach(LocalProfileConfig.Platform.allCases, id: \.self) { platform in
                     Text(platform.displayName).tag(platform)
@@ -689,13 +750,9 @@ struct ProfileEditorSheet: View {
                 .themedRow()
         } header: {
             Text("Local Shell")
-        } footer: {
-            if let protocolConversionNotice { Text(protocolConversionNotice) }
         }
     }
 
-    /// Protocol picker row shared by the SSH connection section and the
-    /// Screen Sharing section (which replaces the SSH fields entirely).
     private var protocolPickerRow: some View {
         Picker("Protocol", selection: $connectionProtocol) {
             ForEach(ConnectionProtocol.allCases, id: \.self) { proto in
@@ -703,21 +760,8 @@ struct ProfileEditorSheet: View {
             }
         }
         .pickerStyle(.menu)
+        .padding(.vertical, 4)
         .themedRow()
-    }
-
-    /// Minimal connection section for Screen Sharing profiles: just the
-    /// protocol picker; VNCConnectionFormSections renders the rest.
-    private var vncConnectionSection: some View {
-        Section {
-            protocolPickerRow
-        } header: {
-            Text("Connection")
-        } footer: {
-            if let protocolConversionNotice {
-                Text(protocolConversionNotice)
-            }
-        }
     }
 
     /// Crossing the SSH, Screen Sharing, or Local Shell boundary replaces
@@ -725,6 +769,11 @@ struct ProfileEditorSheet: View {
     private var protocolConversionNotice: String? {
         guard let existing = existingProfile,
               existing.connectionProtocol != connectionProtocol else { return nil }
+        if connectionProtocol == .kvm || existing.connectionProtocol == .kvm {
+            return String(
+                localized: "Saving replaces this profile's connection settings with \(connectionProtocol.displayName) settings.",
+                comment: "Profile editor footer shown when converting to or from a KVM profile")
+        }
         if connectionProtocol == .local {
             if existing.connectionProtocol == .vnc {
                 return String(localized: "Saving replaces this profile's Screen Sharing settings with Local Shell settings.")
@@ -750,34 +799,39 @@ struct ProfileEditorSheet: View {
 
     private var connectionSection: some View {
         Section {
-            protocolPickerRow
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Hostname", text: $host)
+                    .autocapitalization(.none)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                    .focused($focusedField, equals: .host)
+                    .submitLabel(.next)
+                    .onSubmit { focusedField = .username }
+                validationMessage(hostValidationMessage)
+            }
+            .themedRow()
+            .id(Field.host)
 
-            TextField("Hostname", text: $host)
-                .autocapitalization(.none)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-                .themedRow()
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("Username", text: $username)
+                    .autocapitalization(.none)
+                    .autocorrectionDisabled()
+                    .focused($focusedField, equals: .username)
+                validationMessage(usernameValidationMessage)
+            }
+            .themedRow()
+            .id(Field.username)
 
-            validationMessage(hostValidationMessage)
-
-            HStack {
-                Text("Port")
-                Spacer()
+            LabeledContent("Port") {
                 TextField("22", text: $port)
                     .keyboardType(.numberPad)
                     .multilineTextAlignment(.trailing)
-                    .frame(width: 80)
+                    .focused($focusedField, equals: .port)
             }
             .themedRow()
-
-            validationMessage(portValidationMessage)
-
-            TextField("Username", text: $username)
-                .autocapitalization(.none)
-                .autocorrectionDisabled()
+            .id(Field.port)
+            validationMessage(portValidationMessage, immediate: true)
                 .themedRow()
-
-            validationMessage(usernameValidationMessage)
 
             Picker("Authentication", selection: targetMethodSelection) {
                 ForEach(authMethodPickerCases, id: \.self) { method in
@@ -785,11 +839,13 @@ struct ProfileEditorSheet: View {
                 }
             }
             .themedRow()
+            .id(Field.authentication)
 
             if authMethod == .key {
                 sshKeyPicker(selection: $selectedKeyID, hint: targetKeyHint)
                     .themedRow()
                 validationMessage(targetKeyValidationMessage)
+                    .themedRow()
             }
 
             if authMethod == .password || authMethod == .keyboardInteractive {
@@ -817,7 +873,7 @@ struct ProfileEditorSheet: View {
                 } else if hasExistingPassword {
                     HStack {
                         Label("Password saved", systemImage: "checkmark.circle.fill")
-                            .foregroundColor(.green)
+                            .themedForeground(.green)
                         Spacer()
                         Button("Change") {
                             isChangingPassword = true
@@ -825,9 +881,11 @@ struct ProfileEditorSheet: View {
                         .buttonStyle(.borderless)
                     }
                     .themedRow()
-                    Button("Remove Saved Password", role: .destructive, action: removeTargetPassword)
-                        .font(.subheadline)
-                        .themedRow()
+                    if duplicateSource == nil {
+                        Button("Remove Saved Password", role: .destructive, action: removeTargetPassword)
+                            .font(.subheadline)
+                            .themedRow()
+                    }
                 } else {
                     Button {
                         isChangingPassword = true
@@ -840,12 +898,7 @@ struct ProfileEditorSheet: View {
         } header: {
             Text("Connection")
         } footer: {
-            VStack(alignment: .leading, spacing: 6) {
-                if let protocolConversionNotice {
-                    Text(protocolConversionNotice)
-                }
-                connectionSectionFooter
-            }
+            connectionSectionFooter
         }
     }
 
@@ -864,7 +917,7 @@ struct ProfileEditorSheet: View {
                 }
             } else if authMethod == .key {
                 if let keyID = selectedKeyID,
-                   !SSHKeyManager.shared.savedKeys.contains(where: { $0.id == keyID }) {
+                   !sshKeyManager.savedKeys.contains(where: { $0.id == keyID }) {
                     Text("This key was configured on another device. Select a local key above, or connect — you'll be prompted to choose a device-specific key.")
                 }
             } else if authMethod == .none {
@@ -884,43 +937,31 @@ struct ProfileEditorSheet: View {
                     }
                 }
 
-                HStack {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Connection timeout (seconds)")
-                    Spacer()
                     TextField("Default (30)", text: $trzszConnectTimeoutSec)
                         .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 140)
                 }
                 Text("Controls tssh connection, reconnection, and stream-opening timeouts. Shorter values allow failed connection attempts to retry sooner. Applies to terminal and VPN connections when a new transport is created.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                HStack {
-                    Text("MTU")
-                    Spacer()
+                LabeledContent("MTU") {
                     TextField("Default (1400)", text: $trzszMTU)
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
-                        .frame(width: 140)
                 }
 
-                HStack {
-                    Text("Port Min")
-                    Spacer()
+                LabeledContent("Port Min") {
                     TextField("Default (\(TrzszConfig.preferredUDPPortMin))", text: $trzszPortMin)
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
-                        .frame(width: 140)
                 }
 
-                HStack {
-                    Text("Port Max")
-                    Spacer()
+                LabeledContent("Port Max") {
                     TextField("Default (\(TrzszConfig.preferredUDPPortMax))", text: $trzszPortMax)
                         .keyboardType(.numberPad)
                         .multilineTextAlignment(.trailing)
-                        .frame(width: 140)
                 }
 
                 TextField("tsshd Binary (e.g. /usr/local/bin/tsshd)", text: $trzszServerPath)
@@ -930,14 +971,17 @@ struct ProfileEditorSheet: View {
                 if let warning = trzszAdvancedWarning {
                     Text(warning)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .themedForeground(.red)
                 }
             }
             .themedRow()
+            .id(Field.advanced)
         } header: {
             Text("TSSH")
         } footer: {
-            Text("An empty connection timeout uses 30 seconds. Other empty fields inherit from Settings > Roam. tsshd Binary is the full path to the executable on the remote host (e.g. /usr/local/bin/tsshd); leave empty to find tsshd via PATH.")
+            if showAdvancedTSSH {
+                Text("An empty connection timeout uses 30 seconds. Other empty fields inherit from Settings > Roam. tsshd Binary is the full path to the executable on the remote host (e.g. /usr/local/bin/tsshd); leave empty to find tsshd via PATH.")
+            }
         }
     }
 
@@ -965,6 +1009,12 @@ struct ProfileEditorSheet: View {
 
     // MARK: - Device Override Section
 
+    private func jumpOverrideKeys(_ override: DeviceKeyOverride) -> [(hopIndex: Int, keyID: UUID)] {
+        let extra = (override.extraJumpHostKeyIDs ?? [:]).compactMap { key, id in Int(key).map { ($0, id) } }
+        let first = override.jumpHostKeyID.map { [(0, $0)] } ?? []
+        return (first + extra).sorted { $0.0 < $1.0 }.map { (hopIndex: $0.0, keyID: $0.1) }
+    }
+
     @ViewBuilder
     private var deviceOverrideSection: some View {
         if let override = deviceOverride, let profile = existingProfile {
@@ -973,22 +1023,24 @@ struct ProfileEditorSheet: View {
                     HStack {
                         Label("Device Key", systemImage: "iphone")
                         Spacer()
-                        if let key = SSHKeyManager.shared.findKey(id: overrideKeyID) {
+                        if let key = sshKeyManager.findKey(id: overrideKeyID) {
                             Text(key.name).foregroundStyle(.secondary)
                         } else {
-                            Text("Key missing").foregroundStyle(.red)
+                            Text("Key missing").themedForeground(.red)
                         }
                     }
                     .themedRow()
                 }
-                if let jumpOverrideKeyID = override.jumpHostKeyID {
+                ForEach(jumpOverrideKeys(override), id: \.hopIndex) { entry in
                     HStack {
-                        Label("Jump Host Device Key", systemImage: "iphone")
+                        Label(entry.hopIndex == 0 ? String(localized: "Jump Host Device Key")
+                                                  : String(localized: "Jump Host \(entry.hopIndex + 1) Device Key"),
+                              systemImage: "iphone")
                         Spacer()
-                        if let key = SSHKeyManager.shared.findKey(id: jumpOverrideKeyID) {
+                        if let key = sshKeyManager.findKey(id: entry.keyID) {
                             Text(key.name).foregroundStyle(.secondary)
                         } else {
-                            Text("Key missing").foregroundStyle(.red)
+                            Text("Key missing").themedForeground(.red)
                         }
                     }
                     .themedRow()
@@ -1019,115 +1071,20 @@ struct ProfileEditorSheet: View {
 
     private var jumpHostSection: some View {
         Section {
-            Toggle("Use Jump Host", isOn: $useJumpHost)
-                .themedRow()
-
-            if useJumpHost {
-                if connectionProtocol == .trzsz { TSSHRelayForm(settings: $tsshRelay) }
-                TextField("Jump Hostname", text: $jumpHost)
-                    .autocapitalization(.none)
-                    .autocorrectionDisabled()
-                    .keyboardType(.URL)
-                    .themedRow()
-
-                validationMessage(jumpHostValidationMessage)
-
-                HStack {
-                    Text("Jump Port")
-                    Spacer()
-                    TextField("22", text: $jumpPort)
-                        .keyboardType(.numberPad)
-                        .multilineTextAlignment(.trailing)
-                        .frame(width: 80)
+            JumpHostListSection(
+                hops: $jumpHops,
+                mode: duplicateSource == nil ? .profile : .duplicate,
+                showsRelay: connectionProtocol == .trzsz,
+                targetName: trimmedHost,
+                defaultDraft: {
+                    JumpHostDraft(username: trimmedUsername, authMethod: .key,
+                                  selectedKeyID: selectedKeyID ?? sshKeyManager.primaryDefaultKeyID)
                 }
-                .themedRow()
-
-                validationMessage(jumpPortValidationMessage)
-
-                TextField("Jump Username", text: $jumpUsername)
-                    .autocapitalization(.none)
-                    .autocorrectionDisabled()
-                    .themedRow()
-
-                validationMessage(jumpUsernameValidationMessage)
-
-                Picker("Jump Authentication", selection: jumpMethodSelection) {
-                    ForEach(authMethodPickerCases, id: \.self) { method in
-                        Text(method.displayName).tag(method)
-                    }
-                }
-                .themedRow()
-
-                if jumpAuthMethod == .key {
-                    sshKeyPicker(selection: $jumpKeyID, hint: jumpKeyHint)
-                        .themedRow()
-                    validationMessage(jumpKeyValidationMessage)
-                }
-
-                if jumpAuthMethod == .password || jumpAuthMethod == .keyboardInteractive {
-                    Toggle("Keyboard-Interactive (2FA / OTP)", isOn: jumpUsesKeyboardInteractive)
-                        .themedRow()
-                }
-
-                if jumpAuthMethod == .keyboardInteractive {
-                    Text("The jump host will prompt for credentials, such as a one-time code.")
-                        .font(.caption)
-                        .foregroundColor(.secondary)
-                        .themedRow()
-                }
-
-                if jumpAuthMethod == .password {
-                    if isChangingJumpPassword {
-                        SecureField(hasExistingJumpPassword ? "Enter new password" : "Enter password", text: $newJumpPassword)
-                            .themedRow()
-                        Button("Cancel") {
-                            newJumpPassword = ""
-                            isChangingJumpPassword = false
-                        }
-                        .foregroundColor(.secondary)
-                        .themedRow()
-                    } else if hasExistingJumpPassword {
-                        HStack {
-                            Label("Password saved", systemImage: "checkmark.circle.fill")
-                                .foregroundColor(.green)
-                            Spacer()
-                            Button("Change") {
-                                isChangingJumpPassword = true
-                            }
-                            .buttonStyle(.borderless)
-                        }
-                        .themedRow()
-                        Button("Remove Saved Password", role: .destructive, action: removeJumpPassword)
-                            .font(.subheadline)
-                            .themedRow()
-                    } else {
-                        Button {
-                            isChangingJumpPassword = true
-                        } label: {
-                            Label("Save Password...", systemImage: "key.fill")
-                        }
-                        .themedRow()
-                    }
-                }
-
-                if connectionProtocol == .trzsz {
-                    TSSHRelayAdvancedForm(settings: $tsshRelay)
-                }
-            }
+            )
         } header: {
-            Text("Jump Host")
+            Text("Jump Hosts")
         } footer: {
-            if useJumpHost && jumpAuthMethod == .password {
-                if isChangingJumpPassword {
-                    Text("Enter password to save securely in Keychain.")
-                } else if hasExistingJumpPassword {
-                    Text("Jump host password stored securely in Keychain.")
-                } else {
-                    Text("Jump host password will be prompted on connect.")
-                }
-            } else {
-                Text("Connect through an intermediate server (bastion/proxy)")
-            }
+            Text("Connect through intermediate servers (bastion/proxy), in order.")
         }
     }
 
@@ -1150,7 +1107,8 @@ struct ProfileEditorSheet: View {
                             Text(mode.displayName).tag(mode)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    .labelsHidden()
 
                     Text(agentApprovalMode.description)
                         .font(.caption)
@@ -1160,7 +1118,7 @@ struct ProfileEditorSheet: View {
                 .themedRow()
 
                 // Key selection
-                let keys = SSHKeyManager.shared.savedKeys
+                let keys = sshKeyManager.savedKeys
                 if keys.isEmpty {
                     HStack {
                         Image(systemName: "key.slash")
@@ -1176,25 +1134,7 @@ struct ProfileEditorSheet: View {
 
                     if !agentForwardAllKeys {
                         ForEach(keys) { key in
-                            Button(action: {
-                                if agentSelectedKeyIDs.contains(key.id) {
-                                    agentSelectedKeyIDs.remove(key.id)
-                                } else {
-                                    agentSelectedKeyIDs.insert(key.id)
-                                }
-                            }) {
-                                HStack {
-                                    Image(systemName: agentSelectedKeyIDs.contains(key.id) ? "checkmark.circle.fill" : "circle")
-                                        .foregroundColor(agentSelectedKeyIDs.contains(key.id) ? .accentColor : .secondary)
-                                    Text(key.name)
-                                    Spacer()
-                                    Text(key.keyType.shortName)
-                                        .font(.caption)
-                                        .foregroundColor(.secondary)
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
+                            KeySelectionRow(key: key, selection: $agentSelectedKeyIDs, accent: profileAccent)
                             .themedRow()
                         }
                     }
@@ -1220,7 +1160,8 @@ struct ProfileEditorSheet: View {
                             Text(mode.displayName).tag(mode)
                         }
                     }
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
+                    .labelsHidden()
                     Text(gpgAgentApprovalMode.description)
                         .font(.caption)
                         .foregroundColor(.secondary)
@@ -1258,13 +1199,13 @@ struct ProfileEditorSheet: View {
                 // SSH keys with cached keygrips qualify alongside any
                 // imported GPG keys; the agent treats both as signing
                 // sources via the same Assuan path.
-                let gpgEligibleSSHKeys = SSHKeyManager.shared.savedKeys.filter { $0.gpgKeygripHex != nil }
+                let gpgEligibleSSHKeys = sshKeyManager.savedKeys.filter { $0.gpgKeygripHex != nil }
                 let gpgKeys = GPGKeyManager.shared.savedKeys
 
                 if gpgEligibleSSHKeys.isEmpty && gpgKeys.isEmpty {
                     HStack {
                         Image(systemName: "exclamationmark.triangle")
-                            .foregroundColor(.orange)
+                            .themedForeground(.orange)
                         Text("No keys available for GPG forwarding")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
@@ -1276,23 +1217,11 @@ struct ProfileEditorSheet: View {
 
                     if !gpgForwardAllKeys {
                         ForEach(gpgEligibleSSHKeys) { key in
-                            gpgPickerRow(
-                                id: key.id,
-                                name: key.name,
-                                fingerprint: key.colonFormattedFingerprint,
-                                badge: "SSH",
-                                badgeColor: .blue
-                            )
+                            KeySelectionRow(key: key, selection: $gpgSelectedKeyIDs, accent: profileAccent)
                             .themedRow()
                         }
                         ForEach(gpgKeys) { key in
-                            gpgPickerRow(
-                                id: key.id,
-                                name: key.name,
-                                fingerprint: key.shortPrimaryFingerprint,
-                                badge: "GPG",
-                                badgeColor: .purple
-                            )
+                            KeySelectionRow(gpgKey: key, selection: $gpgSelectedKeyIDs, accent: profileAccent)
                             .themedRow()
                         }
                     }
@@ -1312,46 +1241,6 @@ struct ProfileEditorSheet: View {
         } footer: {
             Text("Programs on the server can ask for a password with `rootshell-askpass`. Each request opens a sheet you can fill from your password manager.")
         }
-    }
-
-    /// Shared row renderer for the GPG forwarding key picker —
-    /// same shape used by SSHConnectionView. Badge differentiates
-    /// SSH keys (promoted via cached keygrip) from imported GPG keys.
-    private func gpgPickerRow(
-        id: UUID,
-        name: String,
-        fingerprint: String,
-        badge: String,
-        badgeColor: Color
-    ) -> some View {
-        Button {
-            if gpgSelectedKeyIDs.contains(id) {
-                gpgSelectedKeyIDs.remove(id)
-            } else {
-                gpgSelectedKeyIDs.insert(id)
-            }
-        } label: {
-            HStack(spacing: 10) {
-                Image(systemName: gpgSelectedKeyIDs.contains(id) ? "checkmark.circle.fill" : "circle")
-                    .foregroundColor(gpgSelectedKeyIDs.contains(id) ? .accentColor : .secondary)
-                Text(name)
-                Text(badge)
-                    .font(.caption2.bold())
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(badgeColor.opacity(0.18))
-                    .foregroundColor(badgeColor)
-                    .clipShape(Capsule())
-                Spacer()
-                Text(fingerprint)
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Port Forwarding Section
@@ -1489,10 +1378,12 @@ struct ProfileEditorSheet: View {
            !HostCAManager.shared.hasCA(forHost: trimmedHost) {
             return trimmedHost
         }
-        if useJumpHost, let jumpPort = resolvedJumpPort, !trimmedJumpHost.isEmpty,
-           KnownHostsManager.shared.getHost(hostname: trimmedJumpHost, port: jumpPort) == nil,
-           !HostCAManager.shared.hasCA(forHost: trimmedJumpHost) {
-            return trimmedJumpHost
+        for hop in jumpHops {
+            if let hopPort = hop.portNumber, !hop.trimmedHost.isEmpty,
+               KnownHostsManager.shared.getHost(hostname: hop.trimmedHost, port: hopPort) == nil,
+               !HostCAManager.shared.hasCA(forHost: hop.trimmedHost) {
+                return hop.trimmedHost
+            }
         }
         return nil
     }
@@ -1502,7 +1393,7 @@ struct ProfileEditorSheet: View {
         guard authMethod == .key, let keyID = selectedKeyID else {
             return false
         }
-        let savedKeys = SSHKeyManager.shared.savedKeys
+        let savedKeys = sshKeyManager.savedKeys
         guard let keyMeta = savedKeys.first(where: { $0.id == keyID }) else {
             return false
         }
@@ -1539,11 +1430,17 @@ struct ProfileEditorSheet: View {
         Binding(
             get: { TmuxLaunchSelection(tmuxEnabled: enableTmux, mode: effectiveTmuxAutoMode,
                                        herdrEnabled: enableHerdr, zmxEnabled: enableZmx,
-                                       herdrMode: effectiveHerdrAutoMode) },
+                                       herdrMode: effectiveHerdrAutoMode,
+                                       herdrCoreEnabled: enableHerdrCore && connectionProtocol != .mosh,
+                                       rexEnabled: enableRex && connectionProtocol != .mosh,
+                                       rexServerKind: rexServerKind) },
             set: { sel in
                 enableTmux = sel.tmuxEnabled
                 enableHerdr = sel.herdrEnabled
                 enableZmx = sel.zmxEnabled
+                enableHerdrCore = sel.herdrCoreEnabled
+                enableRex = sel.rexEnabled
+                rexServerKind = sel == .rootplex ? .rootplex : .rex
                 if sel.tmuxEnabled { tmuxAutoMode = sel.mode }
                 if sel.herdrEnabled { herdrAutoMode = sel.herdrMode }
             }
@@ -1590,6 +1487,11 @@ struct ProfileEditorSheet: View {
                 if connectionProtocol != .mosh {
                     Text("herdr (control)").tag(TmuxLaunchSelection.herdrControl)
                 }
+                if connectionProtocol != .mosh {
+                    Text("herdr-core").tag(TmuxLaunchSelection.herdrCore)
+                    Text("rootplex").tag(TmuxLaunchSelection.rootplex)
+                    Text("Rex").tag(TmuxLaunchSelection.rex)
+                }
                 Text("zmx").tag(TmuxLaunchSelection.zmx)
             }
             .pickerStyle(.menu)
@@ -1623,6 +1525,14 @@ struct ProfileEditorSheet: View {
                     .themedRow()
             } else if enableHerdr {
                 Text("Attach to or create herdr session \"\(multiplexerCaptionSessionName)\" on connect")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .themedRow()
+            } else if tmuxLaunchSelection.wrappedValue.rexEnabled {
+                RexSessionJoinPicker(mode: $rexSessionJoinMode, preferredName: multiplexerCaptionSessionName)
+                    .themedRow()
+            } else if tmuxLaunchSelection.wrappedValue == .herdrCore {
+                Text("List the terminals in herdr-core session \"\(multiplexerCaptionSessionName)\" on connect")
                     .font(.caption)
                     .foregroundColor(.secondary)
                     .themedRow()
@@ -1661,7 +1571,7 @@ struct ProfileEditorSheet: View {
                         Text(mode.displayName).tag(mode)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 Text(launchCommandMode == .initialCommandWithPTY
                      ? "Runs as the initial remote command with a PTY, like ssh -t host command."
                      : "Command sent as input after connecting. Runs inside tmux if enabled.")
@@ -1676,7 +1586,7 @@ struct ProfileEditorSheet: View {
 
     @ViewBuilder
     private func sshKeyPicker(selection: Binding<UUID?>, hint: KeyResolutionHint? = nil) -> some View {
-        let keys = SSHKeyManager.shared.savedKeys
+        let keys = sshKeyManager.savedKeys
         let selectedMissing = selection.wrappedValue != nil
             && !keys.contains(where: { $0.id == selection.wrappedValue })
 
@@ -1685,6 +1595,9 @@ struct ProfileEditorSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Key not available on this device")
                         .font(.subheadline)
+                    if let advice = hint?.availabilityAdvice {
+                        Text(advice).font(.caption).foregroundStyle(.secondary)
+                    }
                     if let name = hint?.keyName {
                         Text("Original: \(name)")
                             .font(.caption).foregroundStyle(.secondary)
@@ -1697,16 +1610,15 @@ struct ProfileEditorSheet: View {
                 }
             } icon: {
                 Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
+                    .themedForeground(.orange)
             }
         }
         if keys.isEmpty {
-            HStack {
-                Text("No SSH keys")
-                    .foregroundColor(.secondary)
-                Spacer()
-                NavigationLink("Add Key") {
-                    SSHKeyManagementView()
+            NavigationLink {
+                SSHKeyManagementView()
+            } label: {
+                LabeledContent("No SSH keys") {
+                    Text("Add Key").foregroundStyle(.tint)
                 }
             }
         } else {
@@ -1723,16 +1635,18 @@ struct ProfileEditorSheet: View {
 
     private var targetKeyHint: KeyResolutionHint? {
         guard let keyID = selectedKeyID else { return nil }
-        return existingProfile?.sshConfig.keyResolutionHints?[keyID.uuidString]
-    }
-
-    private var jumpKeyHint: KeyResolutionHint? {
-        guard let keyID = jumpKeyID else { return nil }
-        return existingProfile?.sshConfig.keyResolutionHints?[keyID.uuidString]
-            ?? existingProfile?.sshConfig.jumpHost?.keyResolutionHints?[keyID.uuidString]
+        return (existingProfile ?? duplicateSource)?.sshConfig.keyResolutionHints?[keyID.uuidString]
     }
 
     // MARK: - Password Actions
+
+    // A copied or edited profile can point to a different account. Keep
+    // the saved marker only while the draft still names that account.
+    private var hasExistingPassword: Bool {
+        guard let savedPasswordKey, let port = resolvedPort else { return false }
+        return savedPasswordKey == SSHSavedPassword.makeConnectionKey(
+            host: trimmedHost, port: port, username: trimmedUsername)
+    }
 
     private func startEditingPassword() {
         isChangingPassword = true
@@ -1754,34 +1668,9 @@ struct ProfileEditorSheet: View {
             username: trimmedUsername
         )
         try? SSHPasswordManager.shared.deletePassword(connectionKey: key)
-        hasExistingPassword = false
+        savedPasswordKey = nil
         isChangingPassword = false
         newPassword = ""
-    }
-
-    private func startEditingJumpPassword() {
-        isChangingJumpPassword = true
-    }
-
-    private func cancelEditingJumpPassword() {
-        newJumpPassword = ""
-        isChangingJumpPassword = false
-    }
-
-    private func removeJumpPassword() {
-        guard let port = resolvedJumpPort else {
-            errorMessage = jumpPortValidationMessage
-            return
-        }
-        let key = SSHSavedPassword.makeConnectionKey(
-            host: trimmedJumpHost,
-            port: port,
-            username: trimmedJumpUsername
-        )
-        try? SSHPasswordManager.shared.deletePassword(connectionKey: key)
-        hasExistingJumpPassword = false
-        isChangingJumpPassword = false
-        newJumpPassword = ""
     }
 
     // MARK: - Validation
@@ -1795,25 +1684,55 @@ struct ProfileEditorSheet: View {
         Int(trzszConnectTimeoutSec.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
-    private var isFormValid: Bool {
-        if connectionProtocol == .local { return nameValidationMessage == nil }
-        if connectionProtocol == .vnc {
-            return nameValidationMessage == nil && vncForm.isValid
-        }
-        return nameValidationMessage == nil &&
-        hostValidationMessage == nil &&
-        portValidationMessage == nil &&
-        usernameValidationMessage == nil &&
-        targetKeyValidationMessage == nil &&
-        (connectionProtocol != .trzsz || isTrzszTimeoutValid) &&
-        (!useJumpHost || isJumpHostValid)
+    private var moshPortInput: MoshPortRange.Input {
+        connectionProtocol == .mosh ? MoshPortRange.Input(moshPorts) : .inherit
     }
 
-    private var isJumpHostValid: Bool {
-        jumpHostValidationMessage == nil &&
-        jumpPortValidationMessage == nil &&
-        jumpUsernameValidationMessage == nil &&
-        jumpKeyValidationMessage == nil
+    private var firstInvalidField: Field? {
+        if nameValidationMessage != nil { return .name }
+        guard usesSSH else { return nil }
+        if hostValidationMessage != nil { return .host }
+        if usernameValidationMessage != nil { return .username }
+        if portValidationMessage != nil { return .port }
+        if targetKeyValidationMessage != nil { return .authentication }
+        if moshPortInput == .invalid { return .advanced }
+        if connectionProtocol == .trzsz && !isTrzszTimeoutValid { return .advanced }
+        return nil
+    }
+
+    private func attemptSave(using proxy: ScrollViewProxy) {
+        attemptedSave = true
+        if let field = firstInvalidField {
+            if field == .advanced && connectionProtocol == .trzsz { showAdvancedTSSH = true }
+            proxy.scrollTo(field, anchor: .center)
+            focusedField = field == .authentication || field == .advanced ? nil : field
+            return
+        }
+
+        // The remote screen builders provide specific errors without persisting
+        // passwords. Their forms also require complete saved-password hops.
+        do {
+            switch connectionProtocol {
+            case .vnc where !vncForm.isValid:
+                _ = try vncForm.buildConfig()
+                errorMessage = String(localized: "Please enter the jump host details.")
+                return
+            case .kvm where !kvmForm.isValid:
+                _ = try kvmForm.buildConfig()
+                errorMessage = kvmForm.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? String(localized: "Username is required.")
+                    : String(localized: "Please enter the jump host details.")
+                return
+            default:
+                break
+            }
+        } catch {
+            errorMessage = (error as? VNCFormState.BuildError)?.message ?? error.localizedDescription
+            return
+        }
+
+        addTag()
+        saveProfile()
     }
 
     private var trimmedName: String {
@@ -1828,20 +1747,8 @@ struct ProfileEditorSheet: View {
         username.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var trimmedJumpHost: String {
-        jumpHost.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var trimmedJumpUsername: String {
-        jumpUsername.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
     private var resolvedPort: Int? {
         resolvedPort(from: port)
-    }
-
-    private var resolvedJumpPort: Int? {
-        resolvedPort(from: jumpPort)
     }
 
     private func resolvedPort(from text: String) -> Int? {
@@ -1852,54 +1759,33 @@ struct ProfileEditorSheet: View {
     }
 
     private var nameValidationMessage: String? {
-        trimmedName.isEmpty ? "Name is required." : nil
+        trimmedName.isEmpty ? String(localized: "Name is required.") : nil
     }
 
     private var hostValidationMessage: String? {
-        trimmedHost.isEmpty ? "Hostname is required." : nil
+        trimmedHost.isEmpty ? String(localized: "Hostname is required.") : nil
     }
 
     private var portValidationMessage: String? {
-        resolvedPort == nil ? "Port must be between 1 and 65535, or blank for 22." : nil
+        resolvedPort == nil ? String(localized: "Port must be between 1 and 65535, or blank for 22.") : nil
     }
 
     private var usernameValidationMessage: String? {
-        trimmedUsername.isEmpty ? "Username is required." : nil
+        trimmedUsername.isEmpty ? String(localized: "Username is required.") : nil
     }
 
     private var targetKeyValidationMessage: String? {
         authMethod == .key && selectedKeyID == nil
-            ? "Select an SSH key or choose another authentication method."
-            : nil
-    }
-
-    private var jumpHostValidationMessage: String? {
-        useJumpHost && trimmedJumpHost.isEmpty ? "Jump hostname is required." : nil
-    }
-
-    private var jumpPortValidationMessage: String? {
-        useJumpHost && resolvedJumpPort == nil
-            ? "Jump port must be between 1 and 65535, or blank for 22."
-            : nil
-    }
-
-    private var jumpUsernameValidationMessage: String? {
-        useJumpHost && trimmedJumpUsername.isEmpty ? "Jump username is required." : nil
-    }
-
-    private var jumpKeyValidationMessage: String? {
-        useJumpHost && jumpAuthMethod == .key && jumpKeyID == nil
-            ? "Select an SSH key for the jump host or choose another authentication method."
+            ? String(localized: "Select an SSH key or choose another authentication method.")
             : nil
     }
 
     @ViewBuilder
-    private func validationMessage(_ message: String?) -> some View {
-        if let message {
+    private func validationMessage(_ message: String?, immediate: Bool = false) -> some View {
+        if let message, attemptedSave || immediate {
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.red)
-                .themedRow()
+                .themedForeground(.red)
         }
     }
 
@@ -1912,6 +1798,21 @@ struct ProfileEditorSheet: View {
         from oldValue: ConnectionProtocol,
         to newValue: ConnectionProtocol
     ) {
+        // KVM keeps only the hostname in common with the other forms.
+        if newValue == .kvm {
+            if kvmForm.hostname.isEmpty {
+                kvmForm.hostname = oldValue == .vnc ? vncForm.hostname : host
+            }
+            return
+        }
+        if oldValue == .kvm {
+            if newValue == .vnc, vncForm.hostname.isEmpty {
+                vncForm.hostname = kvmForm.hostname
+            } else if newValue != .local, newValue != .vnc, host.isEmpty {
+                host = kvmForm.hostname
+            }
+            return
+        }
         // SSH / Roam / tssh all share one field set, so nothing to carry.
         guard oldValue != .local, newValue != .local,
               (oldValue == .vnc) != (newValue == .vnc) else { return }
@@ -1934,17 +1835,10 @@ struct ProfileEditorSheet: View {
         ConnectionEndpoint(
             host: host,
             username: username,
-            usesJumpHost: useJumpHost,
-            jumpHost: jumpHost,
-            jumpPort: jumpPort,
-            jumpUsername: jumpUsername,
-            jumpAuthMethod: Self.sharedAuthType(jumpAuthMethod),
-            jumpKeyID: jumpKeyID,
-            jumpHasSavedPassword: hasExistingJumpPassword,
+            jumpHops: jumpHops,
             hasHostBoundSecret: hasExistingPassword
                 || !newPassword.isEmpty
-                || hasExistingJumpPassword
-                || !newJumpPassword.isEmpty
+                || jumpHops.contains { $0.hasSavedPassword || !$0.password.isEmpty }
         )
     }
 
@@ -1952,37 +1846,7 @@ struct ProfileEditorSheet: View {
         host = endpoint.host
         username = endpoint.username
 
-        useJumpHost = endpoint.usesJumpHost
-        guard endpoint.usesJumpHost else {
-            hasExistingJumpPassword = false
-            return
-        }
-        jumpHost = endpoint.jumpHost
-        jumpPort = endpoint.jumpPort
-        jumpUsername = endpoint.jumpUsername
-        jumpAuthMethod = Self.editorAuthType(endpoint.jumpAuthMethod)
-        jumpKeyID = endpoint.jumpKeyID
-        hasExistingJumpPassword = endpoint.jumpHasSavedPassword
-    }
-
-    /// The editor and the Screen Sharing form spell the same auth choices
-    /// with two enums; map explicitly rather than leaning on raw values.
-    private static func sharedAuthType(_ method: AuthMethodType) -> SSHConnectionView.AuthType {
-        switch method {
-        case .password: return .password
-        case .key: return .key
-        case .keyboardInteractive: return .keyboardInteractive
-        case .none: return .none
-        }
-    }
-
-    private static func editorAuthType(_ method: SSHConnectionView.AuthType) -> AuthMethodType {
-        switch method {
-        case .password: return .password
-        case .key: return .key
-        case .keyboardInteractive: return .keyboardInteractive
-        case .none: return .none
-        }
+        jumpHops = endpoint.jumpHops
     }
 
     // MARK: - Actions
@@ -2032,15 +1896,16 @@ struct ProfileEditorSheet: View {
         guard !didLoadProfile else { return }
         didLoadProfile = true
 
-        // Check for existing profile first
-        if let profile = existingProfile {
-            name = profile.name
+        if let profile = existingProfile ?? duplicateSource {
+            name = duplicateSource == nil ? profile.name : String(localized: "\(profile.name) (Copy)")
             notes = profile.notes ?? ""
             iconName = profile.iconName ?? "star.fill"
             colorTag = profile.colorTag
             folderPath = profile.folderPath
             tags = profile.tags
-            draftShortcut = KeybindManager.shared.keybind(forProfileID: profile.id)?.sequence
+            if existingProfile != nil {
+                draftShortcut = KeybindManager.shared.keybind(forProfileID: profile.id)?.sequence
+            }
 
             // Load connection protocol and transport mode
             connectionProtocol = profile.connectionProtocol
@@ -2054,10 +1919,31 @@ struct ProfileEditorSheet: View {
             if profile.connectionProtocol == .vnc {
                 if let vncConfig = profile.vncConfig {
                     vncForm = VNCFormState(config: vncConfig)
-                    hasExistingVNCPassword = VNCPasswordManager.shared.hasPassword(for: vncConfig)
+                    if existingProfile != nil {
+                        loadedPasswordRoute = vncConfig.currentRoute
+                        hasExistingVNCPassword = VNCPasswordManager.shared.savedState(for: vncConfig) == .saved
+                    }
                 }
                 return
             }
+            if profile.connectionProtocol == .browser {
+                browserConfig = profile.browserConfig ?? BrowserProfileConfig()
+                return
+            }
+            if profile.connectionProtocol == .kvm {
+                if let kvmConfig = profile.kvmConfig {
+                    kvmForm = KVMFormState(config: kvmConfig)
+                    if existingProfile != nil {
+                        loadedPasswordRoute = kvmConfig.currentRoute
+                        hasExistingKVMPassword = VNCPasswordManager.kvm.savedState(for: kvmConfig) == .saved
+                    }
+                    hasExistingKVMHostPassword = VNCPasswordManager.kvmHost.hasPassword(
+                        for: KVMConnectionConfig.hostPasswordKey(profileID: profile.id))
+                }
+                return
+            }
+
+            moshPorts = profile.moshUDPPorts?.rawValue ?? ""
 
             // Load TSSH advanced settings
             if let timeout = profile.trzszConnectTimeoutSec { trzszConnectTimeoutSec = "\(timeout)" }
@@ -2081,20 +1967,19 @@ struct ProfileEditorSheet: View {
             case .savedPassword:
                 authMethod = .password
                 // Check if password actually exists in Keychain
-                hasExistingPassword = SSHPasswordManager.shared.hasPassword(
-                    host: config.host,
-                    port: config.port,
-                    username: config.username
-                )
+                savedPasswordKey = SSHPasswordManager.shared.findPassword(
+                    host: config.host, port: config.port, username: config.username
+                )?.connectionKey
             case .key(let keyID):
                 authMethod = .key
-                if let resolved = SSHKeyManager.shared.resolveKey(
+                if let resolved = sshKeyManager.resolveKey(
                     id: keyID, hint: config.keyResolutionHints?[keyID.uuidString]
                 ) {
                     selectedKeyID = resolved.id
                 } else {
                     selectedKeyID = keyID  // Keep original — picker will show "missing" warning
                 }
+                loadedKeyID = selectedKeyID
             case .none:
                 authMethod = .none  // Tailscale/WireGuard pre-authenticated
             case .keyboardInteractive:
@@ -2103,44 +1988,11 @@ struct ProfileEditorSheet: View {
                 authMethod = .none  // Newer app's auth type; shown as None (re-pick to change)
             }
 
-            tsshRelay = config.jumpHost?.tsshRelay
-            if let jump = config.jumpHost {
-                useJumpHost = true
-                jumpHost = jump.host
-                jumpPort = "\(jump.port)"
-                jumpUsername = jump.username
+            jumpHops = config.jumpChain.map { JumpHostDraft(config: $0, hints: config.keyResolutionHints) }
 
-                switch jump.authMethod {
-                case .password:
-                    jumpAuthMethod = .password
-                case .savedPassword:
-                    jumpAuthMethod = .password
-                    // Check if password actually exists in Keychain
-                    hasExistingJumpPassword = SSHPasswordManager.shared.hasPassword(
-                        host: jump.host,
-                        port: jump.port,
-                        username: jump.username
-                    )
-                case .key(let keyID):
-                    jumpAuthMethod = .key
-                    let jumpHint = config.keyResolutionHints?[keyID.uuidString]
-                        ?? jump.keyResolutionHints?[keyID.uuidString]
-                    if let resolved = SSHKeyManager.shared.resolveKey(id: keyID, hint: jumpHint) {
-                        jumpKeyID = resolved.id
-                    } else {
-                        jumpKeyID = keyID
-                    }
-                case .none:
-                    jumpAuthMethod = .none  // Tailscale/WireGuard pre-authenticated
-                case .keyboardInteractive:
-                    jumpAuthMethod = .keyboardInteractive
-                case .unknown:
-                    jumpAuthMethod = .none  // Newer app's auth type; shown as None
-                }
+            if existingProfile != nil {
+                deviceOverride = DeviceKeyOverrideManager.shared.override(forProfile: profile.id)
             }
-
-            // Load device override
-            deviceOverride = DeviceKeyOverrideManager.shared.override(forProfile: profile.id)
 
             // Load agent forwarding
             enableAgentForwarding = config.agentConfig.enabled
@@ -2165,6 +2017,10 @@ struct ProfileEditorSheet: View {
             enableHerdr = config.herdrAutoEnable
             herdrAutoMode = config.herdrAutoMode
             enableZmx = config.zmxAutoEnable
+            enableHerdrCore = config.herdrCoreAutoEnable
+            enableRex = config.rexAutoEnable
+            rexServerKind = config.rexServerKind ?? .rex
+            rexSessionJoinMode = config.rexSessionJoinMode ?? .server
 
             // Load launch command
             launchCommand = config.launchCommand ?? ""
@@ -2194,7 +2050,6 @@ struct ProfileEditorSheet: View {
 
             // Load connection protocol from history
             connectionProtocol = entry.connectionProtocol ?? .ssh
-            tsshRelay = entry.tsshRelay
 
             switch entry.authType {
             case .password:
@@ -2202,11 +2057,9 @@ struct ProfileEditorSheet: View {
             case .savedPassword:
                 authMethod = .password
                 // Check if password actually exists in Keychain
-                hasExistingPassword = SSHPasswordManager.shared.hasPassword(
-                    host: entry.host,
-                    port: entry.port,
-                    username: entry.username
-                )
+                savedPasswordKey = SSHPasswordManager.shared.findPassword(
+                    host: entry.host, port: entry.port, username: entry.username
+                )?.connectionKey
             case .key(let keyID, _):
                 authMethod = .key
                 selectedKeyID = keyID
@@ -2218,37 +2071,8 @@ struct ProfileEditorSheet: View {
                 authMethod = .none  // Newer app's auth type; shown as None (re-pick to change)
             }
 
-            // Jump host from history
-            if let jHost = entry.jumpHost, !jHost.isEmpty {
-                useJumpHost = true
-                jumpHost = jHost
-                jumpPort = "\(entry.jumpPort ?? 22)"
-                jumpUsername = entry.jumpUsername ?? entry.username
-
-                if let jumpAuth = entry.jumpAuthType {
-                    switch jumpAuth {
-                    case .password:
-                        jumpAuthMethod = .password
-                    case .savedPassword:
-                        jumpAuthMethod = .password
-                        // Check if password actually exists in Keychain
-                        hasExistingJumpPassword = SSHPasswordManager.shared.hasPassword(
-                            host: jHost,
-                            port: entry.jumpPort ?? 22,
-                            username: entry.jumpUsername ?? entry.username
-                        )
-                    case .key(let keyID, _):
-                        jumpAuthMethod = .key
-                        jumpKeyID = keyID
-                    case .keyboardInteractive:
-                        jumpAuthMethod = .keyboardInteractive
-                    case .none:
-                        jumpAuthMethod = .none  // Tailscale/WireGuard pre-authenticated
-                    case .unknown:
-                        jumpAuthMethod = .none  // Newer app's auth type; shown as None
-                    }
-                }
-            }
+            // Jump hosts from history
+            jumpHops = JumpHostDraft.drafts(from: entry)
 
             // Agent config from history
             if let agentConfig = entry.agentConfig {
@@ -2287,6 +2111,10 @@ struct ProfileEditorSheet: View {
             enableHerdr = entry.herdrAutoEnable ?? false
             herdrAutoMode = entry.herdrAutoMode ?? .regular
             enableZmx = entry.zmxAutoEnable ?? false
+            enableHerdrCore = entry.herdrCoreAutoEnable ?? false
+            enableRex = entry.rexAutoEnable ?? false
+            rexServerKind = entry.rexServerKind ?? .rex
+            rexSessionJoinMode = entry.rexSessionJoinMode ?? .server
 
             // Launch command from history
             launchCommand = entry.launchCommand ?? ""
@@ -2303,6 +2131,12 @@ struct ProfileEditorSheet: View {
     }
 
     private func saveProfile() {
+        let portOverride: MoshPortRange?
+        switch moshPortInput {
+        case .range(let range): portOverride = range
+        case .inherit: portOverride = nil
+        case .invalid: return
+        }
         guard connectionProtocol != .trzsz || isTrzszTimeoutValid else {
             errorMessage = trzszAdvancedWarning
             return
@@ -2317,6 +2151,14 @@ struct ProfileEditorSheet: View {
             saveVNCProfile()
             return
         }
+        if connectionProtocol == .kvm {
+            saveKVMProfile()
+            return
+        }
+        if connectionProtocol == .browser {
+            saveBrowserProfile()
+            return
+        }
 
         guard let portNum = resolvedPort else {
             errorMessage = portValidationMessage
@@ -2324,6 +2166,16 @@ struct ProfileEditorSheet: View {
         }
         let targetHost = trimmedHost
         let targetUsername = trimmedUsername
+
+        // Validate all hops and relays before writing any credentials.
+        var jumpChain: [SSHConfig.JumpHostConfig]
+        do {
+            jumpChain = try JumpHostDraft.buildChain(jumpHops, sshKeyManager: .shared, forConnecting: false,
+                                                     relays: connectionProtocol == .trzsz)
+        } catch {
+            errorMessage = (error as? JumpHostFormSection.BuildError)?.message ?? error.localizedDescription
+            return
+        }
 
         // Build SSH config
         let sshAuthMethod: SSHConfig.AuthMethod
@@ -2351,75 +2203,31 @@ struct ProfileEditorSheet: View {
                 sshAuthMethod = .password("")
             }
         case .key:
-            sshAuthMethod = .key(selectedKeyID!)
+            guard let selectedKeyID else {
+                errorMessage = targetKeyValidationMessage
+                return
+            }
+            sshAuthMethod = .key(selectedKeyID)
         case .keyboardInteractive:
             sshAuthMethod = .keyboardInteractive
         case .none:
             sshAuthMethod = .none  // Tailscale/WireGuard pre-authenticated
         }
 
-        let jumpPortNum: Int
-        if useJumpHost {
-            guard let resolved = resolvedJumpPort else {
-                errorMessage = jumpPortValidationMessage
+        for index in jumpChain.indices {
+            guard case .password(let hopPassword) = jumpChain[index].authMethod, !hopPassword.isEmpty else { continue }
+            do {
+                try SSHPasswordManager.shared.savePassword(
+                    hopPassword,
+                    host: jumpChain[index].host,
+                    port: jumpChain[index].port,
+                    username: jumpChain[index].username
+                )
+                jumpChain[index].authMethod = .savedPassword
+            } catch {
+                errorMessage = "Failed to save jump host password: \(error.localizedDescription)"
                 return
             }
-            jumpPortNum = resolved
-        } else {
-            jumpPortNum = 22
-        }
-        let targetJumpHost = trimmedJumpHost
-        let targetJumpUsername = trimmedJumpUsername
-
-        var jumpHostConfig: SSHConfig.JumpHostConfig?
-        if useJumpHost {
-            let jumpAuth: SSHConfig.AuthMethod
-            switch jumpAuthMethod {
-            case .password:
-                if !newJumpPassword.isEmpty {
-                    // New password entered - save it
-                    do {
-                        try SSHPasswordManager.shared.savePassword(
-                            newJumpPassword,
-                            host: targetJumpHost,
-                            port: jumpPortNum,
-                            username: targetJumpUsername
-                        )
-                        jumpAuth = .savedPassword
-                    } catch {
-                        errorMessage = "Failed to save jump host password: \(error.localizedDescription)"
-                        return
-                    }
-                } else if hasExistingJumpPassword {
-                    // Keep existing saved password
-                    jumpAuth = .savedPassword
-                } else {
-                    // No password saved - prompt on connect
-                    jumpAuth = .password("")
-                }
-            case .key:
-                jumpAuth = .key(jumpKeyID!)
-            case .keyboardInteractive:
-                jumpAuth = .keyboardInteractive
-            case .none:
-                jumpAuth = .none  // Tailscale/WireGuard pre-authenticated
-            }
-
-            // Build fallback keys for jump host
-            let jumpFallbackIDs: [UUID]?
-            if case .key(let keyID) = jumpAuth {
-                jumpFallbackIDs = SSHKeyManager.shared.defaultKeyIDs.filter { $0 != keyID }
-            } else {
-                jumpFallbackIDs = nil
-            }
-
-            jumpHostConfig = SSHConfig.JumpHostConfig(
-                host: targetJumpHost,
-                port: jumpPortNum,
-                username: targetJumpUsername,
-                authMethod: jumpAuth,
-                fallbackKeyIDs: jumpFallbackIDs?.isEmpty == true ? nil : jumpFallbackIDs
-            )
         }
 
         // Build agent config
@@ -2438,15 +2246,12 @@ struct ProfileEditorSheet: View {
         // Build port forward config
         let portForwardConfig = PortForwardConfig(forwards: portForwards)
 
-        let sshConfig = SSHConfig(
+        var finalConfig = SSHConfig(
             host: targetHost,
             port: portNum,
             username: targetUsername,
             password: "",  // Never store passwords
-            cachedIP: nil,
-            jumpHost: jumpHostConfig,
-            hssShorthand: nil,
-            cloudInstanceLabel: nil,
+            jumpHost: jumpChain.first,
             agentConfig: agentConfig,
             portForwardConfig: portForwardConfig,
             tmuxAutoEnable: enableTmux,
@@ -2455,21 +2260,32 @@ struct ProfileEditorSheet: View {
             launchCommandMode: launchCommandMode
         )
 
-        // Update auth method after init
-        var finalConfig = sshConfig
-        if connectionProtocol == .trzsz, let jump = finalConfig.jumpHost {
-            var relay = tsshRelay
-            relay?.boundJump = TSSHRelayIdentity(host: jump.host, port: jump.port, username: jump.username)
-            do {
-                try relay?.validate(host: jump.host, port: jump.port, username: jump.username,
-                    defaultPortMin: TrzszConfig.preferredUDPPortMin, defaultPortMax: TrzszConfig.preferredUDPPortMax)
-            } catch { errorMessage = error.localizedDescription; return }
-            finalConfig.jumpHost?.tsshRelay = relay
-        }
+        finalConfig.jumpChain = jumpChain
         finalConfig.authMethod = sshAuthMethod
+
+        // The form doesn't expose these fields. Keep host metadata separate
+        // from the login shorthand and the keys offered to that account.
+        if let source = (existingProfile ?? duplicateSource)?.sshConfig, source.host == targetHost {
+            // A different route can resolve the same hostname elsewhere and
+            // must not reuse the old route's HSS history entry.
+            let sameRoute = source.hasSameJumpRoute(as: finalConfig)
+            finalConfig.cachedIP = sameRoute ? source.cachedIP : nil
+            finalConfig.cloudInstanceLabel = source.cloudInstanceLabel
+            if source.port == portNum && source.username == targetUsername {
+                finalConfig.hssShorthand = sameRoute ? source.hssShorthand : nil
+                if let loadedKeyID, sshAuthMethod.keyID == loadedKeyID {
+                    finalConfig.fallbackKeyIDs = source.fallbackKeyIDs
+                }
+            }
+        }
+
         finalConfig.herdrAutoEnable = enableHerdr
         finalConfig.herdrAutoMode = effectiveHerdrAutoMode
         finalConfig.zmxAutoEnable = enableZmx
+        finalConfig.herdrCoreAutoEnable = enableHerdrCore && connectionProtocol != .mosh
+        finalConfig.rexAutoEnable = enableRex && connectionProtocol != .mosh
+        finalConfig.rexServerKind = enableRex && connectionProtocol != .mosh ? rexServerKind : nil
+        finalConfig.rexSessionJoinMode = finalConfig.rexServerKind == nil ? nil : rexSessionJoinMode
 
         // TERM override. Empty (or malformed) means inherit the global default
         // rather than pinning a value that would silently fall back anyway.
@@ -2523,6 +2339,7 @@ struct ProfileEditorSheet: View {
                 updated.trzszTransportMode = trzszTransportMode
                 updated.trzszMTU = Int(trzszMTU)
                 updated.trzszConnectTimeoutSec = parsedTrzszTimeout
+                updated.moshUDPPorts = portOverride
                 updated.trzszPortMin = Int(trzszPortMin)
                 updated.trzszPortMax = Int(trzszPortMax)
                 let trimmedServerPath = trzszServerPath.trimmingCharacters(in: .whitespaces)
@@ -2534,6 +2351,7 @@ struct ProfileEditorSheet: View {
                 // Switching a Screen Sharing profile to an SSH-family
                 // protocol drops the stale VNC config from the envelope.
                 updated.vncConfig = nil
+                updated.browserConfig = nil
                 updated.localConfig = nil
                 updated.themeName = profileThemeName.isEmpty ? nil : profileThemeName
                 try profileManager.updateProfile(updated)
@@ -2561,18 +2379,22 @@ struct ProfileEditorSheet: View {
                     vpnDNSServers: vpnDNSServers,
                     vpnExcludedRoutes: vpnExcludedRoutes,
                     vpnBlockQUIC: vpnBlockQUIC,
-                    extensionPayload: ProfileExtensionPayload(themeName: profileThemeName.isEmpty ? nil : profileThemeName, trzszConnectTimeoutSec: parsedTrzszTimeout)
+                    extensionPayload: ProfileExtensionPayload(
+                        themeName: profileThemeName.isEmpty ? nil : profileThemeName,
+                        trzszConnectTimeoutSec: parsedTrzszTimeout,
+                        moshUDPPorts: portOverride
+                    )
                 )
                 persistDraftShortcut(for: created.id)
             }
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            saveFailure = ProfileWriteError.message(for: error)
         }
     }
 
     private func saveLocalProfile() {
-        guard isFormValid else { return }
+        guard nameValidationMessage == nil else { return }
         var config = localConfig
         let directory = config.workingDirectory?.trimmingCharacters(in: .whitespacesAndNewlines)
         config.workingDirectory = directory?.isEmpty == false ? directory : nil
@@ -2608,7 +2430,53 @@ struct ProfileEditorSheet: View {
             }
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            saveFailure = ProfileWriteError.message(for: error)
+        }
+    }
+
+    /// Save a browser profile: settings in the envelope, a placeholder
+    /// sshConfig. Converting away clears the other protocols' configs.
+    private func saveBrowserProfile() {
+        let trimmedName = name.trimmingCharacters(in: .whitespaces)
+        let config = browserConfig
+        do {
+            if let existing = existingProfile {
+                var updated = existing
+                updated.name = trimmedName
+                updated.notes = notes.isEmpty ? nil : notes
+                updated.iconName = iconName
+                updated.colorTag = colorTag
+                updated.folderPath = folderPath
+                updated.tags = tags
+                updated.connectionProtocol = .browser
+                updated.moshUDPPorts = nil
+                updated.browserConfig = config
+                updated.vncConfig = nil
+                updated.kvmConfig = nil
+                updated.localConfig = nil
+                updated.themeName = profileThemeName.isEmpty ? nil : profileThemeName
+                updated.sshConfig = ConnectionProfile.browserPlaceholderSSHConfig(for: config)
+                try profileManager.updateProfile(updated)
+                persistDraftShortcut(for: updated.id)
+            } else {
+                let created = try profileManager.createProfile(
+                    name: trimmedName,
+                    sshConfig: ConnectionProfile.browserPlaceholderSSHConfig(for: config),
+                    connectionProtocol: .browser,
+                    notes: notes.isEmpty ? nil : notes,
+                    iconName: iconName,
+                    colorTag: colorTag,
+                    folderPath: folderPath,
+                    tags: tags,
+                    extensionPayload: ProfileExtensionPayload(
+                        browserConfig: config,
+                        themeName: profileThemeName.isEmpty ? nil : profileThemeName)
+                )
+                persistDraftShortcut(for: created.id)
+            }
+            dismiss()
+        } catch {
+            saveFailure = ProfileWriteError.message(for: error)
         }
     }
 
@@ -2624,7 +2492,7 @@ struct ProfileEditorSheet: View {
         }
 
         // Password handling: a typed password replaces the saved one when
-        // the toggle is on; toggling save off removes any saved password.
+        // the toggle is on; toggling save off removes the loaded route's password.
         // Blank field with the toggle on keeps the existing entry.
         if vncForm.savePassword {
             if !vncForm.password.isEmpty {
@@ -2635,8 +2503,13 @@ struct ProfileEditorSheet: View {
                     return
                 }
             }
-        } else {
-            try? VNCPasswordManager.shared.deletePassword(for: config)
+        } else if let loadedPasswordRoute {
+            do {
+                try VNCPasswordManager.shared.deletePassword(for: loadedPasswordRoute)
+            } catch {
+                errorMessage = "Failed to remove password: \(error.localizedDescription)"
+                return
+            }
         }
 
         do {
@@ -2649,7 +2522,10 @@ struct ProfileEditorSheet: View {
                 updated.folderPath = folderPath
                 updated.tags = tags
                 updated.connectionProtocol = .vnc
+                updated.moshUDPPorts = nil
                 updated.vncConfig = config
+                updated.kvmConfig = nil
+                updated.browserConfig = nil
                 updated.localConfig = nil
                 updated.themeName = profileThemeName.isEmpty ? nil : profileThemeName
                 updated.sshConfig = ConnectionProfile.vncPlaceholderSSHConfig(for: config)
@@ -2671,7 +2547,113 @@ struct ProfileEditorSheet: View {
             }
             dismiss()
         } catch {
-            errorMessage = error.localizedDescription
+            saveFailure = ProfileWriteError.message(for: error)
+        }
+    }
+
+    private func sameComputerAsSource(_ config: KVMConnectionConfig?) -> Bool {
+        guard let endpoint = config?.currentRoute.snapshotEndpoint else { return false }
+        return endpoint == duplicateSource?.kvmConfig?.currentRoute.snapshotEndpoint
+    }
+
+    /// Save a KVM profile like `saveVNCProfile`: config in the envelope, a
+    /// placeholder sshConfig, and the password in the KVM Keychain slot.
+    private func saveKVMProfile() {
+        let config: KVMConnectionConfig
+        do {
+            config = try kvmForm.buildConfig(sanitizeJumpPasswordForPersistence: true)
+        } catch {
+            errorMessage = (error as? VNCFormState.BuildError)?.message ?? error.localizedDescription
+            return
+        }
+
+        let passwords = VNCPasswordManager.kvm
+        if kvmForm.savePassword {
+            if !kvmForm.password.isEmpty {
+                do {
+                    try passwords.savePassword(kvmForm.password, for: config)
+                } catch {
+                    errorMessage = "Failed to save password: \(error.localizedDescription)"
+                    return
+                }
+            }
+        } else if let loadedPasswordRoute {
+            do {
+                try passwords.deletePassword(for: loadedPasswordRoute)
+            } catch {
+                errorMessage = "Failed to remove password: \(error.localizedDescription)"
+                return
+            }
+        }
+
+        // Saved before the profile, under the ID the profile will have, so a
+        // Keychain failure leaves nothing half-created.
+        let profileID = existingProfile?.id ?? UUID()
+        let hostPasswords = VNCPasswordManager.kvmHost
+        let hostPasswordKey = KVMConnectionConfig.hostPasswordKey(profileID: profileID)
+        var savedNewHostPassword = false
+        do {
+            if !kvmForm.hostPassword.isEmpty {
+                try hostPasswords.savePassword(kvmForm.hostPassword, for: hostPasswordKey)
+                savedNewHostPassword = existingProfile == nil
+            } else if let source = duplicateSource, hasExistingKVMHostPassword,
+                      !kvmForm.removeSavedHostPassword, sameComputerAsSource(config) {
+                // A computer password is per profile. Copy it only on Save,
+                // and never carry it to another computer or jump route.
+                let key = KVMConnectionConfig.hostPasswordKey(profileID: source.id)
+                let password = try hostPasswords.loadPassword(for: key)
+                try hostPasswords.savePassword(password, for: hostPasswordKey)
+                savedNewHostPassword = true
+            } else if existingProfile != nil, kvmForm.removeSavedHostPassword {
+                try hostPasswords.deletePassword(for: hostPasswordKey)
+            }
+        } catch {
+            errorMessage = "Failed to save computer password: \(error.localizedDescription)"
+            return
+        }
+
+        do {
+            if let existing = existingProfile {
+                var updated = existing
+                updated.name = trimmedName
+                updated.notes = notes.isEmpty ? nil : notes
+                updated.iconName = iconName
+                updated.colorTag = colorTag
+                updated.folderPath = folderPath
+                updated.tags = tags
+                updated.connectionProtocol = .kvm
+                updated.moshUDPPorts = nil
+                updated.kvmConfig = config
+                updated.vncConfig = nil
+                updated.browserConfig = nil
+                updated.localConfig = nil
+                updated.themeName = profileThemeName.isEmpty ? nil : profileThemeName
+                updated.sshConfig = ConnectionProfile.kvmPlaceholderSSHConfig(for: config)
+                try profileManager.updateProfile(updated)
+                persistDraftShortcut(for: updated.id)
+            } else {
+                let created = try profileManager.createProfile(
+                    id: profileID,
+                    name: trimmedName,
+                    sshConfig: ConnectionProfile.kvmPlaceholderSSHConfig(for: config),
+                    connectionProtocol: .kvm,
+                    notes: notes.isEmpty ? nil : notes,
+                    iconName: iconName,
+                    colorTag: colorTag,
+                    folderPath: folderPath,
+                    tags: tags,
+                    extensionPayload: ProfileExtensionPayload(
+                        kvmConfig: config,
+                        themeName: profileThemeName.isEmpty ? nil : profileThemeName)
+                )
+                persistDraftShortcut(for: created.id)
+            }
+            dismiss()
+        } catch {
+            if savedNewHostPassword {
+                try? hostPasswords.deletePassword(for: hostPasswordKey)
+            }
+            saveFailure = ProfileWriteError.message(for: error)
         }
     }
 
@@ -2692,6 +2674,21 @@ struct ProfileEditorSheet: View {
         case .purple: return .purple
         case .pink: return .pink
         case .gray: return .gray
+        }
+    }
+}
+
+private extension ProfileColorTag {
+    var displayName: LocalizedStringKey {
+        switch self {
+        case .red: "Red"
+        case .orange: "Orange"
+        case .yellow: "Yellow"
+        case .green: "Green"
+        case .blue: "Blue"
+        case .purple: "Purple"
+        case .pink: "Pink"
+        case .gray: "Gray"
         }
     }
 }
@@ -2764,7 +2761,7 @@ private struct ProfileTerminalTypeEditor: View {
                     if let customWarning {
                         Label(customWarning, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .themedForeground(.orange)
                             .themedRow()
                     }
                 }
@@ -2833,6 +2830,8 @@ private struct ProfileMultiplexerSessionEditor: View {
 
     private var isHerdr: Bool { selection.herdrEnabled }
     private var isZmx: Bool { selection == .zmx }
+    private var isHerdrCore: Bool { selection == .herdrCore }
+    private var isRex: Bool { selection.rexEnabled }
 
     private var trimmed: String {
         sessionName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2841,6 +2840,8 @@ private struct ProfileMultiplexerSessionEditor: View {
     /// The global this profile inherits when no override is set, shown as the
     /// detail on the "Use Global Default" row.
     private var globalDetail: String {
+        if isHerdrCore { return "default" }
+        if isRex { return String(localized: "last used", comment: "Profile editor: the Rex session a profile opens when none is named") }
         if isHerdr {
             let name = herdrSessionNameSetting.trimmingCharacters(in: .whitespacesAndNewlines)
             return SSHConfig.isEmbeddableHerdrSessionName(name) ? name : "default"
@@ -2857,6 +2858,8 @@ private struct ProfileMultiplexerSessionEditor: View {
     /// selected. Reading the wrong one here would disable the field for a
     /// command the connection will never run.
     private var customCommandSetting: String {
+        // hc connect has no auto-start command override, and neither has Rex.
+        if isHerdrCore || isRex { return "" }
         if isHerdr { return herdrCustomCommandSetting }
         if isZmx { return zmxCustomCommandSetting }
         return tmuxCustomCommandSetting
@@ -2913,7 +2916,7 @@ private struct ProfileMultiplexerSessionEditor: View {
                     if let customWarning {
                         Label(customWarning, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .themedForeground(.orange)
                             .themedRow()
                     }
                 }
@@ -2924,6 +2927,8 @@ private struct ProfileMultiplexerSessionEditor: View {
                     Text("Ignored when a custom auto-start command is set in Settings.")
                 } else if isHerdr {
                     Text("The herdr session this profile attaches to on connect. Leave on the global default to use the session name from Settings. Names may use letters, numbers, '.', '_' and '-' (\".\" and \"..\" alone are reserved).")
+                } else if isHerdrCore {
+                    Text("The herdr-core session (`hc connect --session`) this connection lists. Leave on the global default for the default session. Names may use letters, numbers, '.', '_' and '-'.")
                 } else if isZmx {
                     Text("The zmx session this profile attaches to or creates on connect. Leave on the global default to use the session name from Settings. Names may use letters, numbers, '.', '_' and '-', and may not start with '-'.")
                 } else {
@@ -2971,7 +2976,7 @@ struct FlowLayout: Layout {
     var spacing: CGFloat = 8
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let result = FlowResult(in: proposal.width ?? 0, subviews: subviews, spacing: spacing)
+        let result = FlowResult(in: proposal.width ?? .infinity, subviews: subviews, spacing: spacing)
         return result.size
     }
 
@@ -2980,7 +2985,7 @@ struct FlowLayout: Layout {
         for (index, subview) in subviews.enumerated() {
             subview.place(at: CGPoint(x: bounds.minX + result.positions[index].x,
                                       y: bounds.minY + result.positions[index].y),
-                         proposal: .unspecified)
+                         proposal: ProposedViewSize(width: bounds.width, height: nil))
         }
     }
 
@@ -2993,8 +2998,11 @@ struct FlowLayout: Layout {
             var y: CGFloat = 0
             var lineHeight: CGFloat = 0
 
+            // Measure and place with the same width so a single long tag wraps
+            // inside its row and contributes its actual height.
+            let proposal = ProposedViewSize(width: maxWidth.isFinite ? maxWidth : nil, height: nil)
             for subview in subviews {
-                let size = subview.sizeThatFits(.unspecified)
+                let size = subview.sizeThatFits(proposal)
 
                 if x + size.width > maxWidth && x > 0 {
                     x = 0
@@ -3007,7 +3015,7 @@ struct FlowLayout: Layout {
                 x += size.width + spacing
             }
 
-            size = CGSize(width: maxWidth, height: y + lineHeight)
+            size = CGSize(width: maxWidth.isFinite ? maxWidth : max(0, x - spacing), height: y + lineHeight)
         }
     }
 }
@@ -3037,12 +3045,12 @@ struct FolderPickerSheet: View {
                 } label: {
                     HStack {
                         Image(systemName: "house.fill")
-                            .foregroundColor(.accentColor)
+                            .foregroundStyle(.tint)
                         Text("Root (No Folder)")
                         Spacer()
                         if selectedPath.isEmpty {
                             Image(systemName: "checkmark")
-                                .foregroundColor(.accentColor)
+                                .foregroundStyle(.tint)
                         }
                     }
                     .contentShape(Rectangle())
@@ -3058,12 +3066,12 @@ struct FolderPickerSheet: View {
                     } label: {
                         HStack {
                             Image(systemName: "folder.fill")
-                                .foregroundColor(.accentColor)
+                                .foregroundStyle(.tint)
                             Text(folder.path)
                             Spacer()
                             if selectedPath == folder.path {
                                 Image(systemName: "checkmark")
-                                    .foregroundColor(.accentColor)
+                                    .foregroundStyle(.tint)
                             }
                         }
                         .contentShape(Rectangle())
@@ -3102,10 +3110,10 @@ struct FolderPickerSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.confirm("Done") { dismiss() }
                 }
             }
         }
-        .presentationDetents([.medium])
+        .presentationDetents([.medium, .large])
     }
 }

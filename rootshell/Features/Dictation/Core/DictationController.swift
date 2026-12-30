@@ -106,12 +106,16 @@ final class DictationController {
             phase = .failed(DictationError.modelMissing.localizedDescription)
             return
         }
-        if self.target !== target { insertedChunks = []; insertedCount = 0 }
+        let setting = settings.get(Settings.Dictation.commitMode)
+        let mode: DictationCommitMode = setting == .handsFree && !target.dictationAllowsAutoSubmit ? .live : setting
+        if self.target !== target || commitMode != mode { insertedChunks = []; insertedCount = 0 }
         self.target = target
         self.owner = owner
-        commitMode = settings.get(Settings.Dictation.commitMode)
+        commitMode = mode
         agentName = target.dictationAgentName
-        style = Self.style(settings.get(Settings.Dictation.formatting), agent: agentHint || agentName != nil)
+        let formatting = settings.get(Settings.Dictation.formatting)
+        let preferred = formatting == .auto ? target.dictationPreferredStyle : nil
+        style = preferred ?? Self.style(formatting, agent: agentHint || agentName != nil)
         formatter = DictationFormatter(.init(
             style: style,
             removeFillers: settings.get(Settings.Dictation.removeFillers),
@@ -190,6 +194,8 @@ final class DictationController {
         if !text.isEmpty { target.dictationInsert(text) }
         if submit { target.dictationSubmit() }
         phrases = []
+        // Live-mode chunks before this text can no longer be undone by length.
+        resetInsertions()
     }
 
     /// Return from the pane or HUD. Ends the phrase run, so Undo and spacing start fresh.

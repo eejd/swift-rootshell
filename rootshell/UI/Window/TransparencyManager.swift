@@ -124,6 +124,12 @@ final class TransparencyManager {
         #endif
     }
 
+    /// Opacity of the background ghostty itself draws. With Text Above Effect
+    /// the app draws it beneath the effect, so terminals carry only glyphs.
+    var terminalSurfaceOpacity: Double {
+        EffectManager.shared.isTextAboveEffectActive ? 0 : effectiveBackgroundOpacity
+    }
+
     /// Whether the pinned vertical tab sidebar uses the window's background
     /// opacity instead of its normal opaque fill.
     var pinnedSidebarTransparencyEnabled: Bool {
@@ -131,6 +137,12 @@ final class TransparencyManager {
             guard pinnedSidebarTransparencyEnabled != oldValue, !isReloading else { return }
             SettingsStore.shared.set(Settings.Transparency.pinnedSidebarTransparency, pinnedSidebarTransparencyEnabled)
         }
+    }
+
+    /// Full-size panels follow the pinned sidebar's opacity; the terminal
+    /// under a translucent one is hidden so it never shows through.
+    var fullPanelIsTranslucent: Bool {
+        pinnedSidebarTransparencyEnabled && effectiveBackgroundOpacity < 1
     }
 
     /// Mac only: whether the Theme Gradient backdrop takes the window opacity

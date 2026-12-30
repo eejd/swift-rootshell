@@ -109,7 +109,7 @@ struct PushNotificationSettingsView: View {
                                 Label("Revoke", systemImage: "trash")
                             }
                         }
-                        .contextMenu {
+                        .contextMenuWithIcons {
                             Button(role: .destructive) { senderToRevoke = sender } label: {
                                 Label("Revoke", systemImage: "trash")
                             }
@@ -118,6 +118,7 @@ struct PushNotificationSettingsView: View {
 
                     NavigationLink {
                         PushPairingView()
+                            .settingsCloseItem()
                     } label: {
                         HStack(spacing: 12) {
                             SettingsIcon(systemName: "plus.circle")
@@ -134,7 +135,7 @@ struct PushNotificationSettingsView: View {
                 PushCommandSection(
                     title: String(localized: "Install or Upgrade the Hook Client"),
                     command: PushCommandSection.upgradeCommand,
-                    footer: String(localized: "Updates rootshell-notify and refreshes Claude Code and Codex hooks. Existing pairings are kept."))
+                    footer: String(localized: "Updates rootshell-notify and refreshes Claude Code, Codex, Pi, OMP, Hermes and Antigravity integrations. Existing pairings are kept."))
             }
         }
         .themedList()
@@ -239,7 +240,7 @@ struct PushPairingView: View {
             title: String(localized: "Run on the computer"),
             command: setupCommand(bundle),
             previewCommand: setupCommand(Self.pairingCodePlaceholder),
-            footer: String(localized: "Installs or updates rootshell-notify, pairs this device, and configures available Claude Code and Codex hooks.")
+            footer: String(localized: "Installs or updates rootshell-notify, pairs this device, and configures available Claude Code, Codex, Pi, OMP, Hermes and Antigravity integrations.")
         )
         commandSection(
             title: String(localized: "Already installed?"),
@@ -281,14 +282,40 @@ struct PushPairingView: View {
     }
 
     private static var focusedRemoteHost: String? {
-        guard let connectionInfo = PushCommandSection.focusedConnectionInfo?.transportInfo else { return nil }
+        if let host = PushCommandSection.focusedConnectionInfo?.transportInfo.flatMap({ remoteHost($0) }) {
+            return host
+        }
+        let terminal = PushCommandSection.focusedTerminal
+        // A local shell running tssh reports itself, not the host.
+        if let host = ConnectionInfo.gateway(of: terminal?.session).flatMap({ remoteHost($0) }) {
+            return host
+        }
+        // Rex panes report the server, not the connection under it. Resolve
+        // from the focused pane: a split tab's sibling may be unrelated.
+        let pane = TmuxWindowRegistry.frontmostTabsModel()?.selectedTab?.focusedPane
+        let rex = (pane as? RexHostPaneView)?.controller
+            ?? terminal.flatMap(RexController.controller(for:))
+            ?? terminal.flatMap { RexController.controller(forGateway: $0.uuid) }
+        return rex.flatMap { rexHost($0.endpoint) }
+    }
+
+    private static func remoteHost(_ connectionInfo: ConnectionInfo) -> String? {
         switch connectionInfo {
         case .ssh(let info), .mosh(let info):
             return info.host
         case .trzsz(let info, _, _):
             return info.host
-        case .local, .kubernetes, .console, .vnc, .tmux, .herdr:
+        case .local, .kubernetes, .console, .vnc, .kvm, .browser, .tmux, .herdr, .rex:
             return nil
+        }
+    }
+
+    private static func rexHost(_ endpoint: RexEndpoint) -> String? {
+        switch endpoint {
+        case .gateway(let host, _, _, _): return host
+        case .paired(_, let name): return name.isEmpty ? nil : name
+        case .tailnet(let url): return RexEndpoint.machineName(of: url)
+        case .localSocket: return nil
         }
     }
 
@@ -352,24 +379,11 @@ struct PushCommandSection: View {
         }
     }
 
-    private static var focusedTabsModel: TabsModel? {
-        let windows = TmuxWindowRegistry.allWindows()
-        if let activeSceneID = WindowFocusRegistry.shared.activeSceneSessionId(),
-           let activeWindow = windows.first(where: {
-               TerminalWindowRegistry.sceneSessionId(for: $0.windowId) == activeSceneID
-           }) {
-            return activeWindow.model
-        }
-        return windows.lazy.map(\.model).first(where: {
-            $0.selectedTab?.focusedTerminal != nil
-        }) ?? windows.first?.model
-    }
-
     static var focusedTerminal: Ghostty.TerminalView? {
-        focusedTabsModel?.selectedTab?.focusedTerminal
+        TmuxWindowRegistry.frontmostTabsModel()?.selectedTab?.focusedTerminal
     }
 
     static var focusedConnectionInfo: ConnectionInfo? {
-        focusedTabsModel?.selectedTab?.connectionInfo
+        TmuxWindowRegistry.frontmostTabsModel()?.selectedTab?.connectionInfo
     }
 }

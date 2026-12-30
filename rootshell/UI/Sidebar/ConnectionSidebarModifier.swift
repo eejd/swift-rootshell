@@ -76,6 +76,8 @@ struct ConnectionSidebarModifier<PhoneContent: View, SidebarContent: View>: View
                         backdropAlpha: themeColors != nil ? 0.4 : 0.5,
                         contentID: contentID,
                         preventDismissal: preventDismissal,
+                        // Off while undismissable: the empty state's responder owns New Tab keys then.
+                        escapeDismisses: !preventDismissal,
                         content: {
                             ConnectionSidebarPanelView(
                                 preventDismissal: preventDismissal,
@@ -158,7 +160,7 @@ private struct ConnectionSidebarPanelView<SidebarContent: View>: View {
             style: .continuous
         ))
         .shadow(color: .black.opacity(0.3), radius: 20, x: -5)
-        .tint(accentColor)
+        .themeTint(accentColor)
         .ignoresSafeArea(.keyboard)
         .ignoresSafeArea(.container, edges: hiddenTitlebarTopEdges)
     }

@@ -41,10 +41,23 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
 
     struct Appearance {
         var backgroundColor: UIColor = .black
-        /// Window background opacity (macOS transparency); 1 = opaque.
+        /// The terminal surface's opacity, for the backdrop and cells; 1 = opaque.
         var backgroundOpacity: CGFloat = 1
+        /// Text Above Effect: mirrored frames carry no background. The backdrop
+        /// moves beneath the effect, the hero is punched through to the pane
+        /// underlay, and cells paint each pane's background themselves.
+        var glyphOnlyMirrors = false
+        /// Per-tab cell fills; a tab missing here uses `backgroundColor`.
+        var tabBackgroundColors: [UUID: UIColor] = [:]
+        /// Rounded Panes: the backdrop and hero take the terminal card's corners.
+        var cornerRadius: CGFloat = 0
+        /// Rounded Panes: the card's top-lit rim; nil draws none.
+        var rimPalette: IntegratedTabEdgePalette?
         var accentColor: UIColor = .systemBlue
         var textColor: UIColor = .white
+        /// Light or dark as the backdrop under the captions reads; their
+        /// logo artwork and semantic colors resolve against it.
+        var captionInterfaceStyle: UIUserInterfaceStyle = .unspecified
         var showsCaptions: Bool = true
         /// Caption for a cell (title + badges); index is the navigation position.
         var captionProvider: ((TabModel, Int) -> AnyView)?
@@ -59,13 +72,30 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
     }
 
     private let backdrop = UIView()
+    /// The backdrop's frame in this view's coordinates, wherever it is hosted.
+    private var backdropRect: CGRect = .zero
     /// Punches the hero out of a translucent backdrop so the hero's own
     /// translucent background isn't stacked on a second fill.
     private let backdropMask = CAShapeLayer()
     private let hero = TabPreviewMirrorView()
-    /// The live terminal host hidden behind the hero while translucent, so
-    /// the backdrop sees the desktop rather than the terminal.
-    private weak var concealedHost: UIView?
+    /// Stands in for the concealed or covered split host's rim.
+    private let rim = CardRimView()
+    /// Set while Integrated tabs join the cards; the rim opens under the tab.
+    var integratedTabJoin: IntegratedTabJoin? {
+        didSet {
+            guard oldValue !== integratedTabJoin else { return }
+            oldValue?.removeObserver(self)
+            integratedTabJoin?.addObserver(self)
+            updateRim()
+        }
+    }
+    /// The live terminal hosts hidden behind the hero while it is punched
+    /// through, so the hole shows what lies beneath rather than them: the hero's,
+    /// and the displayed tab's until a selection's display handoff.
+    private let concealedHosts = NSHashTable<UIView>.weakObjects()
+    /// Text Above Effect: the same tabs' pane underlays, slid along with the hero.
+    private let shiftedUnderlays = NSHashTable<PaneUnderlayView>.weakObjects()
+    private var heroShift: CGFloat = 0
     /// The active scope's page.
     private var primary = TabExposeTrayView()
     /// A neighbor scope's page while a swipe / ⌘⌥[ ] is in flight.
@@ -87,6 +117,18 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
     private let pageControl = UIPageControl()
 
     private var heroRect: CGRect = .zero
+    var railInsets: UIEdgeInsets = .zero {
+        didSet {
+            if oldValue != railInsets { setNeedsLayout() }
+        }
+    }
+
+    // The mirror and backdrop still cover the entire terminal. Only the
+    // preview grid and its controls need to stay beside the Duo rail.
+    private var gridRect: CGRect {
+        heroRect.inset(by: railInsets)
+    }
+
     /// Highlight the tray was last scrolled to; see `tabExposeDidChangeCells`.
     private var lastScrolledHighlightID: UUID?
     private var displayLink: CADisplayLink?
@@ -129,6 +171,8 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
         hero.isUserInteractionEnabled = false
         hero.accessibilityElementsHidden = true
         addSubview(hero)
+        rim.accessibilityElementsHidden = true
+        addSubview(rim)
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
@@ -260,9 +304,12 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
             stopDisplayLink()
             if isFirstResponder { _ = resignFirstResponder() }
             isHidden = true
+            // It may be hosted outside this view.
+            backdrop.isHidden = true
             accessibilityViewIsModal = false
             hero.releaseContents()
             syncTerminalConcealment()
+            updateRim()
             resetPage()
             zoomPinchActive = false
             hideZoomHUD(animated: false)
@@ -370,11 +417,19 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
     private func applyAppearance() {
         guard !Ghostty.isSecureDrawProhibitedAtomic else { return }
         backdrop.backgroundColor = appearance.backgroundColor.withAlphaComponent(appearance.backgroundOpacity)
-        // Mirrored pixels already carry the terminal's translucent background.
-        hero.backgroundColor = isTranslucent ? .clear : appearance.backgroundColor
+        syncBackdropPlacement()
+        // Mirrored pixels already carry the terminal's translucent background,
+        // or sit over the pane underlay showing through.
+        hero.backgroundColor = punchesHero ? .clear : appearance.backgroundColor
+        for view in [backdrop, hero] {
+            view.layer.cornerRadius = appearance.cornerRadius
+            view.layer.cornerCurve = .continuous
+            view.layer.masksToBounds = true
+        }
         pageControl.currentPageIndicatorTintColor = appearance.textColor.withAlphaComponent(0.9)
         pageControl.pageIndicatorTintColor = appearance.textColor.withAlphaComponent(0.3)
         syncTerminalConcealment()
+        updateRim()
         lastAppliedProgress = -1
         applyProgress()
         primary.applyAppearance(appearance)
@@ -384,16 +439,82 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
     // MARK: - Layout
 
     private var isTranslucent: Bool { appearance.backgroundOpacity < 1 }
+    /// What lies beneath shows through the hero, so the backdrop is cut away there.
+    private var punchesHero: Bool { isTranslucent || appearance.glyphOnlyMirrors }
 
     /// The hero mirror is pixel-for-pixel the terminal, so hiding the real
     /// host under it is invisible; restores when inactive or opaque.
     private func syncTerminalConcealment() {
-        let target: UIView? = (controller.isActive && isTranslucent)
-            ? hero.tab?.splitTree.first?.enclosingSplitHost : nil
-        guard target !== concealedHost else { return }
-        concealedHost?.alpha = 1
-        concealedHost = target
-        target?.alpha = 0
+        var targets: [UIView] = []
+        if controller.isActive, punchesHero {
+            let displayed = controller.tabsModel?.displayedTabID.flatMap { controller.tabsModel?.tab(withID: $0) }
+            targets = [hero.tab, displayed].compactMap { $0?.splitTree.first?.enclosingSplitHost }
+        }
+        for host in concealedHosts.allObjects where !targets.contains(host) {
+            host.alpha = 1
+            concealedHosts.remove(host)
+        }
+        for host in targets where !concealedHosts.contains(host) {
+            host.alpha = 0
+            concealedHosts.add(host)
+        }
+        syncUnderlayShift()
+    }
+
+    /// Text Above Effect: the backdrop moves beneath the background effect,
+    /// into a host framed like this view, so the effect shows over the
+    /// backdrop but never over the mirrors' glyphs.
+    private func syncBackdropPlacement() {
+        let host = appearance.glyphOnlyMirrors ? (controller.backdropHost ?? self) : self
+        if backdrop.superview !== host {
+            if host === self { insertSubview(backdrop, at: 0) } else { host.addSubview(backdrop) }
+        }
+        backdrop.frame = host.convert(backdropRect, from: self)
+    }
+
+    /// The hero's glyph-only mirror slides over the pane underlay beneath the
+    /// effect, so that underlay slides with it.
+    private func syncUnderlayShift() {
+        var targets: [PaneUnderlayView] = []
+        if controller.isActive, appearance.glyphOnlyMirrors {
+            let displayed = controller.tabsModel?.displayedTabID.flatMap { controller.tabsModel?.tab(withID: $0) }
+            targets = [hero.tab, displayed].compactMap { $0?.paneUnderlay.view }
+        }
+        for view in shiftedUnderlays.allObjects where !targets.contains(view) {
+            view.contentShift = 0
+            shiftedUnderlays.remove(view)
+        }
+        for view in targets {
+            view.contentShift = heroShift
+            shiftedUnderlays.add(view)
+        }
+    }
+
+    /// The card's rim, matching the split host's, which the backdrop covers.
+    private func updateRim() {
+        guard controller.isActive, let rimPalette = appearance.rimPalette, !heroRect.isEmpty else {
+            rim.isHidden = true
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        rim.isHidden = false
+        rim.frame = bounds
+        let opening: ClosedRange<CGFloat>? = integratedTabJoin?.rect.flatMap { tabRect in
+            guard window != nil else { return nil }
+            let rect = convert(tabRect, from: nil)
+            return rect.minX...rect.maxX
+        }
+        let position = integratedTabJoin?.position ?? .top
+        rim.update(
+            cards: [heroRect],
+            color: UIColor(rimPalette.keyline(increasedContrast: traitCollection.accessibilityContrast == .high))
+                .resolvedColor(with: traitCollection),
+            lineWidth: 1 / max(1, traitCollection.displayScale),
+            opening: opening,
+            openingEdgeY: position == .bottom ? heroRect.maxY : heroRect.minY,
+            openingPosition: position)
     }
 
     private var isCompact: Bool {
@@ -436,8 +557,9 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
         let pageFooterHeight: CGFloat = controller.scopePageCount > 1
             ? (vision ? 44 : (isCompact ? 32 : 36))
             : 0
+        let grid = gridRect
         let traySize = CGSize(
-            width: heroRect.width,
+            width: max(1, grid.width),
             height: max(heroRect.height - pageFooterHeight, 1)
         )
         let radius: CGFloat = vision ? 16 : (isCompact ? 8 : 10)
@@ -449,14 +571,14 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
             var b = tray.bounds
             b.size = traySize
             tray.bounds = b
-            tray.center = CGPoint(x: heroRect.midX, y: heroRect.minY + traySize.height / 2)
+            tray.center = CGPoint(x: grid.midX, y: heroRect.minY + traySize.height / 2)
         }
         pageControl.bounds = CGRect(origin: .zero, size: CGSize(
-            width: heroRect.width,
+            width: traySize.width,
             height: pageFooterHeight
         ))
         pageControl.center = CGPoint(
-            x: heroRect.midX,
+            x: grid.midX,
             y: heroRect.maxY - pageFooterHeight / 2
         )
         controller.columns = primary.layoutResult.columns
@@ -466,12 +588,15 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
         // using it for the fill (opaque, or at the window opacity on macOS)
         // could expose terminal pixels around the home-indicator strip even
         // though preview geometry was otherwise right.
-        backdrop.frame = bounds
+        // Rounded Panes cards stop at the terminal host, so the fill does too.
+        backdropRect = appearance.cornerRadius > 0 ? heroRect : bounds
+        syncBackdropPlacement()
+        updateRim()
         hero.transform = .identity
         hero.frame = heroRect
         if let hud = zoomHUDHost?.view {
             hud.bounds = CGRect(origin: .zero, size: hud.intrinsicContentSize)
-            hud.center = CGPoint(x: heroRect.midX, y: heroRect.midY)
+            hud.center = CGPoint(x: grid.midX, y: grid.midY)
         }
         lastAppliedProgress = -1
         applyProgress()
@@ -493,6 +618,8 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
         CATransaction.setDisableActions(true)
         hero.transform = CGAffineTransform(translationX: 0, y: clamped * H)
         hero.isHidden = clamped >= 1
+        heroShift = clamped * H
+        syncUnderlayShift()
         var primaryTransform = CGAffineTransform(translationX: pageShift, y: y)
         var companionTransform = CGAffineTransform(translationX: pageShift + CGFloat(companionSide) * pageWidth, y: y)
         if p > 1 {
@@ -512,9 +639,10 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
         companion?.setChrome(captionAlpha: chromeAlpha, ringAlpha: ringAlpha)
         pageControl.alpha = chromeAlpha
         backdrop.isHidden = p <= 0
-        if isTranslucent, !hero.isHidden {
+        if punchesHero, !hero.isHidden {
             let path = UIBezierPath(rect: backdrop.bounds)
-            path.append(UIBezierPath(rect: heroRect.offsetBy(dx: 0, dy: clamped * H)))
+            let heroFrame = heroRect.offsetBy(dx: -backdropRect.minX, dy: clamped * H - backdropRect.minY)
+            path.append(UIBezierPath(roundedRect: heroFrame, cornerRadius: appearance.cornerRadius))
             backdropMask.frame = backdrop.bounds
             backdropMask.path = path.cgPath
             backdrop.layer.mask = backdropMask
@@ -566,6 +694,7 @@ final class TabExposeView: UIView, TabExposeControllerObserver, PreviewRendering
         applyProgress()
         // A just-selected tab's host may attach a frame or two later.
         syncTerminalConcealment()
+        syncBackdropPlacement()
         if !hero.isHidden { hero.sync() }
         // Both pages report: a swipe drags the multiplexer page in as the
         // companion, and paging away from it leaves no mux cells at all —
@@ -1104,7 +1233,7 @@ extension TabExposeView: UIGestureRecognizerDelegate {
         host.rootView = TabExposeZoomHUD(text: "\(percent)%", onReset: { [weak self] in self?.resetZoom() })
         host.view.invalidateIntrinsicContentSize()
         host.view.bounds = CGRect(origin: .zero, size: host.view.intrinsicContentSize)
-        host.view.center = CGPoint(x: heroRect.midX, y: heroRect.midY)
+        host.view.center = CGPoint(x: gridRect.midX, y: gridRect.midY)
     }
 
     private func scheduleZoomHUDHide() {
@@ -1212,6 +1341,10 @@ final class TabExposeCellView: UIView {
     }
     var currentRingColor: UIColor = UIColor.white.withAlphaComponent(0.3) {
         didSet { currentRing.layer.borderColor = currentRingColor.cgColor }
+    }
+    /// Applied to the caption host, so open captions follow a theme change.
+    var captionInterfaceStyle: UIUserInterfaceStyle = .unspecified {
+        didSet { captionHost?.view.overrideUserInterfaceStyle = captionInterfaceStyle }
     }
     var isCurrent = false {
         didSet {
@@ -1362,6 +1495,7 @@ final class TabExposeCellView: UIView {
         } else {
             let host = UIHostingController(rootView: view)
             host.view.backgroundColor = .clear
+            host.view.overrideUserInterfaceStyle = captionInterfaceStyle
             host.view.isUserInteractionEnabled = false
             host.view.alpha = captionAlpha
             addSubview(host.view)
@@ -1404,22 +1538,33 @@ final class TabExposeCellView: UIView {
     }
 }
 
+extension TabExposeView: IntegratedTabJoinObserver {
+    func integratedTabJoinDidChange() {
+        updateRim()
+    }
+}
+
 // MARK: - SwiftUI host
 
 struct TabExposeHost: UIViewRepresentable {
     let controller: TabExposeController
     let configuration: TabExposeView.Configuration
     let appearance: TabExposeView.Appearance
+    let integratedTabJoin: IntegratedTabJoin?
 
     func makeUIView(context: Context) -> TabExposeView {
         let view = TabExposeView(controller: controller)
         view.configuration = configuration
+        view.railInsets = context.environment.duoRailInsets
         view.appearance = appearance
+        view.integratedTabJoin = integratedTabJoin
         return view
     }
 
     func updateUIView(_ uiView: TabExposeView, context: Context) {
         uiView.configuration = configuration
+        uiView.railInsets = context.environment.duoRailInsets
         uiView.appearance = appearance
+        uiView.integratedTabJoin = integratedTabJoin
     }
 }

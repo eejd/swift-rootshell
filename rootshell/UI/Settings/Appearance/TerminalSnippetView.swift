@@ -11,17 +11,19 @@ import SwiftUI
 struct TerminalSnippetView: View {
     let colors: ThemeManager.ThemeInfo.ThemeColors
     let compact: Bool
+    /// Scales the layout itself, so text stays sharp at any size (unlike scaleEffect).
+    var zoom: CGFloat = 1
 
     private var fontSize: CGFloat {
-        compact ? 7 : 8
+        (compact ? 7 : 8) * zoom
     }
 
     private var lineSpacing: CGFloat {
-        compact ? 1 : 2
+        (compact ? 1 : 2) * zoom
     }
 
     private var padding: CGFloat {
-        compact ? 4 : 6
+        (compact ? 4 : 6) * zoom
     }
 
     private var backgroundColor: Color {
@@ -29,7 +31,7 @@ struct TerminalSnippetView: View {
     }
 
     private var foregroundColor: Color {
-        Color(hex: colors.foreground) ?? .white
+        ThemeContrast.ink(Color(hex: colors.foreground) ?? .white, on: backgroundColor)
     }
 
     /// Get palette color at index, falling back to foreground if unavailable
@@ -37,7 +39,7 @@ struct TerminalSnippetView: View {
         guard index < colors.palette.count else {
             return foregroundColor
         }
-        return Color(hex: colors.palette[index]) ?? foregroundColor
+        return ThemeContrast.ink(Color(hex: colors.palette[index]) ?? foregroundColor, on: backgroundColor)
     }
 
     var body: some View {

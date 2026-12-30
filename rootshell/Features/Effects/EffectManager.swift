@@ -5,6 +5,7 @@
 //  Manages terminal visual effects across the app
 //
 
+import RootshellEffects
 import Foundation
 import Combine
 import SwiftUI
@@ -34,6 +35,9 @@ final class EffectManager {
     var activeEffect: AnyTerminalEffect? {
         didSet {
             if !isReloading { saveActiveEffect() }
+            // Recorded on reloads too, so the toggle restores the effect last shown on this device.
+            if let id = activeEffect?.id { SettingsStore.shared.set(Settings.Shaders.lastActiveEffectId, id) }
+            updateTextAboveEffectActive()
             effectDidChange.send()
         }
     }
@@ -62,13 +66,29 @@ final class EffectManager {
         didSet {
             guard isBackdropEnabled != oldValue else { return }
             if !isReloading { SettingsStore.shared.set(Settings.Shaders.themeGradientBackdrop, isBackdropEnabled) }
-            #if !targetEnvironment(macCatalyst)
-            // Off the Mac, terminal opacity applies only over the backdrop. Not
-            // during init: the config writer reads it back through `shared`.
+            // The config carries the backdrop OSC 11 color, and off the Mac
+            // terminal opacity too. Not during init: the config writer reads
+            // it back through `shared`.
             if isLoaded { TransparencyManager.shared.transparencyDidChange.send() }
-            #endif
         }
     }
+
+    /// The backdrop's look, observed by surfaces derived from it.
+    private(set) var backdropLook = ThemeGradientLook()
+    @ObservationIgnored private var backdropLookConfigTask: Task<Void, Never>?
+
+    /// Area effects draw between an app-drawn terminal background and
+    /// glyph-only terminals, so text keeps its own colors.
+    var isTextAboveEffectEnabled = true {
+        didSet {
+            guard isTextAboveEffectEnabled != oldValue else { return }
+            if !isReloading { SettingsStore.shared.set(Settings.Shaders.textAboveEffect, isTextAboveEffectEnabled) }
+            updateTextAboveEffectActive()
+        }
+    }
+
+    /// Ghostty draws no default background while set; see `TransparencyManager.terminalSurfaceOpacity`.
+    private(set) var isTextAboveEffectActive = false
 
     @ObservationIgnored private var isReloading = false
     @ObservationIgnored private var isLoaded = false
@@ -90,19 +110,15 @@ final class EffectManager {
     /// Version counter that increments on keyboard state changes to force SwiftUI re-render
     private(set) var keyboardStateVersion: Int = 0
 
-    /// Whether the effect has been toggled off (for toggle_background_effect action)
-    private(set) var isEffectDisabled: Bool = false
-
-    /// Bottom inset fraction for terminal when ocean effect is active (0.0-1.0)
+    /// Share of the effect's height the terminal leaves clear for Solar's ocean (0.0-1.0)
     var terminalBottomInsetFraction: CGFloat {
         guard let effect = activeEffect,
               effect.id == "solarGraph",
               let solarEffect = effect.asEffect(SolarGraphEffect.self),
-              solarEffect.showOcean else {
+              solarEffect.showOcean, solarEffect.reserveOceanSpace else {
             return 0
         }
-        // Ocean sits below horizon at height * 0.92
-        // Move terminal to end exactly at horizon line
+        // Text ends over the far water, clear of the nearest waves.
         return 0.08
     }
 
@@ -127,8 +143,6 @@ final class EffectManager {
     @ObservationIgnored private var hardwareKeyboardTask: Task<Void, Never>?
     @ObservationIgnored private var softwareKeyboardVisibilityTask: Task<Void, Never>?
     private static let softwareKeyboardHeightThreshold: CGFloat = 120
-    /// Saved effect ID for toggle restoration
-    @ObservationIgnored private var savedEffectId: String?
 
     // MARK: - Video Background Pending Activation
 
@@ -185,7 +199,7 @@ final class EffectManager {
 
         SettingsRefreshHub.shared.register(keys: [
             Settings.Shaders.activeEffectId.name, Settings.Shaders.effectConfigurations.name,
-            Settings.Shaders.themeGradientBackdrop.name,
+            Settings.Shaders.themeGradientBackdrop.name, Settings.Shaders.textAboveEffect.name,
         ]) { [weak self] keys in self?.reload(keys: keys) }
         isLoaded = true
     }
@@ -193,11 +207,26 @@ final class EffectManager {
     private func setUpBackdrop() {
         restoreConfiguration(for: backdropEffect)
         backdropEffect.themeColors = themeColors
+        syncBackdropLook()
         effectConfigCancellables[backdropEffect.id] = backdropEffect.configurationDidChange
             .sink { [weak self] in
                 guard let self else { return }
                 self.saveEffectConfiguration(self.backdropEffect)
+                self.syncBackdropLook()
             }
+    }
+
+    private func syncBackdropLook() {
+        guard let look = backdropEffect.asEffect(ThemeGradientEffect.self)?.look, look != backdropLook else { return }
+        backdropLook = look
+        guard isLoaded, isBackdropEnabled else { return }
+        // The config carries the backdrop OSC 11 color; color pickers change it continuously
+        backdropLookConfigTask?.cancel()
+        backdropLookConfigTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(300))
+            guard !Task.isCancelled else { return }
+            TransparencyManager.shared.transparencyDidChange.send()
+        }
     }
 
     private func reload(keys: Set<String>) {
@@ -223,11 +252,37 @@ final class EffectManager {
         if keys.contains(Settings.Shaders.themeGradientBackdrop.name) {
             isBackdropEnabled = SettingsStore.shared.get(Settings.Shaders.themeGradientBackdrop)
         }
+        if keys.contains(Settings.Shaders.textAboveEffect.name) {
+            isTextAboveEffectEnabled = SettingsStore.shared.get(Settings.Shaders.textAboveEffect)
+        }
     }
+
+    private func updateTextAboveEffectActive() {
+        let active = isTextAboveEffectEnabled && activeEffect != nil
+        guard active != isTextAboveEffectActive else { return }
+        isTextAboveEffectActive = active
+        // The config carries the surface opacity; not during init, as for the backdrop.
+        if isLoaded { TransparencyManager.shared.transparencyDidChange.send() }
+    }
+
+    @ObservationIgnored private var coalescedKeyboardToolbarChangePending = false
 
     func notifyKeyboardToolbarLayoutChanged() {
         keyboardStateVersion += 1
         keyboardStateDidChange.send()
+    }
+
+    /// Coalesces back-to-back toolbar layout notifications within the same
+    /// main run-loop turn (e.g. resignFirstResponder + becomeFirstResponder
+    /// during a tab switch) into a single `keyboardStateVersion` bump.
+    func scheduleCoalescedKeyboardToolbarLayoutChanged() {
+        guard !coalescedKeyboardToolbarChangePending else { return }
+        coalescedKeyboardToolbarChangePending = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.coalescedKeyboardToolbarChangePending = false
+            self.notifyKeyboardToolbarLayoutChanged()
+        }
     }
 
     private func notifyKeyboardEnvironmentChanged() {
@@ -297,20 +352,12 @@ final class EffectManager {
         }
     }
 
-    /// Toggle the background effect on/off
-    /// When toggling off, saves the current effect ID for later restoration
+    /// Toggle the background effect off, or back on to the last one selected.
     func toggleEffect() {
-        if isEffectDisabled {
-            // Restore previously saved effect
-            if let savedId = savedEffectId {
-                activeEffect = effect(withId: savedId)
-            }
-            isEffectDisabled = false
-        } else {
-            // Save current effect and disable
-            savedEffectId = activeEffect?.id
+        if activeEffect != nil {
             activeEffect = nil
-            isEffectDisabled = true
+        } else if let lastId = SettingsStore.shared.get(Settings.Shaders.lastActiveEffectId) {
+            activeEffect = effect(withId: lastId)
         }
     }
 
@@ -336,6 +383,7 @@ final class EffectManager {
     private func loadSettings() {
         isReloading = true
         isBackdropEnabled = SettingsStore.shared.get(Settings.Shaders.themeGradientBackdrop)
+        isTextAboveEffectEnabled = SettingsStore.shared.get(Settings.Shaders.textAboveEffect)
         isReloading = false
         // Load active effect
         if let activeId = SettingsStore.shared.get(Settings.Shaders.activeEffectId) {
@@ -418,6 +466,9 @@ final class EffectManager {
         guard let keyboardFrame else {
             return
         }
+        // The tracker holds every frame of an app round trip and resyncs
+        // this once on release, so the padding never follows the flaps.
+        if KeyboardTracker.shared.isPreservingSoftwareKeyboardForAppTransition { return }
         if KeyboardTracker.shared.isPreservingSoftwareKeyboardLayout,
            !isMeaningfulKeyboardFrame(keyboardFrame) {
             return
@@ -604,6 +655,9 @@ final class EffectManager {
         registerEffect(ButterfliesEffect())
         registerEffect(JellyfishEffect())
         registerEffect(PhotoBackgroundEffect())
+        #if !CHINA_BUILD
+        registerEffect(LiveWeatherEffect())
+        #endif
 
         // Register video background effects
         registerVideoBackgroundEffects()
@@ -717,8 +771,7 @@ final class EffectManager {
         if effect(withId: effectId) == nil {
             registerEffect(VideoBackgroundEffect(videoInfo: videoInfo))
         }
-        setActiveEffect(id: effectId)
-        pendingVideoActivation = nil
+        // The importer assigns it to an area; the terminal may not be the one.
     }
 
     /// Called when a local video's looping mode changes. Rebuilds the effect
@@ -768,6 +821,10 @@ final class EffectManager {
         if activeEffect?.id == effectId {
             setActiveEffect(id: nil)
         }
+        // Areas showing it fall back to None, like the terminal.
+        let store = SettingsStore.shared
+        if store.value(Settings.Shaders.sidebarEffectId) == effectId { store.set(Settings.Shaders.sidebarEffectId, "") }
+        if store.value(Settings.Shaders.keyboardEffectId) == effectId { store.set(Settings.Shaders.keyboardEffectId, "") }
         availableEffects.removeAll { $0.id == effectId }
         effectConfigCancellables.removeValue(forKey: effectId)
         if wasKeyboardEffect { effectDidChange.send() }

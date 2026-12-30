@@ -100,7 +100,7 @@ struct BookmarkedLocationsView: View {
                     } header: {
                         Text("Name")
                     } footer: {
-                        Text("This will appear as ~/\(pendingName.isEmpty ? "name" : pendingName) in your shell.")
+                        Text("Reach it in the shell as \(tildeReference(pendingName.isEmpty ? "name" : pendingName)).")
                     }
 
                     if let url = pendingFolderURL {
@@ -116,14 +116,14 @@ struct BookmarkedLocationsView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") {
+                        PanelBarButton.close("Cancel") {
                             pendingFolderURL = nil
                             pendingName = ""
                             showNamingSheet = false
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Save") {
+                        PanelBarButton.confirm("Save") {
                             saveBookmark()
                         }
                         .disabled(pendingName.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -161,6 +161,12 @@ struct BookmarkedLocationsView: View {
             errorMessage = error.localizedDescription
             showError = true
         }
+    }
+
+    /// `~name` as typed in the shell, with shell-special characters escaped.
+    private func tildeReference(_ name: String) -> String {
+        let special: Set<Character> = [" ", "\"", "'", "$", "`", "(", ")", "&", "|", ";", "<", ">", "!", "{", "}", "[", "]", "?", "*", "#"]
+        return "~" + name.trimmingCharacters(in: .whitespaces).map { special.contains($0) ? "\\\($0)" : String($0) }.joined()
     }
 
     private func suggestName(for url: URL) -> String {

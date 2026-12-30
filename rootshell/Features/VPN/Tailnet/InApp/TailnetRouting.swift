@@ -30,8 +30,7 @@ nonisolated final class TailnetRouting: Sendable {
         var peerNames: Set<String> = []
         /// Hosts recently dialed over the tailnet, for Connection Info.
         var routedHosts: Set<String> = []
-        /// ALL_PROXY / NO_PROXY for the local shell, nil when unused.
-        var shellProxyEnvironment: [String: String]?
+        var shellProxy = TailnetShellProxy()
     }
 
     /// Seeded from saved settings, so connections restored at launch route
@@ -52,6 +51,7 @@ nonisolated final class TailnetRouting: Sendable {
     static func apply(_ mode: TailnetModeSettings, to state: inout State) {
         state.rootshellOnly = mode.effectiveMode == .rootshellOnly
         state.enabled = state.rootshellOnly && mode.inAppEnabled
+        state.shellProxy.enabled = state.enabled && mode.useInLocalShell
         state.onDemand = mode.connectOnDemand
         state.exitNode = mode.exitNodeID?.isEmpty == false
         state.exitNodeAllowLAN = mode.exitNodeAllowLAN
@@ -116,28 +116,47 @@ nonisolated final class TailnetRouting: Sendable {
         return state.peerNames.contains(name)
     }
 
-    /// Whether a connection to host should start the engine on demand. With
-    /// an exit node every remote host goes through the tailnet.
-    func wantsEngine(for host: String) -> Bool {
+    /// Whether reaching host requires the in-app engine (regardless of
+    /// connect-on-demand). With an exit node every remote host goes through
+    /// the tailnet.
+    func requiresEngine(for host: String) -> Bool {
         let state = state
-        guard state.enabled, state.onDemand else { return false }
-        if looksLikeTailnet(host) { return true }
+        guard state.enabled else { return false }
+        if looksLikeTailnet(host) || wasRouted(host) { return true }
         return state.exitNode && !Self.isLocal(Self.normalize(host), allowLAN: state.exitNodeAllowLAN)
     }
 
-    static func isTailscaleIP(_ host: String) -> Bool {
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        if octets.count == 4 { return octets[0] == 100 && (64...127).contains(octets[1]) }
-        return host.hasPrefix("fd7a:115c:a1e0:")
+    /// Whether a connection to host should start the engine on demand. With
+    /// an exit node every remote host goes through the tailnet.
+    func wantsEngine(for host: String) -> Bool {
+        guard state.onDemand else { return false }
+        return requiresEngine(for: host)
     }
 
-    private static func isLocal(_ host: String, allowLAN: Bool) -> Bool {
-        if host == "localhost" || host.hasSuffix(".local") || host.hasPrefix("127.") || host == "::1" { return true }
-        guard allowLAN else { return false }
-        let octets = host.split(separator: ".").compactMap { Int($0) }
-        guard octets.count == 4 else { return false }
-        return octets[0] == 10 || (octets[0] == 172 && (16...31).contains(octets[1]))
-            || (octets[0] == 192 && octets[1] == 168) || (octets[0] == 169 && octets[1] == 254)
+    /// Whether launch should pre-warm the engine for a set of restored hosts,
+    /// overlapping control-plane login with window/PTY setup.
+    func shouldPrewarm(forHosts hosts: [String]) -> Bool {
+        let state = state
+        guard state.enabled else { return false }
+        if !state.onDemand { return true }
+        return hosts.contains { requiresEngine(for: $0) }
+    }
+
+    static func isIPAddress(_ host: String) -> Bool {
+        IPAddressClass.parse(normalize(host)) != nil
+    }
+
+    static func isTailscaleIP(_ host: String) -> Bool {
+        guard let ip = IPAddressClass.parse(normalize(host)) else { return false }
+        return IPAddressClass.isTailscale(ip)
+    }
+
+    /// Matches Go's `inAppTailnet.routes(ip)`; see `IPAddressClass.isLocal`.
+    static func isLocal(_ host: String, allowLAN: Bool) -> Bool {
+        let norm = normalize(host)
+        if norm == "localhost" || norm.hasSuffix(".local") { return true }
+        guard let ip = IPAddressClass.parse(norm) else { return false }
+        return IPAddressClass.isLocal(ip, allowLAN: allowLAN)
     }
 }
 
@@ -164,9 +183,9 @@ nonisolated enum TailnetDialer {
         let state = routing.state
         guard state.enabled else { return nil }
         if !TailnetGo.isRunning {
-            var wanted = routing.wantsEngine(for: host)
+            var wanted = routing.requiresEngine(for: host)
             // A name the OS can't resolve may be a MagicDNS name not cached yet.
-            if !wanted, state.onDemand, isName(host), await !osResolves(host) {
+            if !wanted, isName(host), await !osResolves(host) {
                 wanted = true
             }
             guard wanted else { return nil }
@@ -183,11 +202,80 @@ nonisolated enum TailnetDialer {
         return ip
     }
 
+    /// Whether host may go to the OS resolver before the user connects. Never
+    /// while rootshell Only is on: any name may be a peer or in a split-DNS zone,
+    /// and the routing state can't prove otherwise.
+    static func allowsSpeculativeOSLookup(_ host: String) -> Bool {
+        !TailnetRouting.shared.state.enabled
+    }
+
+    /// Whether falling back to an OS dial for `host` after `route(_:)` returned
+    /// nil must be refused — e.g. a tailnet target, or a non-local destination
+    /// while an exit node is selected (including when Tailscale is Running
+    /// without a route through the exit node).
+    static func blocksDirectFallback(for host: String) async -> Bool {
+        let routing = TailnetRouting.shared
+        let state = routing.state
+        guard routing.requiresEngine(for: host) else { return false }
+        if !TailnetGo.isRunning
+            || routing.looksLikeTailnet(host)
+            || routing.wasRouted(host)
+            || !state.exitNodeAllowLAN
+            || TailnetRouting.isIPAddress(host) {
+            return true
+        }
+        // Hostname with exitNodeAllowLAN enabled while Tailscale is Running:
+        // permit direct fallback only if OS DNS resolves it exclusively to
+        // local/LAN addresses.
+        return await !osResolvesOnlyLocal(host, allowLAN: true)
+    }
+
     private static let logger = Logger(subsystem: "com.rootshell", category: "TailnetRouting")
 
     private static func isName(_ host: String) -> Bool {
         let name = TailnetRouting.normalize(host)
-        return !name.isEmpty && !name.contains(":") && name.split(separator: ".").contains { Int($0) == nil }
+        return !name.isEmpty && !TailnetRouting.isIPAddress(name)
+    }
+
+    /// Whether the system resolver resolves `host` to at least one address and
+    /// every returned address is local/LAN (fail-closed on timeout/error).
+    private static func osResolvesOnlyLocal(_ host: String, allowLAN: Bool) async -> Bool {
+        await withCheckedContinuation { continuation in
+            let once = OSAllocatedUnfairLock(initialState: false)
+            let finish: @Sendable (Bool) -> Void = { result in
+                guard once.withLock({ done in defer { done = true }; return !done }) else { return }
+                continuation.resume(returning: result)
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                var hints = addrinfo()
+                hints.ai_socktype = SOCK_STREAM
+                var result: UnsafeMutablePointer<addrinfo>?
+                let status = getaddrinfo(host, nil, &hints, &result)
+                defer { if let result { freeaddrinfo(result) } }
+                guard status == 0, var ptr = result else {
+                    finish(false)
+                    return
+                }
+                var sawAddress = false
+                while true {
+                    let info = ptr.pointee
+                    var hostBuf = [CChar](repeating: 0, count: Int(NI_MAXHOST))
+                    if let addr = info.ai_addr,
+                       getnameinfo(addr, info.ai_addrlen, &hostBuf, socklen_t(hostBuf.count), nil, 0, NI_NUMERICHOST) == 0 {
+                        let ip = String(cString: hostBuf)
+                        sawAddress = true
+                        if !TailnetRouting.isLocal(ip, allowLAN: allowLAN) {
+                            finish(false)
+                            return
+                        }
+                    }
+                    guard let next = info.ai_next else { break }
+                    ptr = next
+                }
+                finish(sawAddress)
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2) { finish(false) }
+        }
     }
 
     /// Whether the system resolver knows host, waiting at most two seconds.

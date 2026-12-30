@@ -69,6 +69,17 @@ enum SwipeGestureBinding: Codable, Hashable, Sendable {
         appTabPreset != nil
     }
 
+    var isPaneCycle: Bool {
+        guard case .preset(let preset) = self else { return false }
+        return preset.isPaneCycle
+    }
+
+    /// Bindings that follow the finger. Pane presets drive the tab slide on
+    /// single-pane tabs.
+    var drivesAppTabSwipe: Bool {
+        isAppTabNavigation || isPaneCycle
+    }
+
     // MARK: - Codable
 
     private enum CodingKeys: String, CodingKey {
@@ -99,7 +110,9 @@ enum SwipeGestureBinding: Codable, Hashable, Sendable {
         let kind = try container.decode(Kind.self, forKey: .kind)
         switch kind {
         case .preset:
-            self = .preset(try container.decode(SwipeGesturePreset.self, forKey: .value))
+            // An unknown preset from a newer build must not fail the whole decode.
+            let raw = try container.decode(String.self, forKey: .value)
+            self = .preset(SwipeGesturePreset(rawValue: raw) ?? .none)
         case .sequence:
             self = .sequence(try container.decode([SequenceStep].self, forKey: .value))
         case .customKeyRef:
@@ -115,12 +128,15 @@ enum SwipeGesturePreset: String, Codable, CaseIterable, Identifiable, Hashable, 
     case none
     case nextTab
     case previousTab
+    case nextPane
+    case previousPane
     case tmuxNextWindow
     case tmuxPreviousWindow
     case tmuxNextSession
     case tmuxPreviousSession
     case zellijNextTab
     case zellijPreviousTab
+    case toggleTrackpadCursor
 
     var id: String { rawValue }
 
@@ -132,6 +148,10 @@ enum SwipeGesturePreset: String, Codable, CaseIterable, Identifiable, Hashable, 
             return String(localized: "Next Tab", comment: "Swipe preset: switch to next app tab")
         case .previousTab:
             return String(localized: "Previous Tab", comment: "Swipe preset: switch to previous app tab")
+        case .nextPane:
+            return String(localized: "Next Pane", comment: "Swipe preset: move the focus to the next split pane")
+        case .previousPane:
+            return String(localized: "Previous Pane", comment: "Swipe preset: move the focus to the previous split pane")
         case .tmuxNextWindow:
             return String(localized: "Tmux: Next Window", comment: "Swipe preset: send tmux next-window prefix sequence")
         case .tmuxPreviousWindow:
@@ -144,11 +164,26 @@ enum SwipeGesturePreset: String, Codable, CaseIterable, Identifiable, Hashable, 
             return String(localized: "Zellij: Next Tab", comment: "Swipe preset: enter zellij tab mode and move to next tab")
         case .zellijPreviousTab:
             return String(localized: "Zellij: Previous Tab", comment: "Swipe preset: enter zellij tab mode and move to previous tab")
+        case .toggleTrackpadCursor:
+            return String(localized: "Toggle Trackpad Cursor", comment: "Swipe preset: turn the trackpad cursor on or off")
         }
     }
 
     var isAppTabNavigation: Bool {
         self == .nextTab || self == .previousTab
+    }
+
+    var isPaneCycle: Bool {
+        self == .nextPane || self == .previousPane
+    }
+
+    /// The tab preset a pane preset becomes on a tab with one pane.
+    var tabFallback: SwipeGesturePreset? {
+        switch self {
+        case .nextPane: return .nextTab
+        case .previousPane: return .previousTab
+        default: return nil
+        }
     }
 
     /// For app-action presets, the notification name to post. Nil for terminal sequences.

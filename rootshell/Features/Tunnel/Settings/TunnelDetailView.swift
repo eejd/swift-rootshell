@@ -63,6 +63,16 @@ struct TunnelDetailView: View {
                     .themedRow()
                 }
 
+                if case .reconnecting = tunnel.state, let lastError = tunnel.lastErrorMessage {
+                    LabeledContent("Last Error") {
+                        Text(lastError)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.trailing)
+                            .lineLimit(3)
+                    }
+                    .themedRow()
+                }
+
                 if let startedAt = tunnel.statistics.startedAt {
                     LabeledContent("Uptime") {
                         Text(startedAt, style: .timer)
@@ -90,9 +100,14 @@ struct TunnelDetailView: View {
                 .hostAddressCopyMenu(hostname: profile.sshConfig.host)
                 .themedRow()
 
-                if let jumpHost = profile.sshConfig.jumpHost {
+                let jumpChain = profile.sshConfig.jumpChain
+                ForEach(Array(jumpChain.enumerated()), id: \.offset) { offset, jumpHost in
                     HStack {
-                        Text("Jump Host")
+                        if jumpChain.count > 1 {
+                            Text("Jump Host \(offset + 1)")
+                        } else {
+                            Text("Jump Host")
+                        }
                         Spacer()
                         Text(jumpHost.host)
                             .foregroundStyle(.secondary)
@@ -228,6 +243,19 @@ struct TunnelDetailView: View {
                     }
                     .themedRow()
                 } else if case .reconnecting = tunnel.state {
+                    Button {
+                        Task {
+                            if let profile {
+                                try? await tunnelManager.restartTunnel(for: profile, onHostKeyValidation: hostKeyPrompt.validate)
+                            } else {
+                                await tunnel.reconnect()
+                            }
+                        }
+                    } label: {
+                        Label("Retry Now", systemImage: "arrow.clockwise")
+                    }
+                    .themedRow()
+
                     Button(role: .destructive) {
                         tunnelManager.setEnabled(false, for: profileID)
                         Task {

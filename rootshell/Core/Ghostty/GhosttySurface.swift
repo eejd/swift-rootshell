@@ -9,6 +9,51 @@ import Foundation
 import GhosttyKit
 
 extension Ghostty {
+    /// What a terminal surface's userdata points at. It lives as long as the
+    /// native surface, which can outlive its view (teardown queues the free and
+    /// a save timeout leaks it), so a late callback finds nil, not a freed view.
+    nonisolated final class SurfaceCallbackContext: @unchecked Sendable {
+        weak var owner: AnyObject?
+        /// Bound to the native surface's lifetime: released only after
+        /// `ghostty_surface_free` joins the IO thread (or retained with the
+        /// surface if a wedged scrollback save forces a surface leak).
+        let receiptTracker = TerminalResponseReceiptTracker()
+
+        private init(owner: AnyObject) {
+            self.owner = owner
+        }
+
+        /// A +1 context for `ghostty_surface_config_s.userdata`.
+        static func retainedUserdata(for owner: AnyObject) -> UnsafeMutableRawPointer {
+            Unmanaged.passRetained(SurfaceCallbackContext(owner: owner)).toOpaque()
+        }
+
+        /// For a surface that was never created.
+        static func release(_ userdata: UnsafeMutableRawPointer) {
+            Unmanaged<SurfaceCallbackContext>.fromOpaque(userdata).release()
+        }
+
+        /// The owner behind a terminal surface's userdata (preview surfaces
+        /// pass nil userdata, so callbacks never reach here for them).
+        static func owner(fromUserdata userdata: UnsafeMutableRawPointer) -> AnyObject? {
+            (Unmanaged<AnyObject>.fromOpaque(userdata).takeUnretainedValue() as? SurfaceCallbackContext)?.owner
+        }
+
+        /// The response-pipe receipt tracker sharing this surface's lifetime.
+        static func receiptTracker(fromUserdata userdata: UnsafeMutableRawPointer?) -> TerminalResponseReceiptTracker? {
+            guard let userdata else { return nil }
+            return (Unmanaged<AnyObject>.fromOpaque(userdata).takeUnretainedValue() as? SurfaceCallbackContext)?.receiptTracker
+        }
+
+        /// Frees a terminal surface, then its context: no callback can follow
+        /// the free. Call on the API queue.
+        static func freeSurface(_ surface: ghostty_surface_t) {
+            let userdata = ghostty_surface_userdata(surface)
+            ghostty_surface_free(surface)
+            if let userdata { release(userdata) }
+        }
+    }
+
     /// Represents a single terminal surface within Ghostty
     final class Surface: Sendable {
         private let surface: ghostty_surface_t

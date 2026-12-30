@@ -26,10 +26,11 @@ extension MainView {
             let selectedTabID = terminals[selectedTabIndex].id
             GeometryReader { proxy in
                 IntegratedOSCProgressEdgeHost(
-                    terminalView: focusedTerminal,
+                    terminalState: focusedTerminal.state,
                     activeTabRect: proxy[activeTabBounds],
                     rowSize: proxy.size,
                     span: integratedProgressSpan(rowWidth: proxy.size.width),
+                    position: horizontalTabPosition,
                     selectedTabID: selectedTabID,
                     animateSelectionChanges: !tabBarAnimationsDisabled
                         && !tabIndicator.suppressNextSelectionAnimation
@@ -40,6 +41,71 @@ extension MainView {
                 .accessibilityHidden(true)
             }
         }
+    }
+
+    /// Feeds the selected tab's window-space span to the split views' card rims
+    /// and the effect window.
+    @ViewBuilder
+    func integratedTabJoinReader(activeTabBounds: Anchor<CGRect>?) -> some View {
+        if integratedTabsJoinCards || integratedTabWindowsEffect,
+           let activeTabBounds,
+           terminals.indices.contains(selectedTabIndex) {
+            let tabID = terminals[selectedTabIndex].id
+            GeometryReader { proxy in
+                let origin = proxy.frame(in: .global).origin
+                IntegratedTabJoinPublisher(
+                    rect: proxy[activeTabBounds].offsetBy(dx: origin.x, dy: origin.y),
+                    join: integratedTabJoin,
+                    position: horizontalTabPosition)
+                    // The selected tab's own slide, so the rims stay with it.
+                    .animation(animatesIntegratedSelection ? TabBar.selectionAnimation : nil, value: tabID)
+                    .onDisappear { integratedTabJoin.update(nil) }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// The scrolling track clips the selected tab; so does its effect window.
+    @ViewBuilder
+    func integratedTabTrackClipReader(trackBounds: Anchor<CGRect>?) -> some View {
+        if integratedTabWindowsEffect {
+            GeometryReader { proxy in
+                let origin = proxy.frame(in: .global).origin
+                let clip = trackBounds.map { proxy[$0].offsetBy(dx: origin.x, dy: origin.y) }
+                let _ = integratedTabJoin.updateClip(clip)
+                Color.clear
+                    .onDisappear { integratedTabJoin.updateClip(nil) }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
+    }
+
+    /// The strip's rule. Under a translucent selected tab, which cannot
+    /// occlude it, it opens beneath the tab and follows its slide.
+    @ViewBuilder
+    func integratedEdgeRule(palette: IntegratedTabEdgePalette, activeTabBounds: Anchor<CGRect>?) -> some View {
+        if let activeTabBounds, terminals.indices.contains(selectedTabIndex) {
+            // Read outside the reader: its closure can re-run after the last
+            // tab closes, before this guard is re-evaluated.
+            let selectedTabID = terminals[selectedTabIndex].id
+            GeometryReader { proxy in
+                let rect = proxy[activeTabBounds]
+                IntegratedTabEdgeRuleView(palette: palette, gap: rect.minX...rect.maxX,
+                                          position: horizontalTabPosition)
+                    .animation(animatesIntegratedSelection ? TabBar.selectionAnimation : nil,
+                               value: selectedTabID)
+            }
+        } else {
+            IntegratedTabEdgeRuleView(palette: palette, position: horizontalTabPosition)
+        }
+    }
+
+    private var animatesIntegratedSelection: Bool {
+        !tabBarAnimationsDisabled
+            && !tabIndicator.suppressNextSelectionAnimation
+            && !UIAccessibility.isReduceMotionEnabled
     }
 
     // MARK: - Full-Bleed Backgrounds
@@ -58,7 +124,7 @@ extension MainView {
             // A transparent backdrop would show this band through it.
             (effectManager.isBackdropEnabled && transparencyManager.effectiveBackdropOpacity < 1
                 ? Color.clear : chromeBackground)
-                .frame(height: (hideWindowTitleBar && tabBarHidden) ? 0 : max(44, geometry.safeAreaInsets.top))
+                .frame(height: (hideWindowTitleBar && topTabBarHidden) ? 0 : max(44, geometry.safeAreaInsets.top))
             // Rounded Panes paints its backdrop around the cards in
             // terminalAndSidebarContent, never beneath translucent terminals.
             Spacer()
@@ -68,8 +134,10 @@ extension MainView {
         ZStack {
             roundedPanes ? chromeBackground : theme.tabBarBackground
             VStack(spacing: 0) {
+                // The terminal owns the top band when it extends under it.
                 chromeBackground
-                    .frame(height: chromeTopInset + (showsHorizontalTabHeader ? TabMetrics.tabBarHeight : 0))
+                    .frame(height: terminalExtendsUnderTopSafeArea
+                        ? 0 : chromeTopInset + (showsHorizontalTabHeader ? TabMetrics.tabBarHeight : 0))
                 Spacer()
                 if !visibleContentAllowsTerminalEffects
                     || effectManager.terminalBottomInsetFraction == 0 {
@@ -85,30 +153,10 @@ extension MainView {
     /// Theme Gradient backdrop: covers the whole window, safe areas included,
     /// beneath the chrome and cards, which show it through their opacity.
     @ViewBuilder
-    func windowBackdrop(geometry: GeometryProxy, theme: ResolvedTabBarTheme) -> some View {
+    func windowBackdrop() -> some View {
         if effectManager.isBackdropEnabled {
-            #if targetEnvironment(macCatalyst)
-            let topInset = max(44, geometry.safeAreaInsets.top)
-            #else
-            let topInset = chromeTopInset
-            #endif
-            let band = topInset + (showsHorizontalTabHeader ? TabMetrics.tabBarHeight : 0)
-            let fade: CGFloat = 120
-            let chrome = tabBarChromeBackground(theme)
-            // Holds over the status bar and tabs, then eases out (smoothstep) so no edge shows
-            let scrim: [Gradient.Stop] = [(0.0, 0.7), (0.0, 0.7), (0.25, 0.59), (0.5, 0.35), (0.75, 0.11), (1.0, 0.0)]
-                .enumerated().map { index, stop in
-                    let location = index == 0 ? 0 : (band + fade * stop.0) / (band + fade)
-                    return Gradient.Stop(color: chrome.opacity(stop.1), location: location)
-                }
             ZStack {
                 effectManager.backdropEffect.createEffectView()
-                // Keeps tab text legible over the brightest part of the gradient
-                VStack(spacing: 0) {
-                    LinearGradient(stops: scrim, startPoint: .top, endPoint: .bottom)
-                        .frame(height: band + fade)
-                    Spacer(minLength: 0)
-                }
                 #if !targetEnvironment(macCatalyst) && !os(visionOS)
                 // The Mac's glass is a window behind this one, over the desktop.
                 if #available(iOS 26.0, *), transparencyManager.usesGlass,
@@ -160,7 +208,7 @@ extension MainView {
     @ViewBuilder
     func catalystTabBarSpacer(geometry: GeometryProxy) -> some View {
         #if targetEnvironment(macCatalyst)
-        if tabBarHidden && usesTitlebarTabs && !hideWindowTitleBar {
+        if topTabBarHidden && usesTitlebarTabs && !hideWindowTitleBar {
             Color.clear
                 .frame(height: max(44, geometry.safeAreaInsets.top))
                 .catalystCursorRegion()
@@ -178,7 +226,7 @@ extension MainView {
     @ViewBuilder
     func catalystDragStripShield() -> some View {
         #if targetEnvironment(macCatalyst)
-        if hideWindowTitleBar && tabBarHidden {
+        if hideWindowTitleBar && topTabBarHidden {
             DragStripEventShield()
                 .frame(maxWidth: .infinity)
                 .frame(height: 12)
@@ -200,7 +248,7 @@ extension MainView {
         ZStack {
             Image(systemName: "plus")
                 .font(.system(size: 18, weight: .medium))
-                .foregroundColor(theme.tabText)
+                .foregroundColor(theme.stripIcon)
                 .frame(width: TabMetrics.tabBarHeight, height: TabMetrics.tabBarHeight)
                 .accessibilityHidden(true)
 
@@ -220,6 +268,7 @@ extension MainView {
             }
         }
         .frame(width: TabMetrics.tabBarHeight, height: TabMetrics.tabBarHeight)
+        .background(TabHoverPreviewAnchor(tabID: nil, source: .topBar, registry: tabHoverPreview.anchors))
         .fixedSize()
         .layoutPriority(1)
     }
@@ -229,7 +278,7 @@ extension MainView {
         ZStack {
             Image(systemName: "gearshape")
                 .font(.system(size: 18, weight: .medium))
-                .foregroundColor(theme.tabText)
+                .foregroundColor(theme.stripIcon)
                 .frame(width: TabMetrics.tabBarHeight, height: TabMetrics.tabBarHeight)
                 .accessibilityHidden(true)
 
@@ -247,7 +296,7 @@ extension MainView {
     @ViewBuilder
     func integratedTabBarDragRegion() -> some View {
         #if targetEnvironment(macCatalyst)
-        if usesTitlebarTabs || hideWindowTitleBar {
+        if topTabBarAttachedToWindow {
             CatalystWindowDragRegion(tabStyleSelection: topTabStyleRawValueBinding)
                 .frame(minWidth: Self.catalystWindowDragWidth, maxWidth: .infinity)
                 .frame(height: TabMetrics.tabBarHeight)
@@ -276,7 +325,8 @@ extension MainView {
         // clips the integrated edge across the traffic-light clearance. Outer
         // frame is unchanged, leaving drag-region geometry alone.
         (effectManager.isBackdropEnabled ? Color.clear : tabBarChromeBackground(theme))
-            .padding(.bottom, topTabStyle.usesStripLayout ? IntegratedTabEdgeMetrics.reservedThickness : 0)
+            .padding(showsBottomTabBar ? .top : .bottom,
+                     topTabStyle.usesStripLayout ? IntegratedTabEdgeMetrics.reservedThickness : 0)
             .frame(width: tabBarLeadingPadding, height: 44)
             .overlay {
                 TabStyleContextMenuRegion(selectedStyleRawValue: topTabStyleRawValueBinding)

@@ -2,6 +2,7 @@
 #if !targetEnvironment(macCatalyst)
 
 import Foundation
+import os
 import OSLog
 import Citadel
 
@@ -11,12 +12,21 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     let pty: TerminalPTY
 
     private(set) var isRunning: Bool = false
+    /// Set while start() waits on bookmark restoration; stop() clears it so a
+    /// tab closed during the wait never starts.
+    private var isStartPending = false
     var shellTask: Task<Void, Never>?
     var imgcatTask: Task<Void, Never>?
     var whatIsMyIPTask: Task<Void, Never>?
     var vpnTask: Task<Void, Never>?
     // Set once in init and never mutated, safe to access from any thread
     nonisolated(unsafe) var sessionID: UUID
+    nonisolated let nativeCommands = IOSSystemCommand()
+
+    #if !CHINA_BUILD
+    /// Values this tab last supplied, so refreshes preserve user overrides.
+    nonisolated let tailnetProxyOwned = OSAllocatedUnfairLock<[String: String]>(initialState: [:])
+    #endif
 
     /// Terminal UUID for credential persistence (enables Mosh session resume)
     /// Set by TerminalView to allow embedded sessions to save credentials with the right terminal ID
@@ -66,9 +76,11 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         case pingRunning                   // Native ping command running
         case mtrRunning                    // Native mtr (rootshell traceroute) running
         case helixRunning                  // Native Helix editor running
+        case merryRunning                  // Merry coding agent TUI running
         case rfBrowserRunning              // Native rf file browser running
         case gitRunning                    // Native git command running
         case crocRunning                   // Native croc file transfer running
+        case rexCopyRunning                // `rex cp` copying to or from a Rex server
         case passwordPrompt(SSHCommandParser.PartialSSHConfig)  // Waiting for SSH password input
         case scpPasswordPrompt(SCPParsedCommand, SSHCommandParser.PartialSSHConfig)  // Waiting for SCP password input
         case sftpPasswordPrompt(SSHCommandParser.PartialSSHConfig)  // Waiting for SFTP password input
@@ -79,17 +91,10 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         case gitPasswordPrompt(GitCommandParser.GitCommandConfig)  // Waiting for git --password input
         case aiCommitPrompt(request: GitEditorRequest, message: String)  // Waiting for commit/edit/abort after AI message
         case hostKeyPrompt(CheckedContinuation<HostKeyValidationResult, Never>)  // Waiting for host key response
-        case savePasswordPrompt(host: String, port: Int, username: String, password: String)  // Prompt to save password after successful SSH
         case scriptRunning                 // Shell script interpreter active
         case scriptReadPrompt              // Script waiting for `read` builtin input
         case wasmRunning                   // .wasm binary executing in the WKWebView-hosted runtime
         case vpnRunning                    // Native vpn command running
-
-        /// Whether this mode is an active trzsz (tssh) session.
-        var isTrzsz: Bool {
-            if case .trzszSession = self { return true }
-            return false
-        }
     }
 
     // SSH/SCP/SFTP/Mosh/Trzsz mode state
@@ -110,7 +115,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     /// Excludes SSH/Mosh/Trzsz which are tracked separately via onEmbeddedConnectionConfigChanged.
     var hasActiveLongRunningTask: Bool {
         switch sessionMode {
-        case .helixRunning, .rfBrowserRunning, .sftpSession, .scpTransfer, .sshCopyIDTransfer, .pingRunning, .mtrRunning, .gitRunning, .crocRunning:
+        case .helixRunning, .merryRunning, .rfBrowserRunning, .sftpSession, .scpTransfer, .sshCopyIDTransfer, .pingRunning, .mtrRunning, .gitRunning, .crocRunning, .rexCopyRunning, .wasmRunning:
             return true
         case .localShell:
             // Only count full-screen commands (vim, less, nano) that use cursor control sequences.
@@ -130,7 +135,14 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         didSet { updateAuthBannerCardForwarding() }
     }
     var embeddedTrzszSession: TrzszSession? {
-        didSet { updateAuthBannerCardForwarding() }
+        didSet {
+            updateAuthBannerCardForwarding()
+            // The local prompt returns: a save gathered while the tssh
+            // session ran must not write it as that session's remote screen.
+            // Not when the local shell itself is stopping: nothing is printed
+            // then, and the save gathered before the teardown is its last.
+            if embeddedTrzszSession == nil, oldValue != nil, isRunning { embeddedTrzszOutput?.beginSession() }
+        }
     }
 
     /// Relays the active embedded session's auth-banner card state through
@@ -166,11 +178,15 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     var activePingCommand: PingCommand?
     var activeMtrCommand: MtrCommand?
     var activeHelixCommand: HelixCommand?
+    #if canImport(Merry) && !CHINA_BUILD && !targetEnvironment(macCatalyst)
+    var activeMerryCommand: MerryCommand?
+    #endif
     var activeRFCommand: RFCommand?
     var rfShellSuspended = false
     var activeGitCommand: GitCommand?
     var activeCrocCommand: CrocCommand?
     var crocPromptHandler: ((String) -> Void)?
+    var activeRexCopyTask: Task<Void, Never>?
     var passwordBuffer = ""
 
     // Track active embedded session configs (for session recovery)
@@ -182,10 +198,6 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     // Track shell working directory for session recovery
     // This is the CWD of the local shell before launching an embedded session
     var currentWorkingDirectory: String?
-
-    // Save password prompt state
-    var savePasswordResponseBuffer = ""
-    var pendingPasswordToSave: (host: String, port: Int, username: String, password: String)?
 
     // SSH Copy ID state
     var embeddedSSHCopyID: SSHCopyID?
@@ -215,7 +227,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     // General file/command tab completion state machine
     enum GeneralCompletionState {
         case idle
-        case waitingForSecondTab(allMatches: [String], displayNames: [String], range: Range<Int>)
+        case waitingForSecondTab(originalBuffer: String, allMatches: [String], displayNames: [String], range: Range<Int>)
         case cycling(originalBuffer: String, allMatches: [String], range: Range<Int>, currentIndex: Int)
     }
     var generalCompletionState: GeneralCompletionState = .idle
@@ -229,6 +241,8 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     // These are protected by stdinLock and accessed from multiple threads
     nonisolated(unsafe) var inputMode: InputMode = .lineEditor
     nonisolated(unsafe) var commandStdinWriteFd: Int32 = -1
+    nonisolated(unsafe) var scriptInputWriter: ScriptInputWriter? // Protected by stdinLock
+    nonisolated(unsafe) var editorOwnsStdin = false  // guarded by stdinLock
     /// Cooked-stdin mode: echo typed chars locally, send whole lines on Enter, close on Ctrl-D.
     /// Armed only for allow-listed stdin-consuming commands (bat, cat, grep, ...) with no file arg.
     /// Protected by stdinLock.
@@ -251,12 +265,6 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     // Async command handle for ios_system_async
     // Protected by pidLock
     nonisolated(unsafe) var currentCommand: OpaquePointer? // ios_command_t*
-
-    // Caches gitCommandNeedsInterception per command string — the check needs
-    // a sync MainActor hop and interceptedAppCommand runs 3-4x per script
-    // command. Cleared on each top-level submission. Protected by its lock.
-    nonisolated(unsafe) var gitClassificationCache: [String: Bool] = [:]
-    nonisolated let gitClassificationLock = UnfairLock()
 
     // Track whether a force-kill fallback timer is already pending (prevents double Ctrl-C stacking)
     // Protected by pidLock
@@ -286,6 +294,13 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     // When the user types `while [ 1 ]` and presses Enter, the parser detects
     // incomplete input and we show a `> ` continuation prompt.
     var multiLineInputBuffer: String?
+
+    /// What Enter submitted since the prompt, one draw per continuation line.
+    /// The transient prompt takes these and rewinds over their rows, once.
+    var submittedInput: [CursorTracker.DrawnInput] = []
+
+    /// A redraw Task is queued; it reads live editor state, so one covers a burst.
+    var redrawScheduled = false
 
     /// Completion callback for app commands running inside scripts.
     /// Set by bridgeToMainActor(), called when the command finishes (session returns to localShell).
@@ -350,6 +365,8 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     /// starts (set by TerminalSessionController from the tab's pending
     /// file-open handoff, see FileOpenCoordinator). Consumed in start().
     var startupFileToEdit: String?
+    /// Optional explicit editor command (`vim`, `hx`) paired with `startupFileToEdit`.
+    var startupEditorCommand: String?
 
     /// Called when the embedded session config changes (SSH/Mosh/Trzsz start or end).
     /// Passes the new ConnectionConfig when an embedded session starts, or nil when returning to local shell.
@@ -361,6 +378,10 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     /// (alt-screen / mouse capture / cursor key mode / bracketed paste / cursor
     /// shape) for resumed sessions, mirroring the top-level `.trzsz` path.
     var onEmbeddedTrzszReady: (@MainActor (TrzszSession) -> Void)?
+    /// Starts a new session when an embedded tssh session starts or ends:
+    /// its connection progress is on screen until its remote program writes,
+    /// and the local prompt afterwards.
+    var embeddedTrzszOutput: TerminalRemoteOutputMarker?
 
     /// Called when an embedded trzsz session fails before reaching `.running`
     /// (auth failure, host-key failure, expired credentials, network error).
@@ -402,6 +423,21 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         )
     }
 
+    /// Prompts read one character at a time and take an arrow's bytes as text.
+    var isReadingPrompt: Bool {
+        switch sessionMode {
+        case .passwordPrompt, .scpPasswordPrompt, .sftpPasswordPrompt, .moshPasswordPrompt,
+             .trzszPasswordPrompt, .sshCopyIDPasswordPrompt, .gitPasswordPrompt, .aiCommitPrompt,
+             .hostKeyPrompt, .scriptReadPrompt:
+            return true
+        // Listed out so a new prompt mode has to be sorted here.
+        case .localShell, .sshSession, .scpTransfer, .sftpSession, .moshSession, .trzszSession,
+             .pingRunning, .mtrRunning, .helixRunning, .merryRunning, .rfBrowserRunning, .gitRunning,
+             .crocRunning, .rexCopyRunning, .sshCopyIDTransfer, .scriptRunning, .wasmRunning, .vpnRunning:
+            return false
+        }
+    }
+
     /// Whether an embedded SSH, SFTP, Mosh, or Trzsz session is currently active
     /// Used by keyboard handlers to determine if Ctrl-C should be forwarded
     /// rather than triggering local shell interrupt
@@ -419,6 +455,15 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             return true
         }
         return false
+    }
+
+    /// Mosh watches the app's lifecycle itself; tssh relies on its host.
+    func pauseForBackground() {
+        embeddedTrzszSession?.pauseForBackground()
+    }
+
+    func resumeForForeground() {
+        embeddedTrzszSession?.resumeForForeground()
     }
 
     /// Returns the active embedded session's ConnectionConfig with shell context
@@ -461,7 +506,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     var promptCache = PromptCache()
 
     // Input parsing buffers
-    var escapeBuffer = ""
+    var keyDecoder = LineEditorKeyDecoder()
     var hostKeyResponseBuffer = ""
 
     /// Returns the per-session working directory from ios_system's sessionParameters.
@@ -470,7 +515,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     var sessionCurrentDirectory: String {
         let sessionPtr = IOSSystemSessionKey.key(for: sessionID)
         return (ios_getLogicalPWD(sessionPtr) as String?)
-            ?? FileManager.default.currentDirectoryPath
+            ?? FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].path
     }
 
     /// Creates a new local shell session with the given PTY
@@ -493,7 +538,13 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
 
     /// Starts the local shell session
     func start() async throws {
+        isStartPending = true
+        await BookmarkedLocationsManager.shared.waitUntilSynced()
         guard !isRunning else { return }
+        // Stopped during the wait: throw so callers skip follow-up work
+        // (embedded SSH/Mosh/Trzsz launches).
+        guard isStartPending else { throw CancellationError() }
+        isStartPending = false
 
         Self.logger.info("Starting local shell session")
 
@@ -544,9 +595,12 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         // from ~/.rootshellrc — sourced above — is honored.
         if let fileToEdit = startupFileToEdit {
             startupFileToEdit = nil
+            let explicitEditor = startupEditorCommand
+            startupEditorCommand = nil
             let editor: String
-            if let envEditor = ios_getenv("EDITOR"),
-               let editorStr = String(validatingCString: envEditor),
+            if let explicitEditor, !explicitEditor.isEmpty {
+                editor = explicitEditor
+            } else if let editorStr = sharedShellEnvironment.getExportedEnvValue("EDITOR"),
                !editorStr.isEmpty {
                 editor = editorStr
             } else {
@@ -569,6 +623,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     }
 
     private func stop(preservingEmbeddedRoamSessions: Bool) {
+        isStartPending = false
         guard isRunning else { return }
 
         Self.logger.info("Stopping local shell session")
@@ -583,6 +638,8 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         whatIsMyIPTask = nil
         vpnTask?.cancel()
         vpnTask = nil
+        activeRexCopyTask?.cancel()
+        activeRexCopyTask = nil
 
         // Stop any embedded SSH session
         embeddedSSHSession?.stop()
@@ -631,6 +688,11 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             activeHelixCommand = nil
         }
 
+        #if canImport(Merry) && !CHINA_BUILD && !targetEnvironment(macCatalyst)
+        activeMerryCommand?.cancel()
+        activeMerryCommand = nil
+        #endif
+
         // Cancel any running rf file browser
         if activeRFCommand != nil {
             activeRFCommand?.cancel()
@@ -664,9 +726,12 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         // Kill any running ios_system command to unblock commandQueue.
         // Without this, commandQueue.sync{} deadlocks when an interactive
         // command (vim, less, joe, etc.) is blocked waiting for user input.
-        let cmdToKill: OpaquePointer? = pidLock.withLock { currentCommand }
-        if let cmd = cmdToKill {
-            ios_command_kill(cmd)
+        // Kill under pidLock: the owner clears currentCommand under it before
+        // releasing the handle.
+        pidLock.withLock {
+            if let cmd = currentCommand {
+                ios_command_kill(cmd)
+            }
         }
 
         // Close stdin write end to ensure the command isn't blocked on stdin read.
@@ -675,6 +740,8 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         let stdinFdToClose = stdinLock.withLock {
             let fd = commandStdinWriteFd
             commandStdinWriteFd = -1
+            scriptInputWriter?.cancel()
+            scriptInputWriter = nil
             return fd
         }
         if stdinFdToClose >= 0 {
@@ -754,12 +821,29 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
     ///
     /// Behavior depends on command type:
     /// - For interactive programs (joe, vim, ssh): Send 0x03 to stdin, let them handle it
-    /// - For non-interactive programs (tail -f, sleep, curl): Graceful-then-forceful strategy:
+    /// - Script commands use the background input writer for Ctrl-C or EOF,
+    ///   with cancellation scoped to that command's writer.
+    /// - Other non-interactive programs (tail -f, sleep, curl): Graceful-then-forceful strategy:
     ///   1. Show ^C and send 0x03 to stdin immediately
     ///   2. ios_kill() for graceful shutdown (preserves ping statistics, etc.)
     ///   3. After 300ms, force-kill via ios_command_kill() if still running
     func interrupt() {
         Self.logger.debug("[Ctrl-C] interrupt() called")
+
+        // In-process Neovim has no child pid or ios_command handle. Deliver
+        // ETX to its TUI before the shell's idle-prompt recovery can run.
+        let editorFD: Int32? = stdinLock.withLock {
+            guard editorOwnsStdin, commandStdinWriteFd >= 0 else { return nil }
+            return dup(commandStdinWriteFd)
+        }
+        if let editorFD {
+            if editorFD >= 0 {
+                defer { close(editorFD) }
+                var etx: UInt8 = 3
+                _ = Darwin.write(editorFD, &etx, 1)
+            }
+            return
+        }
 
         // Script interpreter: cancel via token, then fall through to kill current command.
         // Check activeShellInterpreter (not just sessionMode) because during a bridged
@@ -789,6 +873,11 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             return
         }
 
+        if case .rexCopyRunning = sessionMode {
+            activeRexCopyTask?.cancel()
+            return
+        }
+
         // Check for ping mode - cancel and print summary
         if case .pingRunning = sessionMode {
             Self.logger.info("[Ctrl-C] Cancelling ping command")
@@ -796,6 +885,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             return
         }
 
+        #if ENABLE_WASM
         // WASM running: tell the runtime to abort. It'll fire onExit which
         // restores .localShell and the prompt.
         if case .wasmRunning = sessionMode {
@@ -803,6 +893,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             cancelRunningWasm()
             return
         }
+        #endif
 
         // Check for mtr mode - forward Ctrl-C as input (mtr handles quit internally)
         if case .mtrRunning = sessionMode {
@@ -817,6 +908,13 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             activeHelixCommand?.sendInput(Data([0x03]))
             return
         }
+
+        #if canImport(Merry) && !CHINA_BUILD && !targetEnvironment(macCatalyst)
+        if case .merryRunning = sessionMode {
+            activeMerryCommand?.sendInput(Data([0x03]))
+            return
+        }
+        #endif
 
         // Check for rf file browser mode - forward Ctrl-C as input (rf handles quit internally)
         if case .rfBrowserRunning = sessionMode {
@@ -893,15 +991,6 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             displayPrompt()
             return
 
-        case .savePasswordPrompt:
-            Self.logger.info("[Ctrl-C] Cancelling save password prompt")
-            savePasswordResponseBuffer = ""
-            sessionMode = .localShell
-            pendingPasswordToSave = nil
-            onOutput?(normalizeLineEndings("^C\n"))
-            displayPrompt()
-            return
-
         case .aiCommitPrompt(let request, _):
             Self.logger.info("[Ctrl-C] Cancelling AI commit prompt")
             sessionMode = .localShell
@@ -919,6 +1008,10 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
 
         // Clear type-ahead buffer — user is cancelling, not expecting replay
         typeAheadBuffer.removeAll()
+
+        // Script pipes are nonblocking, including the UI's original fd. Route
+        // their interruption through the writer instead of a one-shot write.
+        if interruptScriptInput() { return }
 
         // Don't queue on commandQueue - it's blocked by ios_system_async wait!
         // Handle interruption directly on a background thread
@@ -944,7 +1037,10 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
                     guard let self = self else { return }
                     Self.logger.debug("[Ctrl-C] No command running - resetting prompt")
                     // Show ^C and reset prompt (like bash)
-                    self.onOutput?(self.normalizeLineEndings("^C\n"))
+                    self.clearGhostText()
+                    // The marker goes after the text, not over it
+                    self.lineEditor.moveCursorToEnd()
+                    self.onOutput?(self.stepPastInput().sequence + self.normalizeLineEndings("^C\n"))
                     self.lineEditor.clear()
                     self.historyManager.stopNavigation()
                     self.generalCompletionState = .idle
@@ -1064,16 +1160,89 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         }
     }
 
-    /// Sends input data to the shell
-    func sendInput(_ data: Data) {
-        guard isRunning else {
-            Self.logger.warning("Cannot send input: session not running")
+    /// Return true when a script writer owns this command's input transport.
+    private func interruptScriptInput() -> Bool {
+        let isInteractive = interactiveLock.withLock { isCurrentCommandInteractive }
+        let interrupted: (writer: ScriptInputWriter, fd: Int32, queuedCtrlC: Bool)? = stdinLock.withLock {
+            guard let writer = scriptInputWriter else { return nil }
+            if isInteractive && writer.interrupt() {
+                return (writer, -1, true)
+            }
+            // Release the writer's duplicate as well as the UI fd. Native code
+            // using an unwrapped read needs EOF independently of cancellation.
+            writer.cancel()
+            let fd = commandStdinWriteFd
+            commandStdinWriteFd = -1
+            cookedLineBuffer.removeAll(keepingCapacity: true)
+            cookedStdinActive = false
+            return (writer, fd, false)
+        }
+        guard let interrupted else { return false }
+        if interrupted.queuedCtrlC { return true }
+        if interrupted.fd >= 0 { close(interrupted.fd) }
+        scriptCancellationToken.cancel()
+        outputSink.emitString("^C\r\n")
+
+        // Cancellation can race command registration or completion. Startup
+        // observes the token; a registered handle is borrowed under pidLock.
+        // Match the writer so delayed work cannot cancel a replacement command.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self, writer = interrupted.writer] in
+            guard let self else { return }
+            self.pidLock.withLock {
+                guard self.stdinLock.withLock({ self.scriptInputWriter === writer }),
+                      let handle = self.currentCommand else { return }
+                rootshell_cancel_command(handle, IOSSystemSessionKey.key(for: self.sessionID))
+            }
+        }
+        return true
+    }
+
+    private func forwardScriptInput(_ data: Data) {
+        guard !data.isEmpty else { return }
+        let controls: (interrupt: Bool, eof: Int?) = data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return (false, nil) }
+            if memchr(base, 0x03, bytes.count) != nil { return (true, nil) }
+            let eof = memchr(base, 0x04, bytes.count).map { base.distance(to: UnsafeRawPointer($0)) }
+            return (false, eof)
+        }
+        if controls.interrupt {
+            interrupt()
             return
         }
+        let rawInput = fullScreenLock.withLock { isFullScreenCommand } ||
+            interactiveLock.withLock { isCurrentCommandInteractive }
+        let eof = controls.eof.map { data.index(data.startIndex, offsetBy: $0) }
+        let fdToClose: Int32 = stdinLock.withLock {
+            guard inputMode == .commandStdin, commandStdinWriteFd >= 0,
+                  let writer = scriptInputWriter else { return -1 }
+            if let eof, cookedStdinActive || !rawInput {
+                // The writer keeps its own descriptor until every accepted
+                // byte is delivered. Detach the UI's fd before signalling EOF.
+                let fd = commandStdinWriteFd
+                commandStdinWriteFd = -1
+                var bytes = cookedStdinActive ? cookedLineBuffer : Data()
+                bytes.append(contentsOf: data[..<eof])
+                cookedLineBuffer.removeAll(keepingCapacity: true)
+                cookedStdinActive = false
+                writer.enqueue(bytes, eof: true)
+                return fd
+            }
+            writer.enqueue(data)
+            return -1
+        }
+        if fdToClose >= 0 { close(fdToClose) }
+    }
 
-        // Script read prompt: collect characters with basic line editing
-        if case .scriptReadPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
+    /// The read builtin edits a line locally. Native foreground commands
+    /// receive bytes through the script's ordered stdin writer.
+    @discardableResult
+    func handleScriptInput(_ data: Data) -> Bool {
+        switch sessionMode {
+        case .scriptRunning:
+            forwardScriptInput(data)
+            return true
+        case .scriptReadPrompt:
+            guard let text = String(data: data, encoding: .utf8) else { return true }
             for char in text {
                 let scalar = char.unicodeScalars.first?.value ?? 0
                 switch scalar {
@@ -1082,7 +1251,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
                     readLineContinuation = nil
                     scriptReadBuffer = ""
                     scriptCancellationToken.cancel()
-                    return
+                    return true
                 case 0x04: // Ctrl-D (EOF)
                     let line = scriptReadBuffer.isEmpty ? nil : scriptReadBuffer
                     scriptReadBuffer = ""
@@ -1090,7 +1259,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
                     if line != nil { onOutput?("\r\n") }
                     readLineContinuation?(line)
                     readLineContinuation = nil
-                    return
+                    return true
                 case 0x0D, 0x0A: // Enter
                     let line = scriptReadBuffer
                     scriptReadBuffer = ""
@@ -1098,7 +1267,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
                     onOutput?("\r\n")
                     readLineContinuation?(line)
                     readLineContinuation = nil
-                    return
+                    return true
                 case 0x7F, 0x08: // Backspace
                     if !scriptReadBuffer.isEmpty {
                         scriptReadBuffer.removeLast()
@@ -1115,9 +1284,22 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
                     }
                 }
             }
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Sends input data to the shell
+    func sendInput(_ data: Data) {
+        guard isRunning else {
+            Self.logger.warning("Cannot send input: session not running")
             return
         }
 
+        if handleScriptInput(data) { return }
+
+        #if ENABLE_WASM
         // WASM running. Two modes:
         //
         // Raw mode (rootshell_terminal_set_raw(1)): every byte forwarded
@@ -1142,26 +1324,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             }
             return
         }
-
-        // Script running: forward Ctrl-C to interrupt, buffer everything else
-        if case .scriptRunning = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            for char in text {
-                let scalar = char.unicodeScalars.first?.value ?? 0
-                if scalar == 0x03 { // Ctrl-C
-                    interrupt()
-                    return
-                }
-            }
-            // Forward to running command's stdin if one is active
-            let (mode, writeFd) = stdinLock.withLock { (inputMode, commandStdinWriteFd) }
-            if mode == .commandStdin && writeFd >= 0 {
-                _ = data.withUnsafeBytes { buf in
-                    Darwin.write(writeFd, buf.baseAddress!, data.count)
-                }
-            }
-            return
-        }
+        #endif
 
         // Route to embedded SSH session if active
         if case .sshSession = sessionMode, let sshSession = embeddedSSHSession {
@@ -1201,6 +1364,12 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
                 return
             }
             trzszSession.sendInput(data)
+            return
+        }
+
+        // rex cp takes only Ctrl-C, which cancels the copy.
+        if case .rexCopyRunning = sessionMode {
+            if data.contains(0x03) { activeRexCopyTask?.cancel() }
             return
         }
 
@@ -1276,6 +1445,13 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             return
         }
 
+        #if canImport(Merry) && !CHINA_BUILD && !targetEnvironment(macCatalyst)
+        if case .merryRunning = sessionMode {
+            activeMerryCommand?.sendInput(data)
+            return
+        }
+        #endif
+
         // rf file browser gets ALL input forwarded directly (raw mode).
         // rf handles its own keybindings including Ctrl-C.
         if case .rfBrowserRunning = sessionMode {
@@ -1283,69 +1459,18 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             return
         }
 
-        // Handle password prompt modes (SSH, SCP, SFTP, Mosh, and Trzsz)
-        if case .passwordPrompt = sessionMode {
+        switch sessionMode {
+        case .passwordPrompt, .scpPasswordPrompt, .sftpPasswordPrompt, .moshPasswordPrompt,
+             .trzszPasswordPrompt, .sshCopyIDPasswordPrompt:
             guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handlePasswordInput(char)
-                }
-            }
+            for char in text { handlePasswordInput(char) }
             return
-        }
-        if case .scpPasswordPrompt = sessionMode {
+        case .gitPasswordPrompt:
             guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handlePasswordInput(char)
-                }
-            }
+            for char in text { handleGitPasswordInput(char) }
             return
-        }
-        if case .sftpPasswordPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handlePasswordInput(char)
-                }
-            }
-            return
-        }
-        if case .moshPasswordPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handlePasswordInput(char)
-                }
-            }
-            return
-        }
-        if case .trzszPasswordPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handlePasswordInput(char)
-                }
-            }
-            return
-        }
-        if case .sshCopyIDPasswordPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handlePasswordInput(char)
-                }
-            }
-            return
-        }
-        if case .gitPasswordPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handleGitPasswordInput(char)
-                }
-            }
-            return
+        default:
+            break
         }
 
         // Handle ssh-copy-id transfer mode (Ctrl-C to cancel)
@@ -1396,22 +1521,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         // Handle host key prompt mode
         if case .hostKeyPrompt = sessionMode {
             guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handleHostKeyInput(char)
-                }
-            }
-            return
-        }
-
-        // Handle save password prompt mode
-        if case .savePasswordPrompt = sessionMode {
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handleSavePasswordInput(char)
-                }
-            }
+            for char in text { handleHostKeyInput(char) }
             return
         }
 
@@ -1419,11 +1529,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         #if !CHINA_BUILD
         if case .aiCommitPrompt = sessionMode {
             guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                for char in text {
-                    self?.handleAICommitPromptInput(char)
-                }
-            }
+            for char in text { handleAICommitPromptInput(char) }
             return
         }
         #endif
@@ -1449,9 +1555,7 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         case .lineEditor:
             // Process through line editor (existing behavior)
             guard let text = String(data: data, encoding: .utf8) else { return }
-            Task { @MainActor [weak self] in
-                self?.processInput(text)
-            }
+            processInput(text)
 
         case .commandStdin:
             guard writeFd >= 0 else {
@@ -1653,6 +1757,12 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
             activeHelixCommand?.resize(cols: size.cols, rows: size.rows)
         }
 
+        #if canImport(Merry) && !CHINA_BUILD && !targetEnvironment(macCatalyst)
+        if case .merryRunning = sessionMode {
+            activeMerryCommand?.resize(cols: size.cols, rows: size.rows)
+        }
+        #endif
+
         // Forward to rf file browser if active
         if case .rfBrowserRunning = sessionMode {
             activeRFCommand?.resize(cols: size.cols, rows: size.rows)
@@ -1666,8 +1776,12 @@ final class LocalShellSession: TerminalSession, EmbeddedConnectionConfigProvidin
         // Notify ios_system of window size change
         let sessionPtr = IOSSystemSessionKey.key(for: sessionID)
         ios_setWindowSize(Int32(size.cols), Int32(size.rows), sessionPtr)
+        #if os(iOS)
+        NeovimCommand.resize(sessionPtr, columns: size.cols, rows: size.rows)
+        #endif
 
-        // Update COLUMNS and LINES for programs that check env vars
+        // Resize callbacks can run on a thread last used by another tab.
+        ios_switchSession(sessionPtr)
         ios_setenv("COLUMNS", String(size.cols), 1)
         ios_setenv("LINES", String(size.rows), 1)
     }

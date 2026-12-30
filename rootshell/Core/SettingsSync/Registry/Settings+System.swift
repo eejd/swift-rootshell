@@ -74,6 +74,9 @@ nonisolated extension Settings {
         static let sparkleAutomaticChecks = SettingKey(
             "SUEnableAutomaticChecks", default: true, group: .system, policy: .deviceOnly,
             title: String(localized: "Automatically Check for Updates", comment: "Setting title"))
+        static let sparkleAutomaticDownloads = SettingKey(
+            "SUAutomaticallyUpdate", default: false, group: .system, policy: .deviceOnly,
+            title: String(localized: "Automatically Download and Install Updates", comment: "Setting title"))
         static let sparkleCheckInterval = SettingKey(
             "SUScheduledCheckInterval", default: 86400.0, group: .system, policy: .deviceOnly,
             title: String(localized: "Update Check Interval", comment: "Setting title"))
@@ -106,7 +109,7 @@ nonisolated extension Settings {
             tmuxDebugLogging.erased, programStatusDebugLogging.erased,
             herdrForceFallback.erased, agentDetectionCapture.erased,
             ghosttyBookmarkNames, applePressAndHold.erased,
-            sparkleAutomaticChecks.erased, sparkleCheckInterval.erased,
+            sparkleAutomaticChecks.erased, sparkleAutomaticDownloads.erased, sparkleCheckInterval.erased,
             configOverlayBookmark.erased, configOverlayExternalPath.erased, configOverlayWriteBack.erased,
         ]
     }
@@ -119,8 +122,9 @@ nonisolated extension Settings {
             Terminal.all, Gestures.all, Prompt.all, Locale.all, SessionRestore.all,
             Keyboard.all, KeyboardToolbar.all, Keybinds.all, Dictation.all,
             Connections.all, Multiplexer.all, SSHAgent.all, HostTrust.all, Roam.all, ScreenSharing.all, Transfer.all,
+            Browser.all,
             AI.all,
-            Notifications.all, CodingAgents.all, Sounds.all, LiveActivity.all, Privacy.all, Clipboard.all,
+            Notifications.all, AgentInbox.all, CodingAgents.all, GitDiff.all, Sounds.all, LiveActivity.all, Privacy.all, Clipboard.all,
             System.all, Legacy.all,
         ]
         #if !CHINA_BUILD

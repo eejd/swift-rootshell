@@ -39,14 +39,13 @@ final class SSHAgentManager: ObservableObject {
     /// Set of keys that have been approved for this session
     @Published private(set) var sessionApprovedKeys: Set<UUID> = []
 
-    /// Current pending approval request (if any)
-    @Published var pendingApproval: SSHAgentApprovalRequest?
-
     /// Counter for sign requests (for debugging)
     private var signRequestCount = 0
 
-    /// Publisher for approval requests
-    let approvalRequestPublisher = PassthroughSubject<SSHAgentApprovalRequest, Never>()
+    /// Approval requests for the UI. Buffered so concurrent sign requests all
+    /// arrive; a subject dropped any sent while its consumer was mid-iteration.
+    let approvalRequests: AsyncStream<SSHAgentApprovalRequest>
+    private let approvalRequestContinuation: AsyncStream<SSHAgentApprovalRequest>.Continuation
 
     init(
         config: SSHAgentConfig,
@@ -60,6 +59,7 @@ final class SSHAgentManager: ObservableObject {
         let resolvedKeyManager = keyManager ?? .shared
         self.keyManager = resolvedKeyManager
         self.signer = SSHAgentSigner(keyManager: resolvedKeyManager)
+        (approvalRequests, approvalRequestContinuation) = AsyncStream.makeStream()
     }
 
     /// Creates a Sendable delegate wrapper for use in Citadel
@@ -92,7 +92,14 @@ final class SSHAgentManager: ObservableObject {
         Self.logger.info("Listing \(availableKeys.count) identities for agent forwarding")
 
         var identities: [SSHAgentIdentity] = []
-        for key in availableKeys {
+        for var key in availableKeys {
+            // Renew a managed certificate silently (never opens UI) so a long
+            // forwarded session keeps a usable one, then list the fresh copy.
+            if key.hasManagedCertificate {
+                _ = try? await ManagedCertificateIdentities.certificateAvailableForPassiveAgentListing(forKeyID: key.id)
+                key = keyManager.savedKeys.first(where: { $0.id == key.id }) ?? key
+            }
+
             // First, try to use cached public key blob (no Keychain access needed)
             if let cachedBlob = key.publicKeyBlob {
                 Self.logger.info("Using cached blob for identity: \(key.name)")
@@ -132,7 +139,8 @@ final class SSHAgentManager: ObservableObject {
     /// ssh-agent behavior (a certified key appears as both the plain key and the
     /// certificate). The remote `ssh` picks whichever the server wants.
     private func appendCertificateIdentity(for key: SSHKey, to identities: inout [SSHAgentIdentity]) {
-        guard let cert = key.userCertificate else { return }
+        // A stale certificate is a guaranteed server-side reject.
+        guard let cert = key.userCertificate, !cert.isExpired, !cert.isNotYetValid else { return }
         Self.logger.info("Adding certificate identity for: \(key.name)")
         identities.append(SSHAgentIdentity(
             publicKeyBlob: ByteBuffer(data: cert.certificateBlob),
@@ -197,9 +205,16 @@ final class SSHAgentManager: ObservableObject {
         }
 
         if needsApproval {
-            let approved = await requestApproval(for: keyMeta)
+            let purpose = SSHAgentSignPurpose.decode(Data(buffer: data), signingKeyBlob: Data(buffer: publicKeyBlob))
+            let approved = await requestApproval(for: keyMeta, purpose: purpose)
             guard approved else {
                 Self.logger.info("Sign request denied for key: \(keyMeta.name)")
+                return nil
+            }
+            // The caller gave up while the sheet was up (tssh bridge cancel);
+            // don't record session approval or prompt for a dead request.
+            guard !Task.isCancelled else {
+                Self.logger.info("Sign request cancelled while awaiting approval for key: \(keyMeta.name)")
                 return nil
             }
             if config.approvalMode == .sessionApprove {
@@ -249,31 +264,24 @@ final class SSHAgentManager: ObservableObject {
 
     // MARK: - Approval UI
 
-    private func requestApproval(for key: SSHKey) async -> Bool {
+    private func requestApproval(for key: SSHKey, purpose: SSHAgentSignPurpose) async -> Bool {
+        let requests = approvalRequestContinuation
         return await withCheckedContinuation { continuation in
-            let request = SSHAgentApprovalRequest(
+            let result = requests.yield(SSHAgentApprovalRequest(
                 keyName: key.name,
                 fingerprint: key.formattedFingerprint,
                 remoteHost: remoteHost,
                 sessionName: sessionName,
+                purpose: purpose,
                 completion: { approved in
                     continuation.resume(returning: approved)
                 }
-            )
-
-            // Dispatch to main actor for UI update
-            Task { @MainActor in
-                self.pendingApproval = request
-                self.approvalRequestPublisher.send(request)
+            ))
+            // The session tore down its consumer: no UI will ever answer.
+            if case .terminated = result {
+                continuation.resume(returning: false)
             }
         }
-    }
-
-    /// Called by UI when user responds to approval request
-    func respondToApproval(_ approved: Bool) {
-        guard let request = pendingApproval else { return }
-        pendingApproval = nil
-        request.completion(approved)
     }
 
     // MARK: - Public Key Blob Generation
@@ -282,7 +290,7 @@ final class SSHAgentManager: ObservableObject {
         var buffer = ByteBufferAllocator().buffer(capacity: 256)
 
         switch keyVariant {
-        case .nioSSH(let nioKey), .secureEnclaveP256(let nioKey):
+        case .nioSSH(let nioKey), .secureEnclave(let nioKey):
             // Use the OpenSSH format to get the public key blob
             let openSSHString = String(openSSHPublicKey: nioKey.publicKey)
             let components = openSSHString.split(separator: " ", maxSplits: 1)

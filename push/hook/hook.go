@@ -1,5 +1,7 @@
-// Package hook turns agent hook payloads (Claude Code, Codex) into
-// notification events. Parse is pure; Route reads the environment.
+// Package hook turns agent hook payloads (Claude Code, Codex, Pi, OMP, Hermes,
+// Antigravity) into
+// notification events. Parse reads only the agent's transcript; Route reads the
+// environment.
 package hook
 
 import (
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/kitknox/rootshell/push/envelope"
 )
@@ -33,14 +36,18 @@ var ErrIgnore = errors.New("hook: event ignored")
 type Agent string
 
 const (
-	ClaudeCode Agent = "claude-code"
-	Codex      Agent = "codex"
+	ClaudeCode  Agent = "claude-code"
+	Codex       Agent = "codex"
+	Pi          Agent = "pi"
+	OMP         Agent = "omp"
+	Hermes      Agent = "hermes"
+	Antigravity Agent = "agy"
 )
 
 // ParseAgent validates an agent identifier from the command line.
 func ParseAgent(s string) (Agent, error) {
 	switch Agent(s) {
-	case ClaudeCode, Codex:
+	case ClaudeCode, Codex, Pi, OMP, Hermes, Antigravity:
 		return Agent(s), nil
 	default:
 		return "", fmt.Errorf("hook: unknown agent %q", s)
@@ -48,9 +55,9 @@ func ParseAgent(s string) (Agent, error) {
 }
 
 type Event struct {
-	Agent     string // claude-code | codex
-	AgentName string // Claude Code | Codex
-	Status    string // done | blocked
+	Agent     string // claude-code | codex | pi | omp | hermes | agy
+	AgentName string // Claude Code | Codex | Pi | OMP | Hermes | Antigravity
+	Status    string // done | blocked | failed
 	Title     string
 	Body      string
 	Thread    string
@@ -61,7 +68,50 @@ type Event struct {
 
 // Header builds the envelope header for this event with the given route.
 func (e *Event) Header(route *envelope.Route) *envelope.Header {
-	return &envelope.Header{Kind: "agent", Agent: e.Agent, Status: e.Status, Title: e.Title, Body: e.Body, Thread: e.Thread, Route: route}
+	title := e.Title
+	if route != nil && route.Host != "" {
+		host := route.Host
+		if i := strings.LastIndexByte(host, '@'); i >= 0 {
+			host = host[i+1:]
+		}
+		if host != "" {
+			title = "[" + host + "] " + title
+		}
+	}
+	if r := []rune(title); len(r) > envelope.MaxTitleLen {
+		title = string(r[:envelope.MaxTitleLen-1]) + "…"
+	}
+	h := &envelope.Header{Kind: "agent", Agent: e.Agent, Status: e.Status, Title: title, Body: e.Body, Thread: e.Thread, Route: route}
+	// The title shares the APNs byte budget with multibyte text and routing
+	// hints. Shorten presentation text, never the route used to resolve taps.
+	for {
+		raw, _ := json.Marshal(h)
+		over := len(raw) - envelope.MaxHeaderBytes
+		if over <= 0 {
+			return h
+		}
+		if h.Body != "" {
+			h.Body = shorten(h.Body, over)
+		} else if h.Title != "" {
+			h.Title = shorten(h.Title, over)
+		} else {
+			return h
+		}
+	}
+}
+
+// shorten drops at least n bytes, cutting on a rune boundary. Every byte
+// encodes to at least one JSON byte, so one pass usually fits.
+func shorten(s string, n int) string {
+	s = strings.TrimSuffix(s, "…")
+	cut := len(s) - n - len("…")
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	if cut <= 0 {
+		return ""
+	}
+	return s[:cut] + "…"
 }
 
 type payload struct {
@@ -77,6 +127,11 @@ type payload struct {
 	TurnID               string          `json:"turn_id"`
 	ToolName             string          `json:"tool_name"`
 	ToolInput            json.RawMessage `json:"tool_input"`
+
+	// Normalized lifecycle events from the installed extensions and plugins.
+	EventID      string `json:"event_id"`
+	StopReason   string `json:"stop_reason"`
+	WillContinue bool   `json:"will_continue"`
 
 	// Codex legacy `notify` payload.
 	Type                string `json:"type"`
@@ -100,9 +155,50 @@ func Parse(agent Agent, data []byte) (*Event, error) {
 			return parseCodexLegacy(&p)
 		}
 		return parseCodex(&p)
+	case Pi, OMP, Hermes:
+		return parseExtension(agent, &p)
+	case Antigravity:
+		return parseAntigravity(data)
 	default:
 		return nil, fmt.Errorf("hook: unknown agent %q", agent)
 	}
+}
+
+func parseExtension(agent Agent, p *payload) (*Event, error) {
+	if p.WillContinue {
+		return nil, ErrIgnore
+	}
+	if p.HookEventName != "agent_end" && p.HookEventName != "input_required" {
+		return nil, ErrIgnore
+	}
+	if strings.TrimSpace(p.SessionID) == "" || strings.TrimSpace(p.EventID) == "" {
+		return nil, errors.New("hook: extension event requires session_id and event_id")
+	}
+	name := "Pi"
+	if agent == OMP {
+		name = "OMP"
+	} else if agent == Hermes {
+		name = "Hermes"
+	}
+	e := &Event{Agent: string(agent), AgentName: name, SessionID: p.SessionID, Cwd: p.Cwd}
+	if p.HookEventName == "input_required" {
+		e.Status = "blocked"
+		e.Body = Summarize(p.Message, MaxBody)
+	} else {
+		switch p.StopReason {
+		case "aborted", "toolUse":
+			return nil, ErrIgnore
+		case "error":
+			e.Status = "failed"
+		case "", "stop", "length":
+			e.Status = "done"
+		default:
+			return nil, ErrIgnore
+		}
+		e.Body = Summarize(p.LastAssistantMessage, MaxBody)
+	}
+	finish(e, p.HookEventName, p.EventID)
+	return e, nil
 }
 
 func parseClaude(p *payload) (*Event, error) {
@@ -217,6 +313,8 @@ func hashOf(s string) string {
 func Route(ctx context.Context, cwd string) *envelope.Route {
 	r := &envelope.Route{Pane: os.Getenv("LC_ROOTSHELL_PANE"), TmuxPane: os.Getenv("TMUX_PANE"), Cwd: cwd}
 	r.HerdrPane = os.Getenv("HERDR_PANE_ID")
+	// Rex block IDs are globally unique; the receiver ranks them against tmux and herdr.
+	r.RexBlock = strings.TrimSpace(os.Getenv("REX_BLOCK"))
 	if r.HerdrPane != "" {
 		populateHerdrRoute(ctx, r)
 	} else if os.Getenv("TMUX") != "" {

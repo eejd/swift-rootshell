@@ -43,7 +43,7 @@ final class iPadVisorController {
              .previousTab, .nextTab, .selectTab, .previousGroup, .nextGroup,
              .showTabSwitcher, .toggleTabExpose, .toggleTabBar, .toggleGroupMode,
              .browseHosts, .browseProfiles, .toggleAIAgent, .toggleVoiceAgent, .toggleDictation,
-             .toggleThemePicker, .toggleClipboardManager, .toggleIPLookup, .toggleHTTPCapture, .toggleFullScreen,
+             .toggleThemePicker, .toggleClipboardManager, .toggleIPLookup, .toggleHTTPCapture, .toggleAgentInbox, .toggleGitDiff, .toggleFullScreen,
              .toggleBackgroundEffect, .toggleTitleBar, .toggleTransparency, .toggleAutoRedact:
             owner.hide()
             return true
@@ -69,6 +69,7 @@ final class iPadVisorController {
     func install(_ terminal: Ghostty.TerminalView) -> Ghostty.TerminalScrollView {
         self.terminal = terminal
         let scrollView = Ghostty.TerminalScrollView(terminalView: terminal)
+        scrollView.drawsOverBackdrop = false
         self.scrollView = scrollView
         return scrollView
     }
@@ -78,7 +79,7 @@ final class iPadVisorController {
               window.windowScene?.activationState == .foregroundActive,
               !modalPresented, !Self.hasPresentation(window.rootViewController) else { return }
         if visible { hide() } else {
-            previousResponder = Self.firstResponder(in: window)
+            previousResponder = Ghostty.TerminalView.firstResponder(in: window)
             if let terminal = previousResponder as? Ghostty.TerminalView {
                 terminal.focusDidChange(false)
             } else { previousResponder?.resignFirstResponder() }
@@ -129,11 +130,6 @@ final class iPadVisorController {
         guard let controller else { return false }
         if controller.presentedViewController != nil { return true }
         return controller.children.contains { hasPresentation($0) }
-    }
-
-    private static func firstResponder(in view: UIView) -> UIView? {
-        if view.isFirstResponder { return view }
-        return view.subviews.lazy.compactMap { firstResponder(in: $0) }.first
     }
 }
 
@@ -288,12 +284,10 @@ private struct iPadVisorGlass: ViewModifier {
 /// These controls belong to the Visor surface, never the selected main tab.
 private struct iPadVisorTerminalOverlays: View {
     let terminal: Ghostty.TerminalView
-    @State private var revision = 0
 
     var body: some View {
-        let _ = revision
         ZStack {
-            if let searchState = terminal.searchState {
+            if let searchState = terminal.state.searchState {
                 DraggableHUDContainer(
                     dismissShortcuts: [.escape],
                     forwardsFindToggle: true,
@@ -308,34 +302,21 @@ private struct iPadVisorTerminalOverlays: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            if terminal.showComposeOverlay {
+            if terminal.state.showComposeOverlay {
                 TerminalComposeOverlay(
-                    initialText: terminal.composeText,
+                    initialText: terminal.state.composeText,
                     onSend: { text in
                         terminal.sendComposedText(text)
-                        terminal.composeText = ""
+                        terminal.state.composeText = ""
                     },
                     onClose: {
                         terminal.becomeFirstResponder()
-                        terminal.showComposeOverlay = false
-                        NotificationCenter.default.post(name: .ghosttyComposeStateChanged, object: terminal)
+                        terminal.state.showComposeOverlay = false
                     },
-                    onTextChanged: { terminal.composeText = $0 },
+                    onTextChanged: { terminal.state.composeText = $0 },
                     keyboardAccessory: terminal.shouldShowKeyboardToolbar ? terminal.keyboardAccessory : nil,
-                    onTextViewCreated: { terminal.activeComposeTextView = $0 }
+                    onTextViewCreated: { terminal.state.activeComposeTextView = $0 }
                 )
-            }
-        }
-        .task {
-            for await notification in NotificationCenter.default.notifications(named: .ghosttySearchStateChanged) {
-                guard notification.object as? Ghostty.TerminalView === terminal else { continue }
-                revision &+= 1
-            }
-        }
-        .task {
-            for await notification in NotificationCenter.default.notifications(named: .ghosttyComposeStateChanged) {
-                guard notification.object as? Ghostty.TerminalView === terminal else { continue }
-                revision &+= 1
             }
         }
     }

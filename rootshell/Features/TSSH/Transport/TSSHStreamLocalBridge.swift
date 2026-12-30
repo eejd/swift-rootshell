@@ -20,7 +20,11 @@
 
 import Foundation
 import os
+#if CHINA_BUILD || targetEnvironment(macCatalyst)
 @preconcurrency import TrzszSSH
+#else
+@preconcurrency import TsshKit
+#endif
 
 /// Receives forwarded Unix-socket channels from the TSSHD UDP transport
 /// and feeds them to `onConnection`.
@@ -80,7 +84,7 @@ nonisolated final class TrzszStreamLocalBridge: NSObject,
 /// — the Go side resolves it back to a `net.Conn` per call. All
 /// reads/writes flow through the gate's serial executor so they don't
 /// race with each other or with unrelated transport operations.
-private nonisolated final class TrzszStreamLocalPipe: AsyncBytePipe, @unchecked Sendable {
+nonisolated final class TrzszStreamLocalPipe: AsyncBytePipe, @unchecked Sendable {
 
     private let channelRef: Int64
     private let transportRef: TSSHTransportRef
@@ -115,7 +119,7 @@ private nonisolated final class TrzszStreamLocalPipe: AsyncBytePipe, @unchecked 
                     userInfo: [NSLocalizedDescriptionKey: "streamlocal write made no progress"]
                 )
             }
-            remaining = remaining.subdata(in: written..<remaining.count)
+            remaining = Data(remaining.dropFirst(written))
         }
     }
 

@@ -10,12 +10,7 @@ class SSHPasswordManager {
 
     static let shared = SSHPasswordManager()
 
-    // MARK: - UserDefaults Keys
-
-    /// Device-local map of `connectionKey -> lastUsedDate`. Kept out of the
-    /// synchronizable Keychain metadata so a connect can update "last used"
-    /// without re-writing (and thus resurrecting) a synced password item.
-    private static let lastUsedDatesKey = "sshPasswordLastUsedDates"
+    private let lastUsedDates = SSHPasswordLastUsedDates(defaults: .standard)
 
     // MARK: - Published Properties
 
@@ -43,7 +38,7 @@ class SSHPasswordManager {
     // MARK: - Session-based Auth Cache
 
     /// Tracks passwords that have been authenticated this session (for .perSession requirement)
-    private var sessionAuthenticatedPasswords: Set<String> = []
+    private var sessionAuthenticatedPasswords: Set<UUID> = []
 
     private let keychainManager: KeychainManager
 
@@ -100,8 +95,7 @@ class SSHPasswordManager {
 
         Self.logger.info("Saving password for \(connectionKey)")
 
-        // Check if we already have a password for this connection
-        if let existingIndex = savedPasswords.firstIndex(where: { $0.connectionKey == connectionKey }) {
+        if let existingIndex = savedPasswords.passwordIndex(for: connectionKey, storageLevel: storageLevel) {
             // No-op when the stored password is unchanged. A routine reconnect
             // re-asserts the same password; re-writing the synchronizable
             // Keychain item would overwrite a deletion that propagated from
@@ -109,17 +103,15 @@ class SSHPasswordManager {
             // skip when we can verify equality WITHOUT prompting — for an
             // auth-gated entry we can't read non-interactively, so we fall
             // through and honor the write (a genuine change must not be lost).
-            if let stored = currentStoredPasswordWithoutPrompt(
-                connectionKey: connectionKey,
-                authRequirement: savedPasswords[existingIndex].authRequirement
-            ), stored == password {
+            if let stored = currentStoredPasswordWithoutPrompt(savedPasswords[existingIndex]),
+               stored == password {
                 Self.logger.info("Password for \(connectionKey) unchanged — skipping Keychain write")
                 return savedPasswords[existingIndex]
             }
 
             // Update existing
             Self.logger.info("Updating existing password for \(connectionKey)")
-            try keychainManager.updateSSHPassword(password, connectionKey: connectionKey)
+            try keychainManager.updateSSHPassword(password, item: savedPasswords[existingIndex].keychainItem)
 
             // Update metadata
             savedPasswords[existingIndex].lastModifiedDate = Date()
@@ -140,21 +132,13 @@ class SSHPasswordManager {
             authRequirement: effectiveAuthRequirement
         )
 
-        // Save password to Keychain
-        try keychainManager.saveSSHPassword(
-            password,
-            connectionKey: connectionKey,
-            storageLevel: effectiveStorageLevel,
-            authRequirement: effectiveAuthRequirement
-        )
-
-        // Save metadata
-        try savePasswordMetadata(savedPassword)
+        try keychainManager.createSSHPassword(password, entry: savedPassword)
 
         // Add to in-memory list
         savedPasswords.append(savedPassword)
         if refreshVPNProfiles {
-            ConnectionProfileManager.shared.refreshVPNSharedProfiles()
+            // A protected local item can now hide a readable synced one.
+            ConnectionProfileManager.shared.refreshVPNSharedProfiles(changedPasswords: [connectionKey])
         }
 
         Self.logger.info("Saved password for \(connectionKey)")
@@ -169,22 +153,36 @@ class SSHPasswordManager {
     ///   - username: The username
     /// - Returns: The password string
     /// - Throws: Error if load fails or authentication is cancelled
-    func loadPassword(host: String, port: Int = 22, username: String) async throws -> String {
+    func loadPassword(host: String, port: Int = 22, username: String, batchMode: Bool = false) async throws -> String {
         let connectionKey = SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username)
-        return try await loadPassword(connectionKey: connectionKey)
+        return try await loadPassword(connectionKey: connectionKey, batchMode: batchMode)
     }
 
     /// Loads a password from the Keychain using connection key
     /// - Parameter connectionKey: The connection key
     /// - Returns: The password string
     /// - Throws: Error if load fails or authentication is cancelled
-    func loadPassword(connectionKey: String) async throws -> String {
+    func loadPassword(connectionKey: String, batchMode: Bool = false) async throws -> String {
         Self.logger.info("Loading password for \(connectionKey)")
 
-        guard let savedPassword = savedPasswords.first(where: { $0.connectionKey == connectionKey }) else {
+        guard let index = savedPasswords.passwordIndex(for: connectionKey) else {
             throw PasswordError.notFound
         }
 
+        let entry = savedPasswords[index]
+        if batchMode {
+            guard let password = batchPassword(entry) else {
+                throw PasswordError.authenticationFailed
+            }
+            return password
+        }
+        return try loadPassword(id: entry.id)
+    }
+
+    func loadPassword(id: UUID) throws -> String {
+        guard let savedPassword = savedPasswords.first(where: { $0.id == id }) else {
+            throw PasswordError.notFound
+        }
         // Check if authentication is needed
         let needsAuth = needsAuthentication(for: savedPassword)
         Self.logger.info("Needs authentication: \(needsAuth) (requirement: \(savedPassword.authRequirement.rawValue))")
@@ -198,14 +196,12 @@ class SSHPasswordManager {
 
         do {
             let password = try keychainManager.loadSSHPassword(
-                connectionKey: connectionKey,
-                authRequirement: savedPassword.authRequirement,
-                context: context
+                savedPassword.keychainItem, context: context
             )
 
             // Record successful authentication for perSession
             if savedPassword.authRequirement == .perSession {
-                sessionAuthenticatedPasswords.insert(connectionKey)
+                sessionAuthenticatedPasswords.insert(savedPassword.id)
             }
 
             // Update last used date — DEVICE-LOCAL ONLY. We deliberately do
@@ -213,10 +209,10 @@ class SSHPasswordManager {
             // synchronizable Keychain metadata on every connect would
             // resurrect a password the user deleted on another device (iCloud
             // Keychain is last-writer-wins, so a write after a delete wins).
-            if let index = savedPasswords.firstIndex(where: { $0.connectionKey == connectionKey }) {
+            if let index = savedPasswords.firstIndex(where: { $0.id == savedPassword.id }) {
                 let now = Date()
                 savedPasswords[index].lastUsedDate = now
-                setLastUsedDate(now, for: connectionKey)
+                lastUsedDates.set(now, for: savedPassword.id)
             }
 
             return password
@@ -234,6 +230,15 @@ class SSHPasswordManager {
         }
     }
 
+    private func batchPassword(_ entry: SSHSavedPassword) -> String? {
+        guard !needsAuthentication(for: entry) else { return nil }
+        return currentStoredPasswordWithoutPrompt(entry)
+    }
+
+    func canUseInBatch(_ entry: SSHSavedPassword) -> Bool {
+        batchPassword(entry) != nil
+    }
+
     /// Checks if a password exists for the given connection
     /// - Parameters:
     ///   - host: The hostname or IP
@@ -241,8 +246,7 @@ class SSHPasswordManager {
     ///   - username: The username
     /// - Returns: true if a password is saved
     func hasPassword(host: String, port: Int = 22, username: String) -> Bool {
-        let connectionKey = SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username)
-        return hasPassword(connectionKey: connectionKey)
+        findPassword(host: host, port: port, username: username) != nil
     }
 
     /// Checks if a password exists for the given connection key
@@ -260,33 +264,39 @@ class SSHPasswordManager {
     /// - Returns: The saved password metadata if found
     func findPassword(host: String, port: Int = 22, username: String) -> SSHSavedPassword? {
         let connectionKey = SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username)
-        return savedPasswords.first(where: { $0.connectionKey == connectionKey })
+        return savedPasswords.passwordIndex(for: connectionKey).map { savedPasswords[$0] }
     }
 
     /// Deletes a saved password
     /// - Parameter connectionKey: The connection key to delete
     /// - Throws: Error if deletion fails
     func deletePassword(connectionKey: String) throws {
+        guard let index = savedPasswords.passwordIndex(for: connectionKey) else {
+            throw PasswordError.notFound
+        }
+        try deletePassword(entry: savedPasswords[index])
+    }
+
+    private func deletePassword(entry: SSHSavedPassword) throws {
+        let connectionKey = entry.connectionKey
         Self.logger.info("Deleting password for \(connectionKey)")
 
         // Delete from Keychain
-        try keychainManager.deleteSSHPassword(connectionKey: connectionKey)
-        try keychainManager.deleteSSHPasswordMetadata(connectionKey: connectionKey)
+        try keychainManager.deleteSSHPassword(entry.keychainItem)
+        try keychainManager.deleteSSHPasswordMetadata(entry.keychainItem)
 
         // Remove from in-memory list
-        savedPasswords.removeAll(where: { $0.connectionKey == connectionKey })
+        savedPasswords.removeAll(where: { $0.id == entry.id })
 
         // Drop the device-local last-used timestamp.
-        removeLastUsedDate(for: connectionKey)
+        lastUsedDates.set(nil, for: entry.id)
 
         // Clear session auth
-        sessionAuthenticatedPasswords.remove(connectionKey)
+        sessionAuthenticatedPasswords.remove(entry.id)
 
-        // Strip any inline `.password(secret)` still held by a profile for this
-        // connection so profile sanitization cannot re-migrate the secret back
-        // into the Keychain (which would resurrect the entry we just deleted).
+        // Clear any legacy inline copies as well.
         ConnectionProfileManager.shared.stripInlinePassword(forConnectionKey: connectionKey)
-        ConnectionProfileManager.shared.refreshVPNSharedProfiles()
+        ConnectionProfileManager.shared.refreshVPNSharedProfiles(changedPasswords: [connectionKey])
 
         Self.logger.info("Deleted password for \(connectionKey)")
     }
@@ -298,7 +308,7 @@ class SSHPasswordManager {
         guard let savedPassword = savedPasswords.first(where: { $0.id == id }) else {
             throw PasswordError.notFound
         }
-        try deletePassword(connectionKey: savedPassword.connectionKey)
+        try deletePassword(entry: savedPassword)
     }
 
     /// Refreshes the password list from Keychain.
@@ -327,11 +337,14 @@ class SSHPasswordManager {
     /// real foreground resume will pick up the latest Keychain state.
     func refreshPasswordsAsync(shouldApply: (@MainActor () -> Bool)? = nil) async {
         let oldSnapshot = savedPasswords
-        let oldKeys = Set(oldSnapshot.map { $0.connectionKey })
+        let oldKeys = Set(oldSnapshot.map { $0.keychainItem })
 
         let loaded = await Task.detached(priority: .utility) {
             Self.loadPasswordsFromKeychain()
         }.value
+
+        // A failed scan is not evidence that the user deleted their passwords.
+        guard let loaded else { return }
 
         // Stale-result guard: if the user (or another refresh) mutated
         // `savedPasswords` while our Keychain read was in flight, do not
@@ -352,11 +365,13 @@ class SSHPasswordManager {
         }
 
         savedPasswords = loaded
-        applyStoredLastUsedDates()
-        let newKeys = Set(savedPasswords.map { $0.connectionKey })
+        lastUsedDates.apply(to: &savedPasswords)
+        let newKeys = Set(savedPasswords.map { $0.keychainItem })
         if oldKeys != newKeys {
             Self.logger.info("SSH passwords refreshed: \(self.savedPasswords.count) passwords")
-            ConnectionProfileManager.shared.refreshVPNSharedProfiles()
+            ConnectionProfileManager.shared.refreshVPNSharedProfiles(
+                changedPasswords: Set(oldKeys.symmetricDifference(newKeys).map(\.connectionKey))
+            )
         }
     }
 
@@ -369,25 +384,34 @@ class SSHPasswordManager {
     // MARK: - Private Methods
 
     private func loadPasswords() {
-        savedPasswords = Self.loadPasswordsFromKeychain()
-        applyStoredLastUsedDates()
+        guard let loaded = Self.loadPasswordsFromKeychain() else { return }
+        savedPasswords = loaded
+        lastUsedDates.apply(to: &savedPasswords)
     }
 
     /// Pure Keychain read for password metadata. Safe to invoke from any
     /// thread; caller is responsible for applying results on the main actor.
-    private nonisolated static func loadPasswordsFromKeychain() -> [SSHSavedPassword] {
+    private nonisolated static func loadPasswordsFromKeychain() -> [SSHSavedPassword]? {
         let km = KeychainManager.shared
-        let connectionKeys = km.listSSHPasswordConnectionKeys()
         var passwords: [SSHSavedPassword] = []
 
-        for connectionKey in connectionKeys {
-            do {
-                let data = try km.loadSSHPasswordMetadata(connectionKey: connectionKey)
-                let password = try JSONDecoder().decode(SSHSavedPassword.self, from: data)
-                passwords.append(password)
-            } catch {
-                logger.warning("Failed to load password metadata \(connectionKey): \(error.localizedDescription)")
+        do {
+            for item in try km.listSSHPasswordItems() {
+                do {
+                    let data = try km.loadSSHPasswordMetadata(item)
+                    let password = try JSONDecoder().decode(SSHSavedPassword.self, from: data)
+                    guard password.keychainItem == item else { continue }
+                    passwords.append(password)
+                } catch KeychainManager.KeychainError.itemNotFound {
+                    // Metadata disappeared between enumeration and the individual read.
+                    continue
+                } catch is DecodingError {
+                    logger.warning("Skipping malformed SSH password metadata")
+                }
             }
+        } catch {
+            logger.warning("Failed to discover SSH passwords: \(error.localizedDescription)")
+            return nil
         }
 
         logger.info("Loaded \(passwords.count) SSH passwords from Keychain")
@@ -400,14 +424,14 @@ class SSHPasswordManager {
         // Skip the write when the stored metadata is byte-identical. Avoids
         // re-touching the synchronizable Keychain item on no-op saves, which
         // would resurrect a password deleted on another device.
-        if let existing = try? keychainManager.loadSSHPasswordMetadata(connectionKey: password.connectionKey),
+        if let existing = try? keychainManager.loadSSHPasswordMetadata(password.keychainItem),
            existing == data {
             return
         }
 
         // Try update first, fall back to save if not found
         do {
-            try keychainManager.updateSSHPasswordMetadata(data, connectionKey: password.connectionKey)
+            try keychainManager.updateSSHPasswordMetadata(data, item: password.keychainItem)
         } catch KeychainManager.KeychainError.itemNotFound {
             try keychainManager.saveSSHPasswordMetadata(
                 data,
@@ -421,60 +445,12 @@ class SSHPasswordManager {
     /// UI. Returns `nil` when the value can't be read non-interactively (an
     /// auth-gated item under `.perUse`/`.perSession`) or doesn't exist. Used by
     /// `savePassword` to detect a no-op save without prompting on a reconnect.
-    private func currentStoredPasswordWithoutPrompt(
-        connectionKey: String,
-        authRequirement: KeyAuthRequirement
-    ) -> String? {
-        let context: LAContext?
-        if authRequirement == .none {
-            context = nil
-        } else {
-            let c = LAContext()
-            c.interactionNotAllowed = true
-            context = c
-        }
+    private func currentStoredPasswordWithoutPrompt(_ entry: SSHSavedPassword) -> String? {
+        let context = LAContext()
+        context.interactionNotAllowed = true
         return try? keychainManager.loadSSHPassword(
-            connectionKey: connectionKey,
-            authRequirement: authRequirement,
-            context: context
+            entry.keychainItem, context: context
         )
-    }
-
-    // MARK: - Device-local last-used timestamps
-
-    /// `connectionKey -> lastUsedDate`, persisted in `UserDefaults` (device
-    /// local, never synced). Kept out of the synchronizable Keychain metadata
-    /// so bumping "last used" on connect can't resurrect a deleted password.
-    private static func loadLastUsedDates() -> [String: Date] {
-        guard let raw = UserDefaults.standard.data(forKey: lastUsedDatesKey) else { return [:] }
-        return (try? JSONDecoder().decode([String: Date].self, from: raw)) ?? [:]
-    }
-
-    private static func saveLastUsedDates(_ map: [String: Date]) {
-        guard let data = try? JSONEncoder().encode(map) else { return }
-        UserDefaults.standard.set(data, forKey: lastUsedDatesKey)
-    }
-
-    private func setLastUsedDate(_ date: Date, for connectionKey: String) {
-        var map = Self.loadLastUsedDates()
-        map[connectionKey] = date
-        Self.saveLastUsedDates(map)
-    }
-
-    private func removeLastUsedDate(for connectionKey: String) {
-        var map = Self.loadLastUsedDates()
-        guard map.removeValue(forKey: connectionKey) != nil else { return }
-        Self.saveLastUsedDates(map)
-    }
-
-    /// Populates `savedPasswords[*].lastUsedDate` from the device-local store
-    /// after a Keychain load (which decodes `lastUsedDate` as `nil`).
-    private func applyStoredLastUsedDates() {
-        let map = Self.loadLastUsedDates()
-        guard !map.isEmpty else { return }
-        for index in savedPasswords.indices {
-            savedPasswords[index].lastUsedDate = map[savedPasswords[index].connectionKey]
-        }
     }
 
     private func needsAuthentication(for password: SSHSavedPassword) -> Bool {
@@ -482,7 +458,7 @@ class SSHPasswordManager {
         case .none:
             return false
         case .perSession:
-            return !sessionAuthenticatedPasswords.contains(password.connectionKey)
+            return !sessionAuthenticatedPasswords.contains(password.id)
         case .perUse:
             return true
         }

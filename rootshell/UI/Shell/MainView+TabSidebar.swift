@@ -47,105 +47,151 @@ extension MainView {
         !tabSidebarDismissesOnSelect && !tabSidebarAutoHideOnSelect
     }
 
+    // In debug builds each escaping closure capturing self reserves a MainView
+    // temporary on the stack. Share one copy across all sidebar callbacks so a
+    // synchronous SwiftUI refresh during closeTab fits on the iPad main stack.
+    @MainActor
+    private final class TabSidebarActions {
+        let main: MainView
+
+        init(_ main: MainView) {
+            self.main = main
+        }
+
+        func select(tabID: UUID, paneID: UUID? = nil) {
+            if main.tabBarHidden && tabID != main.tabsModel.selectedTabID {
+                main.tabIndicator.suppressNextHiddenIndicator = true
+            }
+            if let paneID {
+                main.navigateToTerminal(tabID: tabID, surfaceID: paneID)
+            } else {
+                // selectTab(at:) expects a visible index. Hidden tmux windows
+                // make it diverge from tabsModel's index. (id=tmux-hidden-windows)
+                main.selectTab(id: tabID)
+            }
+            if !main.tabSidebarStaysOpenOnSelect {
+                dismissIfFloating()
+            }
+        }
+
+        func perform(on tab: TabModel, pane: SplitPaneView, action: VerticalTabSidebar.PaneAction) {
+            // A server layout update can remove or move the pane while the menu is open.
+            guard main.tabsModel.tab(withID: tab.id) === tab, tab.splitTree.contains(pane) else { return }
+            switch action {
+            case .focus:
+                select(tabID: tab.id, paneID: pane.uuid)
+            case .close:
+                dismissIfFloating()
+                main.requestUserCloseSplit(targeting: pane)
+            case .move(let destination):
+                dismissIfFloating()
+                main.selectTab(id: tab.id)
+                main.paneTabMove(for: tab).perform(pane, destination)
+            case .rearrange(let target, let zone):
+                guard tab.splitTree.contains(target) else { return }
+                dismissIfFloating()
+                main.selectTab(id: tab.id)
+                main.handlePaneMove(tabID: tab.id, source: pane, destination: target, zone: zone)
+            case .split(let direction):
+                select(tabID: tab.id, paneID: pane.uuid)
+                guard main.tabsModel.selectedTab === tab, tab.focusedPane === pane else { return }
+                main.createSplit(direction: direction)
+            case .zoom(let zoom):
+                guard tab.splitTree.root?.contains(pane) == true,
+                      zoom ? tab.splitTree.zoomed == nil : tab.splitTree.zoomed?.contains(pane) == true else { return }
+                select(tabID: tab.id, paneID: pane.uuid)
+                guard main.tabsModel.selectedTab === tab, tab.focusedPane === pane else { return }
+                main.togglePaneZoom(of: pane)
+            }
+        }
+
+        func close(tabID: UUID) {
+            guard let index = main.tabsModel.index(of: tabID) else { return }
+            main.requestUserCloseTab(at: index)
+            if main.terminals.isEmpty {
+                // Make way for the connection sidebar after the last tab closes.
+                main.showingTabSwitcher = false
+            }
+        }
+
+        func dismissIfFloating() {
+            if !main.tabSidebarIsDocked { main.dismissTabSidebar() }
+        }
+    }
+
     func verticalTabSidebarContent(
         sheetTheme: ResolvedSheetTheme,
         isDocked: Bool,
-        dockedBottomClearance: CGFloat = 0
+        dockedBottomClearance: DockedClearance = .init()
     ) -> VerticalTabSidebar {
-        VerticalTabSidebar(
+        let actions = TabSidebarActions(self)
+        return VerticalTabSidebar(
             tabsModel: tabsModel,
             windowId: windowId,
             collapsedGateways: $tabSidebarCollapsedGateways,
             staysOpenOnSelect: tabSidebarStaysOpenOnSelect,
             isDocked: isDocked,
             dockedBottomClearance: dockedBottomClearance,
+            // The floating panel hands the rail all its actions; beside a docked
+            // column the rail keeps the window's own.
+            railActions: !showsDuoSideRail ? .none : isDocked ? .newTabAndSettings : .all,
             canPin: canPinTabSidebar,
             isPinned: tabSidebarIsDocked,
-            onTogglePin: { tabSidebarPinned.toggle() },
-            onSelectTab: { id in
-                // Select by identity — the sidebar already holds the tab's ID.
-                // Routing through selectTab(at:) here is wrong: that takes a
-                // VISIBLE index, but tabsModel.index(of:) is a FULL-array index,
-                // and the two diverge once a tmux window/gateway is hidden,
-                // landing selection on an off-by-N neighbor. (id=tmux-hidden-windows)
-                if tabBarHidden && id != tabsModel.selectedTabID {
-                    tabIndicator.suppressNextHiddenIndicator = true
-                }
-                selectTab(id: id)
-                // Dismiss the floating sidebar on select when it shouldn't stay
-                // open: phone/visionOS always, or iPad/Catalyst floating with
-                // auto-hide enabled. The docked column is a persistent left
-                // pane, so never auto-hide it.
-                if !tabSidebarStaysOpenOnSelect && !tabSidebarIsDocked {
-                    showingTabSwitcher = false
-                }
-                // While the sidebar stays open, handleSelectedTabChange
-                // skips the terminal's becomeFirstResponder, so the panel
-                // keeps the keyboard (no re-resign dance needed here).
-            },
-            onSelectPane: { tabID, paneID in
-                if tabBarHidden && tabID != tabsModel.selectedTabID {
-                    tabIndicator.suppressNextHiddenIndicator = true
-                }
-                navigateToTerminal(tabID: tabID, surfaceID: paneID)
-                if !tabSidebarStaysOpenOnSelect && !tabSidebarIsDocked {
-                    showingTabSwitcher = false
-                }
-            },
-            onCloseTab: { id in
-                guard let index = tabsModel.index(of: id) else { return }
-                requestUserCloseTab(at: index)
-                if terminals.isEmpty {
-                    // Last tab closed: get out of the way before the
-                    // connection sidebar takes over.
-                    showingTabSwitcher = false
-                }
-            },
+            onTogglePin: { actions.main.tabSidebarPinned.toggle() },
+            onSelectTab: { actions.select(tabID: $0) },
+            onSelectPane: { actions.select(tabID: $0, paneID: $1) },
+            onPaneAction: actions.perform,
+            paneTabMove: actions.main.paneTabMove,
+            onCloseTab: { actions.close(tabID: $0) },
             onReorderClass: { orderedIDs, draggedID in
-                reorderTabsPreservingSlots(orderedClassIDs: orderedIDs, draggedID: draggedID)
+                actions.main.reorderTabsPreservingSlots(orderedClassIDs: orderedIDs, draggedID: draggedID)
             },
             onMoveTab: { from, to in
-                moveTab(from: from, to: to, commitRemoteOrder: false)
+                actions.main.moveTab(from: from, to: to, commitRemoteOrder: false)
             },
             onReorderEnded: { draggedID in
-                commitTabReorder(draggedID: draggedID)
+                actions.main.commitTabReorder(draggedID: draggedID)
             },
             onNewTab: {
                 // addNewTab opens the connection sidebar (right overlay).
                 // When floating, hide this one as it takes over; when docked
                 // it's a left column that coexists with the right overlay.
-                if !tabSidebarIsDocked { dismissTabSidebar() }
-                addNewTab()
+                actions.dismissIfFloating()
+                actions.main.addNewTab()
             },
             onDismiss: {
-                dismissTabSidebar()
+                actions.main.dismissTabSidebar()
             },
             onOpenSettings: {
                 // The floating sidebar is an overlay, so hide it before the
                 // settings cover presents; the docked column stays put beside it.
-                if !tabSidebarIsDocked { dismissTabSidebar() }
-                requestSettingsPresentation()
+                actions.dismissIfFloating()
+                actions.main.requestSettingsPresentation()
             },
-            onNewTmuxWindow: { tab in requestTmuxNewWindow(for: tab) },
+            onNewTmuxWindow: { tab in actions.main.requestTmuxNewWindow(for: tab) },
             tmuxController: { tab in
-                tmuxControllerForTab(tab)
+                actions.main.tmuxControllerForTab(tab)
             },
-            onShowConnectionInfo: { tab in showConnectionInfo(for: tab) },
-            canTransferToNearby: { tab in canTransferTabToNearby(tab) },
-            onTransferToNearby: { tab in transferTabToNearby(tab) },
-            tabHasThemeOverride: { id in tabHasThemeOverride(id) },
-            onClearThemeOverride: { id in themeOverrideManager.clearTabOverride(tabId: id) },
-            onMoveTabToNewWindow: { tab in moveTabToNewWindow(tab) },
-            onMoveTabsToNewWindow: { ids in moveTabsToNewWindow(ids) },
+            onShowConnectionInfo: { tab in actions.main.showConnectionInfo(for: tab) },
+            canTransferToNearby: { tab in actions.main.canTransferTabToNearby(tab) },
+            onTransferToNearby: { tab in actions.main.transferTabToNearby(tab) },
+            tabHasThemeOverride: { id in actions.main.tabHasThemeOverride(id) },
+            onClearThemeOverride: { id in actions.main.themeOverrideManager.clearTabOverride(tabId: id) },
+            onMoveTabToNewWindow: { tab in actions.main.moveTabToNewWindow(tab) },
+            onMoveTabsToNewWindow: { ids in actions.main.moveTabsToNewWindow(ids) },
             sheetThemeColors: sheetTheme.themeColors,
             sheetAccentColor: sheetTheme.accentColor,
             sheetColorScheme: sheetTheme.colorScheme,
             onExposeRequested: {
-                if !tabSidebarIsDocked { dismissTabSidebar() }
-                toggleTabExpose()
+                actions.dismissIfFloating()
+                actions.main.toggleTabExpose()
             },
-            onTabHover: { id, isHovered in
-                tabHoverPreview.handleHover(tabID: id, source: .sidebar, isHovered: isHovered)
+            onOpenAgentInbox: {
+                actions.dismissIfFloating()
+                actions.main.openAgentInbox()
+            },
+            onTabHover: { id, source, isHovered in
+                actions.main.tabHoverPreview.handleHover(tabID: id, source: source, isHovered: isHovered)
             },
             previewAnchors: tabHoverPreview.anchors
         )
@@ -156,6 +202,11 @@ extension MainView {
         let tab = terminals[selectedTabIndex]
         if let controller = HerdrController.controller(forAnyTab: tab) {
             herdrDashboardRequest = HerdrWorkspaceDashboardRequest(controller: controller)
+            return
+        }
+        // A Rex connection lists its sessions on its status tab.
+        if let controller = RexController.controller(forTab: tab) {
+            controller.showStatusTab()
             return
         }
         guard tab.isTmuxWindow || tab.isTmuxGateway else { return }
@@ -197,6 +248,15 @@ extension MainView {
     func detachSessionForSelectedTab() {
         guard terminals.indices.contains(selectedTabIndex) else { return }
         let tab = terminals[selectedTabIndex]
+        if tab.isRexWindow, let controller = RexController.controller(forTab: tab) {
+            controller.detachSession(of: tab)
+            return
+        }
+        // A sibling shell may have its own raw or passthrough attachment.
+        if let focused = tab.focusedTerminal, let controller = HerdrCoreController.controller(for: focused) {
+            controller.detach()
+            return
+        }
         _ = MuxSessionDetach.detach(tab: tab, tmuxController: tmuxControllerForTab)
     }
 
@@ -294,6 +354,11 @@ extension MainView {
         if tab.isHerdrWindow || tab.isHerdrGateway,
            let controller = herdrControllerForTab(tab) {
             controller.takeControlOfSession()
+            return
+        }
+        // Rex clients share a session too: the command claims its blocks.
+        if tab.isRexWindow, let controller = RexController.controller(forTab: tab) {
+            controller.takeControlOfSession(of: tab)
             return
         }
         guard tab.isTmuxWindow || tab.isTmuxGateway,

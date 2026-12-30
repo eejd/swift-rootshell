@@ -45,6 +45,13 @@ class KeyboardAccessoryView: UIInputView {
         }
     }
 
+    /// A one-shot custom key finished sending and wants the keyboard for one input.
+    var onOneShotKeyboardRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onOneShotKeyboardRequested = onOneShotKeyboardRequested
+        }
+    }
+
     /// Callback when tab switcher button is tapped
     var onTabSwitcherRequested: (() -> Void)? {
         didSet {
@@ -87,6 +94,24 @@ class KeyboardAccessoryView: UIInputView {
         }
     }
 
+    var onChoosePaneToZoomRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onChoosePaneToZoomRequested = onChoosePaneToZoomRequested
+        }
+    }
+
+    var onTogglePaneZoomRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onTogglePaneZoomRequested = onTogglePaneZoomRequested
+        }
+    }
+
+    var onEqualizePanesRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onEqualizePanesRequested = onEqualizePanesRequested
+        }
+    }
+
     /// Callback when new connection button is tapped
     var onNewConnectionRequested: (() -> Void)? {
         didSet {
@@ -108,6 +133,13 @@ class KeyboardAccessoryView: UIInputView {
         }
     }
 
+    /// Callback when the trackpad cursor button is tapped
+    var onTrackpadCursorRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onTrackpadCursorRequested = onTrackpadCursorRequested
+        }
+    }
+
     /// Callback when AI agent button is tapped
     var onAIAgentRequested: (() -> Void)? {
         didSet {
@@ -119,6 +151,32 @@ class KeyboardAccessoryView: UIInputView {
     var onBrightnessBoostRequested: (() -> Void)? {
         didSet {
             toolbarView.onBrightnessBoostRequested = onBrightnessBoostRequested
+        }
+    }
+
+    var onRemoteDisplaysRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onRemoteDisplaysRequested = onRemoteDisplaysRequested
+        }
+    }
+
+    var onPictureInPictureRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onPictureInPictureRequested = onPictureInPictureRequested
+        }
+    }
+
+    /// Callback when a locked modifier is held
+    var onModifierDoublePressRequested: ((KeyModifiers) -> Void)? {
+        didSet {
+            toolbarView.onModifierDoublePressRequested = onModifierDoublePressRequested
+        }
+    }
+
+    /// Callback when the type-password button is tapped or held (true adds Return)
+    var onTypePasswordRequested: ((Bool) -> Void)? {
+        didSet {
+            toolbarView.onTypePasswordRequested = onTypePasswordRequested
         }
     }
 
@@ -140,6 +198,20 @@ class KeyboardAccessoryView: UIInputView {
     var onHTTPCaptureRequested: (() -> Void)? {
         didSet {
             toolbarView.onHTTPCaptureRequested = onHTTPCaptureRequested
+        }
+    }
+
+    /// Callback when the git diff button is tapped
+    var onGitDiffRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onGitDiffRequested = onGitDiffRequested
+        }
+    }
+
+    /// Callback when the image gallery button is tapped
+    var onImageGalleryRequested: (() -> Void)? {
+        didSet {
+            toolbarView.onImageGalleryRequested = onImageGalleryRequested
         }
     }
 
@@ -274,6 +346,15 @@ class KeyboardAccessoryView: UIInputView {
         invalidateIntrinsicContentSize()
     }
 
+    /// The strip continues a flat plate to the screen edge. A glass capsule
+    /// ends above it and leaves the keyboard's backdrop showing.
+    private func updateBottomStrip() {
+        let extendsPlate = reservedBottomSafeArea > 0 && !toolbarView.usesGlassPlate
+            && !toolbarView.usesSectionPlates
+        bottomStripBlurView.isHidden = !extendsPlate
+        toolbarView.setBottomEdgeSquared(extendsPlate)
+    }
+
     #if !os(visionOS) && !targetEnvironment(macCatalyst)
     @objc private func handleBottomEdgePan(_: UIScreenEdgePanGestureRecognizer) {
         // Recognition itself is the behavior: it cancels the toolbar control's
@@ -304,6 +385,7 @@ class KeyboardAccessoryView: UIInputView {
     /// Rebuild the toolbar view in response to a layout configuration change.
     private func rebuildToolbar() {
         toolbarView.rebuildForCurrentWidth()
+        updateBottomStrip()
         invalidateLayoutAndNotify()
     }
 
@@ -325,8 +407,11 @@ class KeyboardAccessoryView: UIInputView {
     // MARK: - Public Methods
 
     func updateForTraitCollection(_ traitCollection: UITraitCollection) {
-        let newSizes = KeyboardSizes.current(traitCollection: traitCollection)
-        toolbarView.updateSizes(newSizes)
+        updateSizes(KeyboardSizes.current(traitCollection: traitCollection))
+    }
+
+    func updateSizes(_ sizes: KeyboardSizes) {
+        toolbarView.updateSizes(sizes)
         invalidateLayoutAndNotify()
     }
 
@@ -341,8 +426,7 @@ class KeyboardAccessoryView: UIInputView {
         guard abs(clamped - reservedBottomSafeArea) > 0.5 else { return false }
         reservedBottomSafeArea = clamped
         toolbarBottomConstraint?.constant = -clamped
-        bottomStripBlurView.isHidden = clamped <= 0
-        toolbarView.setBottomEdgeSquared(clamped > 0)
+        updateBottomStrip()
         toolbarView.setNeedsLayout()
         setNeedsLayout()
         invalidateIntrinsicContentSize()

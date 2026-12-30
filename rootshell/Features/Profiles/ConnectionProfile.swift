@@ -31,6 +31,10 @@ enum ConnectionProtocol: String, Codable, CaseIterable, Sendable {
     case trzsz
     /// Screen Sharing / VNC remote desktop connection
     case vnc
+    /// KVM over IP (GL.iNet Comet and other kvmd devices)
+    case kvm
+    /// Web pages, routed by the profile
+    case browser
 
     var displayName: String {
         switch self {
@@ -39,6 +43,8 @@ enum ConnectionProtocol: String, Codable, CaseIterable, Sendable {
         case .mosh: return String(localized: "Roam - mosh compatible", comment: "Connection protocol: mosh")
         case .trzsz: return String(localized: "Roam - tssh", comment: "Connection protocol: trzsz")
         case .vnc: return String(localized: "Screen Sharing", comment: "Connection protocol: VNC")
+        case .kvm: return String(localized: "KVM over IP", comment: "Connection protocol: KVM")
+        case .browser: return String(localized: "Browser", comment: "Connection protocol: web browser")
         }
     }
 
@@ -49,6 +55,8 @@ enum ConnectionProtocol: String, Codable, CaseIterable, Sendable {
         case .mosh: return String(localized: "Mobile shell - better for unreliable networks", comment: "Connection protocol description: mosh")
         case .trzsz: return String(localized: "QUIC-based mobile shell - modern roaming protocol", comment: "Connection protocol description: trzsz")
         case .vnc: return String(localized: "Remote desktop via VNC / Apple Screen Sharing", comment: "Connection protocol description: VNC")
+        case .kvm: return String(localized: "Keyboard, video and mouse through a GL.iNet Comet KVM", comment: "Connection protocol description: KVM")
+        case .browser: return String(localized: "Web pages through a route you choose", comment: "Connection protocol description: browser")
         }
     }
 
@@ -59,6 +67,8 @@ enum ConnectionProtocol: String, Codable, CaseIterable, Sendable {
         case .mosh: return "antenna.radiowaves.left.and.right"
         case .trzsz: return "antenna.radiowaves.left.and.right"
         case .vnc: return "display"
+        case .kvm: return "pc"
+        case .browser: return "safari"
         }
     }
 }
@@ -162,6 +172,15 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, SyncableRecord {
     /// Versioned envelope for VNC/local settings and the profile theme.
     /// Empty envelopes are omitted so existing SSH profile JSON stays unchanged.
     var extensionPayload: ProfileExtensionPayload?
+
+    var moshUDPPorts: MoshPortRange? {
+        get { extensionPayload?.moshUDPPorts }
+        set {
+            var payload = extensionPayload ?? ProfileExtensionPayload()
+            payload.moshUDPPorts = newValue
+            extensionPayload = payload.isEmpty ? nil : payload
+        }
+    }
 
     /// Stored in the existing extensionData CloudKit envelope, not a new record field.
     var trzszConnectTimeoutSec: Int? {
@@ -473,6 +492,64 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, SyncableRecord {
         }
     }
 
+    /// The KVM config in the extension envelope, recovered from the mirrored
+    /// endpoint when the envelope cannot decode.
+    var kvmConfig: KVMConnectionConfig? {
+        get {
+            if let config = extensionPayload?.kvmConfig {
+                return config
+            }
+            guard connectionProtocol == .kvm, !sshConfig.host.isEmpty else {
+                return nil
+            }
+            return KVMConnectionConfig(
+                host: sshConfig.host,
+                port: sshConfig.port,
+                username: sshConfig.username.isEmpty ? KVMConnectionConfig.defaultUsername : sshConfig.username)
+        }
+        set {
+            if let newValue {
+                var payload = extensionPayload ?? ProfileExtensionPayload()
+                payload.kvmConfig = newValue
+                extensionPayload = payload
+            } else {
+                extensionPayload?.kvmConfig = nil
+                if extensionPayload?.isEmpty == true {
+                    extensionPayload = nil
+                }
+            }
+        }
+    }
+
+    /// The browser settings in the extension envelope.
+    var browserConfig: BrowserProfileConfig? {
+        get { extensionPayload?.browserConfig }
+        set {
+            var payload = extensionPayload ?? ProfileExtensionPayload()
+            payload.browserConfig = newValue
+            extensionPayload = payload.isEmpty ? nil : payload
+        }
+    }
+
+    /// Placeholder SSHConfig for browser profiles: the home page host, never connectable.
+    static func browserPlaceholderSSHConfig(for config: BrowserProfileConfig?) -> SSHConfig {
+        var ssh = SSHConfig(host: config?.homepageURL?.host() ?? "", port: config?.homepageURL?.port ?? 443, username: "", password: "")
+        ssh.authMethod = .none
+        return ssh
+    }
+
+    /// Placeholder SSHConfig for KVM profiles, like `vncPlaceholderSSHConfig`.
+    static func kvmPlaceholderSSHConfig(for config: KVMConnectionConfig?) -> SSHConfig {
+        var ssh = SSHConfig(
+            host: config?.host ?? "",
+            port: config?.port ?? KVMConnectionConfig.defaultPort,
+            username: config?.username ?? "",
+            password: ""
+        )
+        ssh.authMethod = .none
+        return ssh
+    }
+
     /// Placeholder SSHConfig for VNC profiles (sshConfig is non-optional).
     /// Mirrors host/port/username for display fallbacks; never connectable.
     static func vncPlaceholderSSHConfig(for config: VNCConnectionConfig?) -> SSHConfig {
@@ -504,6 +581,12 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, SyncableRecord {
         if connectionProtocol == .vnc, let vncConfig {
             return vncConfig.displayName
         }
+        if connectionProtocol == .kvm, let kvmConfig {
+            return kvmConfig.displayName
+        }
+        if connectionProtocol == .browser {
+            return browserConfig?.homepageURL?.host() ?? String(localized: "Browser", comment: "Connection protocol: web browser")
+        }
         let hostPart: String
         if sshConfig.port == 22 {
             hostPart = "\(sshConfig.username)@\(sshConfig.host)"
@@ -523,9 +606,13 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, SyncableRecord {
         case .mosh:
             return "mosh \(displayString)"
         case .trzsz:
-            return "trzsz \(displayString)"
+            return "tssh \(displayString)"
         case .vnc:
             return "vnc \(displayString)"
+        case .kvm:
+            return "kvm \(displayString)"
+        case .browser:
+            return displayString
         }
     }
 
@@ -577,6 +664,15 @@ struct ConnectionProfile: Codable, Identifiable, Hashable, SyncableRecord {
 
         // Check username
         if sshConfig.username.lowercased().contains(lowercaseSearch) { return true }
+
+        // A pasted login spans both fields, and may include an explicit :22.
+        if isSSHBased {
+            let endpoint = "\(sshConfig.username)@\(sshConfig.host):\(sshConfig.port)"
+            if endpoint.lowercased().contains(lowercaseSearch) { return true }
+            if sshConfig.jumpChainDisplayName?.lowercased().contains(lowercaseSearch) == true { return true }
+        } else if displayString.lowercased().contains(lowercaseSearch) {
+            return true
+        }
 
         // Check folder path
         if folderPath.lowercased().contains(lowercaseSearch) { return true }

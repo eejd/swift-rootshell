@@ -22,9 +22,14 @@ struct ProfileExtensionPayload: Codable, Hashable, Sendable {
 
     /// Client connection/path-renewal/stream-opening timeout; nil uses 30 seconds.
     var trzszConnectTimeoutSec: Int?
+    var moshUDPPorts: MoshPortRange?
 
     /// Screen Sharing / VNC configuration, when this profile is a VNC profile.
     var vncConfig: VNCConnectionConfig?
+    /// KVM over IP configuration, when this profile is a KVM profile.
+    var kvmConfig: KVMConnectionConfig?
+    /// Browser settings, when this profile is a browser profile.
+    var browserConfig: BrowserProfileConfig?
     var localConfig: LocalProfileConfig?
     var themeName: String?
     /// Independent revision for theme changes, including clearing an override.
@@ -34,14 +39,20 @@ struct ProfileExtensionPayload: Codable, Hashable, Sendable {
     init(
         version: Int = ProfileExtensionPayload.currentVersion,
         vncConfig: VNCConnectionConfig? = nil,
+        kvmConfig: KVMConnectionConfig? = nil,
+        browserConfig: BrowserProfileConfig? = nil,
         localConfig: LocalProfileConfig? = nil,
         themeName: String? = nil,
         themeModifiedAt: Date? = nil,
-        trzszConnectTimeoutSec: Int? = nil
+        trzszConnectTimeoutSec: Int? = nil,
+        moshUDPPorts: MoshPortRange? = nil
     ) {
         self.version = version
+        self.moshUDPPorts = moshUDPPorts
         self.trzszConnectTimeoutSec = trzszConnectTimeoutSec.flatMap { (1...120).contains($0) ? $0 : nil }
         self.vncConfig = vncConfig
+        self.kvmConfig = kvmConfig
+        self.browserConfig = browserConfig
         self.localConfig = localConfig
         self.themeName = themeName
         self.themeModifiedAt = themeModifiedAt
@@ -50,20 +61,23 @@ struct ProfileExtensionPayload: Codable, Hashable, Sendable {
     /// True when nothing meaningful is stored. Empty envelopes are omitted
     /// from profile JSON and never written to CKRecords.
     var isEmpty: Bool {
-        vncConfig == nil && localConfig == nil && themeName == nil && themeModifiedAt == nil && trzszConnectTimeoutSec == nil
+        vncConfig == nil && kvmConfig == nil && browserConfig == nil && localConfig == nil && themeName == nil && themeModifiedAt == nil && trzszConnectTimeoutSec == nil && moshUDPPorts == nil
     }
 
     private enum CodingKeys: String, CodingKey {
-        case version, vncConfig, localConfig, themeName, themeModifiedAt, trzszConnectTimeoutSec
+        case version, vncConfig, kvmConfig, browserConfig, localConfig, themeName, themeModifiedAt, trzszConnectTimeoutSec, moshUDPPorts
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = ((try? container.decodeIfPresent(Int.self, forKey: .version)) ?? nil) ?? Self.currentVersion
+        moshUDPPorts = try? container.decodeIfPresent(MoshPortRange.self, forKey: .moshUDPPorts)
         let timeout = try? container.decodeIfPresent(Int.self, forKey: .trzszConnectTimeoutSec)
         trzszConnectTimeoutSec = timeout.flatMap { (1...120).contains($0) ? $0 : nil }
         // Field-level tolerance: a bad vncConfig must not sink the envelope.
         vncConfig = (try? container.decodeIfPresent(VNCConnectionConfig.self, forKey: .vncConfig)) ?? nil
+        kvmConfig = (try? container.decodeIfPresent(KVMConnectionConfig.self, forKey: .kvmConfig)) ?? nil
+        browserConfig = (try? container.decodeIfPresent(BrowserProfileConfig.self, forKey: .browserConfig)) ?? nil
         localConfig = try? container.decodeIfPresent(LocalProfileConfig.self, forKey: .localConfig)
         themeName = try? container.decodeIfPresent(String.self, forKey: .themeName)
         themeModifiedAt = try? container.decodeIfPresent(Date.self, forKey: .themeModifiedAt)
@@ -79,8 +93,11 @@ struct ProfileExtensionPayload: Codable, Hashable, Sendable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(version, forKey: .version)
+        try container.encodeIfPresent(moshUDPPorts, forKey: .moshUDPPorts)
         try container.encodeIfPresent(trzszConnectTimeoutSec, forKey: .trzszConnectTimeoutSec)
         try container.encodeIfPresent(vncConfig, forKey: .vncConfig)
+        try container.encodeIfPresent(kvmConfig, forKey: .kvmConfig)
+        try container.encodeIfPresent(browserConfig, forKey: .browserConfig)
         try container.encodeIfPresent(localConfig, forKey: .localConfig)
         try container.encodeIfPresent(themeName, forKey: .themeName)
         try container.encodeIfPresent(themeModifiedAt, forKey: .themeModifiedAt)

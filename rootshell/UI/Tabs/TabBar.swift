@@ -267,13 +267,21 @@ enum TabBarSizingPolicy {
         return width + 6 // spacing between title/metadata and indicator
     }
 
+    private static var shortcutWidthCache: [String: CGFloat] = [:]
+
     private static func shortcutWidth(_ shortcut: String) -> CGFloat {
+        if let cached = shortcutWidthCache[shortcut] {
+            return cached
+        }
+        let width: CGFloat
         #if canImport(UIKit)
         let font = UIFont.systemFont(ofSize: 11, weight: .regular)
-        return (shortcut as NSString).size(withAttributes: [.font: font]).width
+        width = (shortcut as NSString).size(withAttributes: [.font: font]).width
         #else
-        return CGFloat(shortcut.count) * 7
+        width = CGFloat(shortcut.count) * 7
         #endif
+        shortcutWidthCache[shortcut] = width
+        return width
     }
 
 }
@@ -286,6 +294,7 @@ struct TabBar: View {
     let availableWidth: CGFloat
     let style: TopTabStyle
     let usesCompactSpacing: Bool
+    var position: TabBarPosition = .top
     @Binding var selectedStyleRawValue: String
 
     // MARK: - Structural / references
@@ -310,7 +319,7 @@ struct TabBar: View {
     // MARK: - State propagated up
 
     @Binding var wigglingTabIds: Set<UUID>
-    @Binding var tabFrames: [UUID: CGRect]
+    let tabFrames: TabFramesStore
 
     // MARK: - Actions / lookups
 
@@ -352,6 +361,7 @@ struct TabBar: View {
 
     @Setting(Settings.Tabs.barAnimationsDisabled) private var tabBarAnimationsDisabled
     @Setting(Settings.Tabs.showScopeMenu) private var showTabScopeMenu
+    @Setting(Settings.Tabs.scopeMenuSize) private var scopeMenuSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     // MARK: - Dialog state
@@ -361,27 +371,46 @@ struct TabBar: View {
     /// @State persists across menu presentations.
     @State private var tmuxDialogs = TmuxTabDialogCoordinator()
     @State private var herdrDialogs = HerdrTabDialogCoordinator()
+    @State private var herdrCoreDialogs = HerdrCoreTabDialogCoordinator()
 
     /// Gates the attention dot on tabs. (id=agent-attention)
     @Setting(Settings.CodingAgents.attentionBadges) private var attentionBadgesEnabled
+    @Setting(Settings.Tabs.programIcons) private var programIconsEnabled
 
-    /// Logo for the focused pane's agent, under the same gate as the dot.
-    private func agentLogoAsset(for tab: TabModel) -> String? {
-        attentionBadgesEnabled ? AgentBrandMark.assetName(for: tab.agentID) : nil
+    /// Logo for the focused pane: its agent, under the same gate as the dot,
+    /// else its shell or program, under its own toggle.
+    private func logoMark(for tab: TabModel) -> BrandMark? {
+        tab.logoMark(agentMarks: attentionBadgesEnabled, programIcons: programIconsEnabled)
     }
 
     // MARK: - Body
 
     var body: some View {
-        let decision = sizingDecision()
+        let tabs = tabsModel.tabs
+        let navigationTabs = tabsModel.navigationTabs
+        let gatewayOwnerIDs = tabsModel.activeGatewayOwnerIDs
+        let decision = sizingDecision(navigationTabs: navigationTabs, gatewayOwnerIDs: gatewayOwnerIDs)
         Group {
             switch decision.mode {
             case .singleTab:
-                singleTabView(width: decision.singleTabWidth)
+                singleTabView(
+                    width: decision.singleTabWidth,
+                    navigationTabs: navigationTabs,
+                    gatewayOwnerIDs: gatewayOwnerIDs
+                )
             case .equalWidth:
-                equalWidthView(tabWidth: decision.equalTabWidth)
+                equalWidthView(
+                    tabWidth: decision.equalTabWidth,
+                    navigationTabs: navigationTabs,
+                    gatewayOwnerIDs: gatewayOwnerIDs
+                )
             case .scrolling:
-                scrollingView(tabWidth: decision.scrollingTabWidth)
+                scrollingView(
+                    tabWidth: decision.scrollingTabWidth,
+                    tabs: tabs,
+                    navigationTabs: navigationTabs,
+                    gatewayOwnerIDs: gatewayOwnerIDs
+                )
             }
         }
         // GeometryReader places an intrinsic-height child at its top edge.
@@ -390,6 +419,7 @@ struct TabBar: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         .tmuxTabDialogs(coordinator: tmuxDialogs, controller: tmuxController)
         .herdrTabDialogs(coordinator: herdrDialogs)
+        .herdrCoreTabDialogs(coordinator: herdrCoreDialogs)
         .overlay {
             if canAcceptWindowTransferDrop {
                 Color.clear
@@ -426,13 +456,12 @@ struct TabBar: View {
         }
     }
 
-    private func sizingDecision() -> TabBarSizingPolicy.Decision {
-        let tabs = tabsModel.tabs
-        let navigationTabs = tabsModel.navigationTabs
-        let gatewayOwnerIDs = TmuxTabBadgeResolver.activeGatewayOwnerIDs(in: tabs)
-        let items = navigationTabs.map { tab in
-            let index = tabsModel.index(of: tab.id) ?? 0
-            return sizingItem(for: tab, index: index, gatewayOwnerIDs: gatewayOwnerIDs)
+    private func sizingDecision(
+        navigationTabs: [TabModel],
+        gatewayOwnerIDs: [UUID]
+    ) -> TabBarSizingPolicy.Decision {
+        let items = navigationTabs.enumerated().map { navIndex, tab in
+            sizingItem(for: tab, navigationIndex: navIndex, gatewayOwnerIDs: gatewayOwnerIDs)
         }
         return TabBarSizingPolicy.decision(
             availableWidth: max(0, availableWidth - scopeMenuLead - activeScopeMenuWidth - cardGutterWidth),
@@ -446,22 +475,16 @@ struct TabBar: View {
         guard showTabScopeMenu,
               tabsModel.orderProjection.mode != .flat,
               let title = tabsModel.orderProjection.activeScopeTitle else { return 0 }
-        #if canImport(UIKit)
-        let font = UIFont.systemFont(ofSize: 11, weight: .semibold)
-        return min(170, max(66, ceil((title as NSString).size(withAttributes: [.font: font]).width) + 46))
-        #else
-        return min(170, max(66, CGFloat(title.count * 7) + 46))
-        #endif
+        return scopeMenuSize.labelWidth(for: title)
     }
 
     private func sizingItem(
         for tab: TabModel,
-        index: Int,
+        navigationIndex: Int,
         gatewayOwnerIDs: [UUID]
     ) -> TabBarSizingPolicy.Item {
-        let navigationIndex = tabsModel.navigationIndex(of: tab.id) ?? index
         let tmuxBadge = TmuxTabBadgeResolver.badge(for: tab, gatewayOwnerIDs: gatewayOwnerIDs)
-        let hasAgentLogo = agentLogoAsset(for: tab) != nil
+        let hasAgentLogo = logoMark(for: tab) != nil
         return TabBarSizingPolicy.Item(
             hasTmuxBadge: tmuxBadge != nil && !(hasAgentLogo && tmuxBadge?.yieldsToAgentLogo == true),
             hasAgentLogo: hasAgentLogo,
@@ -479,6 +502,7 @@ struct TabBar: View {
     private func tabItem(
         for tab: TabModel,
         index: Int,
+        navigationIndex: Int,
         isOnly: Bool,
         gatewayOwnerIDs: [UUID],
         tabWidth: CGFloat
@@ -500,7 +524,7 @@ struct TabBar: View {
             // `==` compares it — a rollup change must re-render even when
             // every other parent-side input is unchanged. (id=agent-attention)
             attentionBadge: attentionBadgesEnabled ? tab.attentionBadge : nil,
-            agentLogoAsset: agentLogoAsset(for: tab),
+            logoMark: logoMark(for: tab),
             isSelected: index == selectedTabIndex,
             isOnly: isOnly,
             theme: theme,
@@ -509,9 +533,10 @@ struct TabBar: View {
             sshHealthMonitoringEnabled: sshHealthMonitoringEnabled,
             // Shortcut hints use the navigable position: grouped mode scopes
             // Cmd+N to the active group, and hidden tmux windows are skipped.
-            keyboardShortcut: keyboardShortcut(tabsModel.navigationIndex(of: tab.id) ?? index),
+            keyboardShortcut: keyboardShortcut(navigationIndex),
             usesTitlebarTabs: usesTitlebarTabs,
             style: style,
+            position: position,
             tabWidth: tabWidth,
             hasThemeOverride: tabHasThemeOverride(tab.id),
             onTap: {
@@ -551,6 +576,8 @@ struct TabBar: View {
             onShowTmuxSessions: onShowTmuxSessions
         )
         HerdrTabMenuItems(tab: tab, dialogs: herdrDialogs)
+        ServerTabMenuItems(tab: tab)
+        LocalFloatingPanesMenuItems(tab: tab)
         if canTransferToNearby(tab) {
             Button {
                 onTransferToNearby(tab)
@@ -576,14 +603,14 @@ struct TabBar: View {
         // Move targets are rendered-tab neighbors translated back to raw
         // indices, so grouped mode reorders within the active navigation set
         // and hidden tmux windows are skipped. (id=tmux-hidden-windows)
-        if let moveLeftTarget {
+        if let moveLeftTarget, tab.allowsLocalReorder(inProject: tabsModel.isProjectGroupingActive) {
             Button {
                 onMoveTab(index, moveLeftTarget)
             } label: {
                 Label("Move Left", systemImage: "arrow.left")
             }
         }
-        if let moveRightTarget {
+        if let moveRightTarget, tab.allowsLocalReorder(inProject: tabsModel.isProjectGroupingActive) {
             Button {
                 onMoveTab(index, moveRightTarget)
             } label: {
@@ -605,6 +632,7 @@ struct TabBar: View {
             dialogs: tmuxDialogs
         )
         HerdrGatewayDetachMenuItem(tab: tab, dialogs: herdrDialogs)
+        ServerTabEndMenuItems(tab: tab, dialogs: herdrCoreDialogs)
         MultiplexerDetachMenuItem(tab: tab) { tab in
             _ = MuxSessionDetach.detach(tab: tab, tmuxController: tmuxController)
         }
@@ -706,6 +734,22 @@ struct TabBar: View {
         }
     }
 
+    /// Everything a wrapped tab and its menu capture by value.
+    private func tabMenuIdentity(
+        item: TabBarItem,
+        moveLeftTarget: Int?,
+        moveRightTarget: Int?,
+        includeThemeOverrideClear: Bool
+    ) -> TabContextMenuIdentity {
+        TabContextMenuIdentity(
+            item: item,
+            moveLeftTarget: moveLeftTarget,
+            moveRightTarget: moveRightTarget,
+            includeThemeOverrideClear: includeThemeOverrideClear,
+            pinsEqualWidth: usesCompactSpacing || shouldPinEqualWidthTabs
+        )
+    }
+
     /// Drag modifier reused by `equalWidth` and `scrolling` cases.
     private func dragModifier(for tab: TabModel, index: Int) -> TabDragModifier {
         TabDragModifier(
@@ -718,14 +762,8 @@ struct TabBar: View {
         )
     }
 
-    private func moveTargetRawIndex(for tab: TabModel, delta: Int) -> Int? {
-        let orderedTabs = tabsModel.navigationTabs
-        guard let visibleIndex = tabsModel.navigationIndex(of: tab.id) else { return nil }
-        let targetVisibleIndex = visibleIndex + delta
-        guard orderedTabs.indices.contains(targetVisibleIndex) else { return nil }
-        return tabsModel.index(of: orderedTabs[targetVisibleIndex].id)
-    }
-
+    // Inline pickers, not checkmark-icon labels: menus can hide item images,
+    // but a picker's selection always renders as the native checked state.
     @ViewBuilder
     private var activeScopeMenu: some View {
         if showTabScopeMenu {
@@ -735,105 +773,69 @@ struct TabBar: View {
 
             case .userGrouped:
                 if let title = tabsModel.orderProjection.activeScopeTitle {
-                    Menu {
-                        ForEach(tabsModel.orderedGroups) { group in
-                            Button {
-                                guard let targetID = tabsModel.preferredTabID(inGroup: group),
-                                      let rawIndex = tabsModel.index(of: targetID) else { return }
-                                onSelectTab(rawIndex)
-                            } label: {
-                                if tabsModel.activeGroupID == group.id {
-                                    Label(group.title, systemImage: "checkmark")
-                                } else {
-                                    Text(group.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        scopeMenuLabel(title: title, systemImage: "square.grid.2x2")
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: 170)
-                    .help("Active tab group")
-                    .accessibilityLabel("Active tab group: \(title)")
+                    TabScopeMenu<TabGroupID>(
+                        scope: .group,
+                        title: title,
+                        options: tabsModel.orderedGroups.map { .init(id: $0.id, title: $0.title) },
+                        selection: tabsModel.activeGroupID,
+                        size: scopeMenuSize,
+                        theme: theme,
+                        onSelect: { [tabsModel, onSelectTab] id in
+                            guard let group = tabsModel.orderedGroups.first(where: { $0.id == id }),
+                                  let targetID = tabsModel.preferredTabID(inGroup: group),
+                                  let rawIndex = tabsModel.index(of: targetID) else { return }
+                            onSelectTab(rawIndex)
+                        },
+                        onResize: resizeScopeMenu
+                    )
+                    .equatable()
                 }
 
             case .projectGrouped:
                 if let title = tabsModel.orderProjection.activeScopeTitle {
-                    Menu {
-                        ForEach(tabsModel.projectSections.filter { !$0.tabIDs.isEmpty }) { section in
-                            Button {
-                                guard let targetID = tabsModel.preferredTabID(inProjectSection: section),
-                                      let rawIndex = tabsModel.index(of: targetID) else { return }
-                                onSelectTab(rawIndex)
-                            } label: {
-                                if tabsModel.orderProjection.activeProjectID == section.id {
-                                    Label(section.title, systemImage: "checkmark")
-                                } else {
-                                    Text(section.title)
-                                }
-                            }
-                        }
-                    } label: {
-                        scopeMenuLabel(title: title, systemImage: "folder")
-                    }
-                    .buttonStyle(.plain)
-                    .frame(maxWidth: 170)
-                    .help("Active project")
-                    .accessibilityLabel("Active project: \(title)")
+                    TabScopeMenu<ProjectGroupID>(
+                        scope: .project,
+                        title: title,
+                        options: tabsModel.projectSections
+                            .filter { !$0.tabIDs.isEmpty }
+                            .map { .init(id: $0.id, title: $0.title) },
+                        selection: tabsModel.orderProjection.activeProjectID,
+                        size: scopeMenuSize,
+                        theme: theme,
+                        onSelect: { [tabsModel, onSelectTab] id in
+                            guard let section = tabsModel.projectSections.first(where: { $0.id == id }),
+                                  let targetID = tabsModel.preferredTabID(inProjectSection: section),
+                                  let rawIndex = tabsModel.index(of: targetID) else { return }
+                            onSelectTab(rawIndex)
+                        },
+                        onResize: resizeScopeMenu
+                    )
+                    .equatable()
                 }
             }
         }
     }
 
-    private func scopeMenuLabel(title: String, systemImage: String) -> some View {
-        HStack(spacing: 5) {
-            Image(systemName: systemImage)
-                .font(.system(size: 10, weight: .semibold))
-
-            Text(title)
-                .lineLimit(1)
-
-            Image(systemName: "chevron.down")
-                .font(.system(size: 8, weight: .bold))
-                .opacity(0.65)
-        }
-        .font(.system(size: 11, weight: .medium))
-        // Keep this adaptive to the terminal theme, but visually secondary to
-        // the selected tab. The rounded rectangle also distinguishes this as
-        // a scope selector instead of another tab.
-        .foregroundStyle(theme.tabSecondaryText)
-        .padding(.horizontal, 8)
-        .frame(height: 24)
-        .background(
-            theme.unselectedBackground.opacity(0.45),
-            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-        )
-        .overlay {
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                .stroke(theme.tabText.opacity(0.08), lineWidth: 0.5)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    private func resizeScopeMenu(_ size: TabScopeMenuSize) {
+        // Resizing can move the menu between layout branches;
+        // leave the context-menu callback first.
+        Task { @MainActor in scopeMenuSize = size }
     }
 
     // MARK: - Single tab
 
     @ViewBuilder
-    private func singleTabView(width fallbackWidth: CGFloat) -> some View {
+    private func singleTabView(
+        width fallbackWidth: CGFloat,
+        navigationTabs: [TabModel],
+        gatewayOwnerIDs: [UUID]
+    ) -> some View {
         // First VISIBLE tab: with hidden tmux windows present, tabs.first may
         // be hidden while only one tab is user-visible. Raw index preserved
         // for the close callback. (id=tmux-hidden-windows)
-        if let tab = tabsModel.navigationTabs.first {
+        if let tab = navigationTabs.first {
             let rawIndex = tabsModel.index(of: tab.id) ?? 0
-            let gatewayOwnerIDs = TmuxTabBadgeResolver.activeGatewayOwnerIDs(in: tabsModel.tabs)
-            let tabWidth = usesCompactSpacing ? fallbackWidth : TabBarSizingPolicy.singleTabWidth(
-                availableWidth: max(0, availableWidth - activeScopeMenuWidth),
-                item: sizingItem(for: tab, index: rawIndex, gatewayOwnerIDs: gatewayOwnerIDs),
-                title: tab.title,
-                showHealthIndicator: sshHealthMonitoringEnabled && tab.connectionHealth?.quality == .poor,
-                healthRTTMilliseconds: tab.connectionHealth?.rttMilliseconds
-            )
-            let resolvedWidth = tabWidth > 0 ? tabWidth : fallbackWidth
+            let itemSizing = sizingItem(for: tab, navigationIndex: 0, gatewayOwnerIDs: gatewayOwnerIDs)
             HStack(spacing: 0) {
                 if !usesCompactSpacing {
                     singleTabFlexibleMargin()
@@ -843,16 +845,32 @@ struct TabBar: View {
                     leadingScopeMenu
                     compactScopeMenuSpacer
                     cardLeadingGutter
-                    troughWell(segmentCount: 1, segmentWidth: resolvedWidth) {
-                        tabItem(
-                            for: tab,
-                            index: rawIndex,
-                            isOnly: true,
-                            gatewayOwnerIDs: gatewayOwnerIDs,
-                            tabWidth: resolvedWidth
-                        )
-                            .frame(width: resolvedWidth)
-                            .contextMenu {
+                    SingleTabWidthReader(
+                        tab: tab,
+                        fallbackWidth: fallbackWidth,
+                        availableWidth: max(0, availableWidth - activeScopeMenuWidth),
+                        usesCompactSpacing: usesCompactSpacing,
+                        sshHealthMonitoringEnabled: sshHealthMonitoringEnabled,
+                        sizingItem: itemSizing
+                    ) { resolvedWidth in
+                        troughWell(segmentCount: 1, segmentWidth: resolvedWidth) {
+                            let item = tabItem(
+                                for: tab,
+                                index: rawIndex,
+                                navigationIndex: 0,
+                                isOnly: true,
+                                gatewayOwnerIDs: gatewayOwnerIDs,
+                                tabWidth: resolvedWidth
+                            )
+                            TabContextMenuRow(identity: tabMenuIdentity(
+                                item: item,
+                                moveLeftTarget: nil,
+                                moveRightTarget: nil,
+                                includeThemeOverrideClear: true
+                            )) {
+                                item
+                                    .frame(width: resolvedWidth)
+                            } menu: {
                                 // Full shared menu — a lone visible tab can still be a
                                 // tmux gateway/window. No move targets with one tab.
                                 tabContextMenu(
@@ -863,6 +881,8 @@ struct TabBar: View {
                                     includeThemeOverrideClear: true
                                 )
                             }
+                            .equatable()
+                        }
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -877,7 +897,8 @@ struct TabBar: View {
                 alignment: usesCompactSpacing ? .leading : .center
             )
         } else {
-            emptyTabStyleContextMenuRegion()
+            // No tabs: the whole row is titlebar, so it must still move the window.
+            singleTabFlexibleMargin()
         }
     }
 
@@ -913,54 +934,62 @@ struct TabBar: View {
     // MARK: - Equal-width tabs
 
     @ViewBuilder
-    private func equalWidthView(tabWidth: CGFloat) -> some View {
+    private func equalWidthView(
+        tabWidth: CGFloat,
+        navigationTabs: [TabModel],
+        gatewayOwnerIDs: [UUID]
+    ) -> some View {
         // `activeRoamProtocol` walks `splitTree` and runtime-casts each
         // session — historically expensive enough per ForEach child to blow
         // the iPhone scene-update watchdog under burst conditions. With the
         // read now scoped inside `TabBarItem.body`, only invalidated items
         // recompute it. No parent-level roamMap is needed.
-        let tabs = tabsModel.tabs
-        let navigationTabs = tabsModel.navigationTabs
-        // Gateway ordering for tmux badge colors — computed once per render and
-        // reused for every tab (O(n)), and baked into each item so equality can
-        // compare the resolved badge.
-        let gatewayOwnerIDs = TmuxTabBadgeResolver.activeGatewayOwnerIDs(in: tabs)
         HStack(spacing: usesCompactSpacing ? 0 : 4) {
             leadingScopeMenu
             compactScopeMenuSpacer
             cardLeadingGutter
             troughWell(segmentCount: navigationTabs.count, segmentWidth: tabWidth) {
-                ForEach(navigationTabs) { tab in
+                ForEach(Array(navigationTabs.enumerated()), id: \.element.id) { navIndex, tab in
                     let index = tabsModel.index(of: tab.id) ?? 0
-                    let moveLeftTarget = moveTargetRawIndex(for: tab, delta: -1)
-                    let moveRightTarget = moveTargetRawIndex(for: tab, delta: 1)
-                    equalWidthTabFrame(width: tabWidth) {
-                        tabItem(
+                    let moveLeftTarget = navIndex > 0 ? tabsModel.index(of: navigationTabs[navIndex - 1].id) : nil
+                    let moveRightTarget = navIndex + 1 < navigationTabs.count
+                        ? tabsModel.index(of: navigationTabs[navIndex + 1].id) : nil
+                    let item = tabItem(
+                        for: tab,
+                        index: index,
+                        navigationIndex: navIndex,
+                        isOnly: false,
+                        gatewayOwnerIDs: gatewayOwnerIDs,
+                        tabWidth: tabWidth
+                    )
+                    TabContextMenuRow(identity: tabMenuIdentity(
+                        item: item,
+                        moveLeftTarget: moveLeftTarget,
+                        moveRightTarget: moveRightTarget,
+                        includeThemeOverrideClear: false
+                    )) {
+                        equalWidthTabFrame(width: tabWidth) {
+                            item
+                                .equatable()
+                        }
+                            .contentShape(Rectangle())
+                            .modifier(dragModifier(for: tab, index: index))
+                    } menu: {
+                        tabContextMenu(
                             for: tab,
                             index: index,
-                            isOnly: false,
-                            gatewayOwnerIDs: gatewayOwnerIDs,
-                            tabWidth: tabWidth
+                            moveLeftTarget: moveLeftTarget,
+                            moveRightTarget: moveRightTarget,
+                            includeThemeOverrideClear: false
                         )
-                            .equatable()
                     }
-                        .contentShape(Rectangle())
-                        .id(tab.id)
-                        .modifier(dragModifier(for: tab, index: index))
-                        .contextMenu {
-                            tabContextMenu(
-                                for: tab,
-                                index: index,
-                                moveLeftTarget: moveLeftTarget,
-                                moveRightTarget: moveRightTarget,
-                                includeThemeOverrideClear: false
-                            )
-                        }
+                    .equatable()
+                    .id(tab.id)
                 }
             }
         }
         .contentShape(Rectangle())
-        .modifier(GlassEffectContainerModifier())
+        .modifier(GlassEffectContainerModifier(isEnabled: !style.usesStripLayout))
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(height: TabMetrics.tabBarHeight)
         // Scoped animation for the selection slide (Liquid Glass / matched
@@ -982,15 +1011,21 @@ struct TabBar: View {
     private static let compactOvershootHeadroom: CGFloat = 12
 
     @ViewBuilder
-    private func scrollingView(tabWidth: CGFloat) -> some View {
-        let tabs = tabsModel.tabs
-        let renderedTabIDs = renderedTabIDs(in: tabs)
+    private func scrollingView(
+        tabWidth: CGFloat,
+        tabs: [TabModel],
+        navigationTabs: [TabModel],
+        gatewayOwnerIDs: [UUID]
+    ) -> some View {
+        let renderedTabIDs = navigationTabs.map(\.id)
         ScrollViewReader { scrollViewProxy in
-            scrollingScrollView(tabs: tabs, tabWidth: tabWidth)
+            scrollingScrollView(
+                navigationTabs: navigationTabs,
+                gatewayOwnerIDs: gatewayOwnerIDs,
+                tabWidth: tabWidth
+            )
                 .modifier(ScrollingTabBarHandlersModifier(
                     proxy: scrollViewProxy,
-                    tabs: tabs,
-                    selectedTabIndex: selectedTabIndex,
                     renderedTabIDs: renderedTabIDs,
                     tabWidth: tabWidth,
                     viewportWidth: availableWidth,
@@ -999,17 +1034,12 @@ struct TabBar: View {
         }
     }
 
-    private func renderedTabIDs(in tabs: [TabModel]) -> [UUID] {
-        _ = tabs
-        return tabsModel.navigationTabs.map(\.id)
-    }
-
     @ViewBuilder
-    private func scrollingScrollView(tabs: [TabModel], tabWidth: CGFloat) -> some View {
-        let navigationTabs = tabsModel.navigationTabs
-        // Gateway ordering for tmux badge colors — computed once per render; see
-        // equalWidthView.
-        let gatewayOwnerIDs = TmuxTabBadgeResolver.activeGatewayOwnerIDs(in: tabs)
+    private func scrollingScrollView(
+        navigationTabs: [TabModel],
+        gatewayOwnerIDs: [UUID],
+        tabWidth: CGFloat
+    ) -> some View {
         let pinsLead = pinsLeadingRun(tabWidth: tabWidth)
         HStack(spacing: 0) {
             // Pinned outside the scroll so scrolled tabs never slide over the
@@ -1026,38 +1056,48 @@ struct TabBar: View {
                         cardLeadingGutter
                     }
                     troughWell(segmentCount: navigationTabs.count, segmentWidth: tabWidth) {
-                        ForEach(navigationTabs) { tab in
+                        ForEach(Array(navigationTabs.enumerated()), id: \.element.id) { navIndex, tab in
                             let index = tabsModel.index(of: tab.id) ?? 0
-                            let moveLeftTarget = moveTargetRawIndex(for: tab, delta: -1)
-                            let moveRightTarget = moveTargetRawIndex(for: tab, delta: 1)
-                            tabItem(
+                            let moveLeftTarget = navIndex > 0 ? tabsModel.index(of: navigationTabs[navIndex - 1].id) : nil
+                            let moveRightTarget = navIndex + 1 < navigationTabs.count
+                                ? tabsModel.index(of: navigationTabs[navIndex + 1].id) : nil
+                            let item = tabItem(
                                 for: tab,
                                 index: index,
+                                navigationIndex: navIndex,
                                 isOnly: false,
                                 gatewayOwnerIDs: gatewayOwnerIDs,
                                 tabWidth: tabWidth
                             )
-                                .equatable()
-                                .frame(width: tabWidth)
-                                .contentShape(Rectangle())
-                                .id(tab.id)
-                                .modifier(dragModifier(for: tab, index: index))
-                                .contextMenu {
-                                    tabContextMenu(
-                                        for: tab,
-                                        index: index,
-                                        moveLeftTarget: moveLeftTarget,
-                                        moveRightTarget: moveRightTarget,
-                                        includeThemeOverrideClear: true
-                                    )
-                                }
+                            TabContextMenuRow(identity: tabMenuIdentity(
+                                item: item,
+                                moveLeftTarget: moveLeftTarget,
+                                moveRightTarget: moveRightTarget,
+                                includeThemeOverrideClear: true
+                            )) {
+                                item
+                                    .equatable()
+                                    .frame(width: tabWidth)
+                                    .contentShape(Rectangle())
+                                    .modifier(dragModifier(for: tab, index: index))
+                            } menu: {
+                                tabContextMenu(
+                                    for: tab,
+                                    index: index,
+                                    moveLeftTarget: moveLeftTarget,
+                                    moveRightTarget: moveRightTarget,
+                                    includeThemeOverrideClear: true
+                                )
+                            }
+                            .equatable()
+                            .id(tab.id)
                         }
                     }
                 }
                 .padding(.leading, usesCompactSpacing ? 0 : 8)
                 .padding(.trailing, usesCompactSpacing ? Self.compactOvershootHeadroom : 8)
                 .contentShape(Rectangle())
-                .modifier(GlassEffectContainerModifier())
+                .modifier(GlassEffectContainerModifier(isEnabled: !style.usesStripLayout))
                 // Scoped animation for the selection slide. See equalWidthView.
                 .animation(
                     tabBarAnimationsDisabled || suppressSelectionAnimation || reduceMotion
@@ -1068,6 +1108,9 @@ struct TabBar: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .modifier(ScrollEdgeEffectHiddenModifier())
+            .anchorPreference(key: IntegratedTabTrackBoundsPreferenceKey.self, value: .bounds) { bounds in
+                style == .integrated ? bounds : nil
+            }
         }
     }
 
@@ -1178,6 +1221,30 @@ struct TabBar: View {
     }
 }
 
+/// Scopes `tab.title` and `tab.connectionHealth` observation for Pills single-tab
+/// width sizing to a child view so live title/RTT ticks do not invalidate `TabBar.body`.
+private struct SingleTabWidthReader<Content: View>: View {
+    let tab: TabModel
+    let fallbackWidth: CGFloat
+    let availableWidth: CGFloat
+    let usesCompactSpacing: Bool
+    let sshHealthMonitoringEnabled: Bool
+    let sizingItem: TabBarSizingPolicy.Item
+    @ViewBuilder let content: (CGFloat) -> Content
+
+    var body: some View {
+        let tabWidth = usesCompactSpacing ? fallbackWidth : TabBarSizingPolicy.singleTabWidth(
+            availableWidth: availableWidth,
+            item: sizingItem,
+            title: tab.title,
+            showHealthIndicator: sshHealthMonitoringEnabled && tab.connectionHealth?.indicatorQuality == .poor,
+            healthRTTMilliseconds: tab.connectionHealth?.rttMilliseconds
+        )
+        let resolvedWidth = tabWidth > 0 ? tabWidth : fallbackWidth
+        content(resolvedWidth)
+    }
+}
+
 // MARK: - Scrolling-mode handlers (extracted to keep TabBar.body type-checkable)
 
 /// Bundles the `onAppear` + `onChange` + `task` chain for the scrolling
@@ -1188,8 +1255,6 @@ struct TabBar: View {
 /// error.
 private struct ScrollingTabBarHandlersModifier: ViewModifier {
     let proxy: ScrollViewProxy
-    let tabs: [TabModel]
-    let selectedTabIndex: Int
     let renderedTabIDs: [UUID]
     let tabWidth: CGFloat
     let viewportWidth: CGFloat
@@ -1216,21 +1281,29 @@ private struct ScrollingTabBarHandlersModifier: ViewModifier {
                     }
                 }
             }
-            .onChange(of: selectedTabIndex) { _, newValue in
-                guard tabs.indices.contains(newValue),
-                      renderedTabIDs.contains(tabs[newValue].id) else { return }
-                withAnimation(scrollAnimation) {
-                    proxy.scrollTo(tabs[newValue].id, anchor: .center)
+            // A server inserting tabs before the current one changes its
+            // index, not the selection. Only animate actual navigation.
+            .onChange(of: tabsModel.selectedTabID) { _, selected in
+                guard let targetID = selected, renderedTabIDs.contains(targetID) else { return }
+                if tabsModel.isRapidTabSwitching {
+                    // During rapid key-repeat scrubbing, avoid stacking 33
+                    // spring scroll animations per second; snap cleanly.
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction) {
+                        proxy.scrollTo(targetID, anchor: .center)
+                    }
+                } else {
+                    withAnimation(scrollAnimation) {
+                        proxy.scrollTo(targetID, anchor: .center)
+                    }
                 }
             }
-            .onChange(of: tabs.count) { _, _ in
+            .onChange(of: renderedTabIDs) { _, _ in
                 recenterIfPossible()
             }
-            .onChange(of: renderedTabIDs) { _, _ in
-                recenterIfPossible(animated: false)
-            }
             .onChange(of: tabWidth) { _, _ in
-                recenterIfPossible(animated: false)
+                recenterIfPossible()
             }
             // A sidebar opening narrows the viewport without changing tab
             // widths; bring the selected tab back only if it left the view.
@@ -1250,30 +1323,22 @@ private struct ScrollingTabBarHandlersModifier: ViewModifier {
     }
 
     private func revealSelectedTab() {
-        let fallbackID = tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex].id : nil
-        guard let targetID = tabsModel.selectedTabID ?? fallbackID, renderedTabIDs.contains(targetID) else { return }
+        guard let targetID = tabsModel.selectedTabID, renderedTabIDs.contains(targetID) else { return }
         DispatchQueue.main.async {
+            guard tabsModel.selectedTabID == targetID else { return }
             withAnimation(scrollAnimation) {
                 proxy.scrollTo(targetID)
             }
         }
     }
 
-    private func recenterIfPossible(animated: Bool = true) {
-        let fallbackID = tabs.indices.contains(selectedTabIndex) ? tabs[selectedTabIndex].id : nil
-        let targetID = tabsModel.selectedTabID ?? fallbackID
-        guard let targetID, renderedTabIDs.contains(targetID) else { return }
+    private func recenterIfPossible() {
+        guard let targetID = tabsModel.selectedTabID, renderedTabIDs.contains(targetID) else { return }
         DispatchQueue.main.async {
-            guard animated else {
-                var transaction = Transaction()
-                transaction.disablesAnimations = true
-                withTransaction(transaction) {
-                    proxy.scrollTo(targetID, anchor: .center)
-                }
-                return
-            }
-
-            withAnimation(scrollAnimation) {
+            guard tabsModel.selectedTabID == targetID else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
                 proxy.scrollTo(targetID, anchor: .center)
             }
         }
@@ -1283,7 +1348,7 @@ private struct ScrollingTabBarHandlersModifier: ViewModifier {
         guard let targetID = tabsModel.pendingScrollToTabID else { return }
         // Re-assert the scroll across several runloop ticks. Holding
         // `pendingScrollToTabID` non-nil through the whole window means
-        // any `onChange(of: tabs.count)` re-center fired by the deferred
+        // any rendered-tab recenter fired by the deferred
         // foreground-resume replay (`scheduleDeferredForegroundReplay`) is
         // overwritten by the next iteration here. Six attempts × ~16ms ≈
         // ~100ms — long enough to outlast a typical restored-session replay
@@ -1350,8 +1415,8 @@ struct TabBarItem: View, Equatable {
     /// is nothing to show). Stored and compared in `==` — a stale value
     /// here means a stale dot. (id=agent-attention)
     let attentionBadge: AgentAttentionStatus?
-    /// Agent / PSP logo; replaces an H/T badge. Compared in `==` like `attentionBadge`.
-    let agentLogoAsset: String?
+    /// Agent, PSP or shell/program logo; replaces an H/T badge. Compared in `==` like `attentionBadge`.
+    let logoMark: BrandMark?
     let isSelected: Bool
     let isOnly: Bool
     let theme: ResolvedTabBarTheme
@@ -1361,12 +1426,15 @@ struct TabBarItem: View, Equatable {
     let keyboardShortcut: String?
     let usesTitlebarTabs: Bool
     let style: TopTabStyle
+    let position: TabBarPosition
     let tabWidth: CGFloat
     let hasThemeOverride: Bool
     let onTap: () -> Void
     let onClose: () -> Void
     let onHover: (Bool) -> Void
     let previewAnchors: TabHoverPreviewAnchorRegistry?
+
+    @Environment(\.avoidsMaterials) private var avoidsMaterials
 
     // Equality gates *parent-driven* re-evaluation only (a selection change
     // re-runs the whole ForEach and reconstructs every TabBarItem with fresh
@@ -1386,7 +1454,7 @@ struct TabBarItem: View, Equatable {
             && lhs.tmuxBadge == rhs.tmuxBadge
             && lhs.tmuxBadgeColor == rhs.tmuxBadgeColor
             && lhs.attentionBadge == rhs.attentionBadge
-            && lhs.agentLogoAsset == rhs.agentLogoAsset
+            && lhs.logoMark == rhs.logoMark
             && lhs.isSelected == rhs.isSelected
             && lhs.isOnly == rhs.isOnly
             && lhs.isWiggling == rhs.isWiggling
@@ -1395,6 +1463,7 @@ struct TabBarItem: View, Equatable {
             && lhs.sshHealthMonitoringEnabled == rhs.sshHealthMonitoringEnabled
             && lhs.usesTitlebarTabs == rhs.usesTitlebarTabs
             && lhs.style == rhs.style
+            && lhs.position == rhs.position
             && lhs.tabWidth == rhs.tabWidth
             // Compare the stored theme inputs. Deriving colors here makes
             // every unchanged tab parse the ANSI palette and resolve UIColors
@@ -1407,24 +1476,25 @@ struct TabBarItem: View, Equatable {
             id: tab.id,
             title: tab.title,
             isSelected: isOnly || isSelected,
-            selectedBackgroundColor: style == .integrated
-                ? (theme.terminalSurfaceBackground ?? theme.selectedBackground)
-                : theme.selectedBackground,
+            selectedBackgroundColor: theme.selectedFill(for: style),
             unselectedBackgroundColor: theme.inactiveHoverBackground(for: style),
-            textColor: theme.tabText,
+            textColor: theme.titleColor(for: style, selected: isOnly || isSelected),
             secondaryTextColor: theme.tabSecondaryText,
             isLightTheme: theme.isLight,
             integratedEdgePalette: theme.integratedEdgePalette,
-            indicatorColor: style == .ledger ? theme.ledgerIndicator : theme.tabText,
+            indicatorColor: theme.indicatorColor(for: style),
             namespace: tabNamespace,
             onTap: onTap,
             onClose: onClose,
             isWiggling: isWiggling,
             connectionHealth: tab.connectionHealth,
             showHealthIndicator: sshHealthMonitoringEnabled
-                && tab.connectionHealth?.quality == .poor,
+                && tab.connectionHealth?.indicatorQuality == .poor,
             keyboardShortcut: keyboardShortcut,
-            onHoverChange: onHover,
+            onHoverChange: { inside in
+                onHover(inside)
+                tab.refreshPaneMenuOnHover(inside)
+            },
             previewAnchors: previewAnchors,
             trackFrame: usesTitlebarTabs,
             hasThemeOverride: hasThemeOverride,
@@ -1433,10 +1503,130 @@ struct TabBarItem: View, Equatable {
             tmuxBadgePalette: TmuxTabBadgePalette(theme: theme),
             controlledElsewhere: tab.herdrIsControlledElsewhere,
             attentionBadge: attentionBadge,
-            agentLogoAsset: agentLogoAsset,
+            logoMark: logoMark,
+            titleBackground: { hovered in
+                theme.titleBackground(for: style, selected: isOnly || isSelected, hovered: hovered, flat: avoidsMaterials)
+            },
+            logoSurfaceScheme: {
+                theme.contentScheme(selected: isOnly || isSelected, hovered: $0, style: style,
+                                    flat: avoidsMaterials, backdrop: $1)
+            },
             style: style,
             tabWidth: tabWidth,
-            usesTitlebarTabs: usesTitlebarTabs
+            usesTitlebarTabs: usesTitlebarTabs,
+            position: position
         )
+        .refreshPaneMenuOnTouch(on: tab)
     }
+}
+
+// MARK: - Scope Menu
+
+/// The tab group / project menu. Equatable so TabBar and MainView renders
+/// (keyboard changes, tab title churn) skip this body and never rebuild the
+/// menu while it is open. The callbacks are excluded; they act on live state.
+private struct TabScopeMenu<ID: Hashable>: View, Equatable {
+    enum Scope { case group, project }
+
+    struct Option: Equatable {
+        let id: ID
+        let title: String
+    }
+
+    let scope: Scope
+    let title: String
+    let options: [Option]
+    let selection: ID?
+    let size: TabScopeMenuSize
+    let theme: ResolvedTabBarTheme
+    let onSelect: (ID) -> Void
+    let onResize: (TabScopeMenuSize) -> Void
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.scope == rhs.scope
+            && lhs.title == rhs.title
+            && lhs.options == rhs.options
+            && lhs.selection == rhs.selection
+            && lhs.size == rhs.size
+            && lhs.theme == rhs.theme
+    }
+
+    var body: some View {
+        Menu {
+            Picker(selection: Binding(
+                get: { selection },
+                set: { id in if let id { onSelect(id) } }
+            )) {
+                ForEach(options, id: \.id) { option in
+                    Text(option.title).tag(Optional(option.id))
+                }
+            } label: {
+                switch scope {
+                case .group: Text("Tab Group")
+                case .project: Text("Project")
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        } label: {
+            label
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: size.maxLabelWidth)
+        .contextMenu { sizePicker }
+        .help(scope == .group ? "Active tab group" : "Active project")
+        .accessibilityLabel(scope == .group ? "Active tab group: \(title)" : "Active project: \(title)")
+    }
+
+    /// Secondary click / two-finger tap on the group menu.
+    private var sizePicker: some View {
+        Picker(selection: Binding(get: { size }, set: { onResize($0) })) {
+            ForEach(TabScopeMenuSize.allCases, id: \.self) { size in
+                Text(size.choiceName).tag(size)
+            }
+        } label: {
+            Text("Group Menu Size")
+        }
+        .pickerStyle(.inline)
+    }
+
+    private var label: some View {
+        HStack(spacing: 5 * size.labelFontSize / 11) {
+            Image(systemName: scope == .group ? "square.grid.2x2" : "folder")
+                .font(.system(size: size.labelFontSize - 1, weight: .semibold))
+
+            Text(title)
+                .lineLimit(1)
+
+            Image(systemName: "chevron.down")
+                .font(.system(size: size.labelFontSize - 3, weight: .bold))
+                .opacity(0.65)
+        }
+        .font(.system(size: size.labelFontSize, weight: .medium))
+        // Keep this adaptive to the terminal theme, but visually secondary to
+        // the selected tab. The rounded rectangle also distinguishes this as
+        // a scope selector instead of another tab.
+        .foregroundStyle(theme.tabSecondaryText)
+        .padding(.horizontal, 8 * size.labelFontSize / 11)
+        .frame(height: size.labelHeight)
+        .background(
+            theme.unselectedBackground.opacity(0.45),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(theme.tabText.opacity(0.08), lineWidth: 0.5)
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+}
+
+// MARK: - Tab Context Menu Isolation
+
+private struct TabContextMenuIdentity: Equatable {
+    let item: TabBarItem
+    let moveLeftTarget: Int?
+    let moveRightTarget: Int?
+    let includeThemeOverrideClear: Bool
+    let pinsEqualWidth: Bool
 }

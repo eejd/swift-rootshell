@@ -117,7 +117,7 @@ nonisolated enum SSHKeyGPGBridge {
             // verifying those, so this path is fundamentally absent
             // (not just unwired).
             return nil
-        case .secureEnclaveP256:
+        case .secureEnclave:
             // The enclave never exposes the scalar GPG's PKSIGN needs, so
             // Secure Enclave keys are never advertised as GPG identities.
             return nil
@@ -186,13 +186,13 @@ nonisolated enum SSHKeyGPGBridge {
             case .ecdsaP256:
                 guard let q = parseSSHECDSAPublicBlob(ref.publicKeyBlob) else { return nil }
                 return (.ecdh(.p256), .ec(q: q))
-            case .ecdsaP384, .ed25519:
+            case .ecdsaP384, .ed25519, .mldsa44, .mldsa65, .mldsa87, .hybrid87, .hybrid44, .nativeHybrid44:
                 return nil
             }
 
         case .appleFIDO2:
             return nil
-        case .secureEnclaveP256:
+        case .secureEnclave:
             return nil
         #if targetEnvironment(macCatalyst) && STANDALONE
         case .externalAgent:
@@ -355,6 +355,9 @@ nonisolated enum SSHKeyGPGBridge {
             var prefixed = Data([0x40])
             prefixed.append(q)
             return (.eddsaLegacy(.ed25519), .ec(q: prefixed))
+        case .mldsa44, .mldsa65, .mldsa87, .hybrid87, .hybrid44, .nativeHybrid44:
+            // No OpenPGP mapping, same as software ML-DSA keys.
+            return nil
         }
     }
 
@@ -386,8 +389,8 @@ nonisolated enum SSHKeyGPGBridge {
                 payload = nil
             }
         case .ed25519,
-             .ecdsaP384, .ecdsaP521, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .externalAgent,
-             .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+             .ecdsaP384, .ecdsaP521, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384, .externalAgent,
+             .mldsa44Ed25519, .mldsa87P384, .mldsa44, .mldsa65, .mldsa87:
             payload = nil
         }
         guard let (algorithm, publicMaterial) = payload else { return nil }
@@ -432,8 +435,8 @@ nonisolated enum SSHKeyGPGBridge {
             } else {
                 payload = nil
             }
-        case .ecdsaP384, .ecdsaP521, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .externalAgent,
-             .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+        case .ecdsaP384, .ecdsaP521, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384, .externalAgent,
+             .mldsa44Ed25519, .mldsa87P384, .mldsa44, .mldsa65, .mldsa87:
             payload = nil
         }
         guard let (algorithm, publicMaterial) = payload else { return nil }
@@ -486,8 +489,8 @@ nonisolated enum SSHKeyGPGBridge {
                 guard raw.count == 64 else { throw GPGSignError.malformedSignature }
                 return .ecdsa(r: Data(raw.prefix(32)), s: Data(raw.suffix(32)))
             case .ecdsaP384, .ecdsaP521,
-                 .rsa, .yubiKeyPIV, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .externalAgent,
-                 .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+                 .rsa, .yubiKeyPIV, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384, .externalAgent,
+                 .mldsa44Ed25519, .mldsa87P384, .mldsa44, .mldsa65, .mldsa87:
                 throw GPGSignError.unsupportedAlgorithm("SSH key type \(keyType.rawValue)")
             }
 
@@ -522,8 +525,8 @@ nonisolated enum SSHKeyGPGBridge {
 
         case .appleFIDO2:
             throw GPGSignError.unsupportedAlgorithm("FIDO2/sk- key")
-        case .secureEnclaveP256:
-            throw GPGSignError.unsupportedAlgorithm("Secure Enclave P-256 key")
+        case .secureEnclave:
+            throw GPGSignError.unsupportedAlgorithm("Secure Enclave key")
         #if targetEnvironment(macCatalyst) && STANDALONE
         case .externalAgent:
             throw GPGSignError.unsupportedAlgorithm("external SSH agent key")
@@ -619,8 +622,8 @@ nonisolated enum SSHKeyGPGBridge {
                     replyMode: replyMode
                 )
             case .ecdsaP384, .ecdsaP521,
-                 .rsa, .yubiKeyPIV, .yubiKeyFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .externalAgent,
-                 .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87:
+                 .rsa, .yubiKeyPIV, .yubiKeyFIDO2, .nativeFIDO2, .appleFIDO2, .applePasskey, .secureEnclaveP256, .secureEnclaveP384, .secureEnclaveMLDSA87P384, .externalAgent,
+                 .mldsa44Ed25519, .mldsa87P384, .mldsa44, .mldsa65, .mldsa87:
                 throw GPGDecryptError.unsupportedAlgorithm("SSH key type \(keyType.rawValue)")
             }
 
@@ -655,8 +658,8 @@ nonisolated enum SSHKeyGPGBridge {
 
         case .appleFIDO2:
             throw GPGDecryptError.unsupportedAlgorithm("FIDO2/sk- decrypt is not supported")
-        case .secureEnclaveP256:
-            throw GPGDecryptError.unsupportedAlgorithm("Secure Enclave P-256 decrypt is not supported")
+        case .secureEnclave:
+            throw GPGDecryptError.unsupportedAlgorithm("Secure Enclave decrypt is not supported")
         #if targetEnvironment(macCatalyst) && STANDALONE
         case .externalAgent:
             throw GPGDecryptError.unsupportedAlgorithm("external SSH agent decrypt is not supported")
@@ -758,8 +761,10 @@ nonisolated enum SSHKeyGPGBridge {
             let ciphertext = leftPadLocal(cipherBytes, toCount: modulusByteLen)
             do {
                 return try await YubiKeySigner.shared.decryptWithPIV(
+                    serialNumber: reference.serialNumber,
                     slot: slot,
                     algorithm: reference.algorithm,
+                    pinPolicy: reference.pinPolicy,
                     ciphertext: ciphertext
                 )
             } catch {
@@ -788,8 +793,10 @@ nonisolated enum SSHKeyGPGBridge {
             let shared: Data
             do {
                 shared = try await YubiKeySigner.shared.deriveSharedSecretWithPIV(
+                    serialNumber: reference.serialNumber,
                     slot: slot,
                     algorithm: reference.algorithm,
+                    pinPolicy: reference.pinPolicy,
                     peerPublicKey: ephemeral
                 )
             } catch {
@@ -831,6 +838,8 @@ nonisolated enum SSHKeyGPGBridge {
             throw GPGDecryptError.unsupportedAlgorithm("YubiKey P-384 decrypt not supported")
         case .ed25519:
             throw GPGDecryptError.unsupportedAlgorithm("YubiKey Ed25519 PIV slot can't perform X25519")
+        case .mldsa44, .mldsa65, .mldsa87, .hybrid87, .hybrid44, .nativeHybrid44:
+            throw GPGDecryptError.unsupportedAlgorithm("YubiKey ML-DSA PIV slot can't decrypt")
         }
     }
 
@@ -847,8 +856,10 @@ nonisolated enum SSHKeyGPGBridge {
             throw GPGSignError.malformedKey
         }
         let raw = try await YubiKeySigner.shared.signWithPIVPrehashed(
+            serialNumber: reference.serialNumber,
             slot: slot,
             algorithm: reference.algorithm,
+            pinPolicy: reference.pinPolicy,
             digest: hash,
             hashAlgorithm: hashAlgorithm
         )
@@ -861,6 +872,8 @@ nonisolated enum SSHKeyGPGBridge {
             return .ecdsa(r: leftPad(r, toCount: 32), s: leftPad(s, toCount: 32))
         case .ecdsaP384:
             throw GPGSignError.unsupportedAlgorithm("ECDSA P-384")
+        case .mldsa44, .mldsa65, .mldsa87, .hybrid87, .hybrid44, .nativeHybrid44:
+            throw GPGSignError.unsupportedAlgorithm(reference.algorithm.rawValue)
         case .rsa2048, .rsa4096:
             // YubiKey RSA `.raw` returns the modulus-width signature
             // directly.

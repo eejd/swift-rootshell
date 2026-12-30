@@ -257,7 +257,7 @@ final class TerminalTouchSculptedKeycap: TerminalTouchKeycap {
     override var selected: Bool { didSet { if selected != oldValue { applyState() } } }
 
     private var supportsSelection: Bool {
-        switch key.action { case .modifier, .drawer: return true; default: return false }
+        switch key.action { case .modifier, .drawer, .nextLayout: return true; default: return false }
     }
     private var motionAllowed: Bool {
         !UIAccessibility.isReduceMotionEnabled && !ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -330,9 +330,9 @@ final class TerminalTouchSculptedKeycap: TerminalTouchKeycap {
         let height = plate.bounds.height
         let preferred: CGFloat = toolbarKey ? 13 : (drawerKey
             ? (subtitleLabel.isHidden && key.title.count <= 4 ? 17 : 12)
-            : (key.title.count == 1 ? 25 : 16))
+            : (key.title.count == 1 ? 25 * legendScale : 16))
         label.font = .systemFont(ofSize: min(preferred, max(12, height - 6)),
-                                 weight: toolbarKey || drawerKey || key.title.count > 1 ? .medium : .regular)
+                                 weight: toolbarKey || drawerKey || key.title.count > 1 ? .medium : legendWeight(.regular))
         label.frame = CGRect(x: 3, y: 0, width: max(0, plate.bounds.width - 6), height: max(0, height - (locked ? 4 : 0)))
         if drawerKey {
             label.numberOfLines = subtitleLabel.isHidden ? 2 : 1
@@ -365,7 +365,7 @@ final class TerminalTouchSculptedKeycap: TerminalTouchKeycap {
         prepared = next
         let role: TerminalTouchKeyArtwork.Role = toolbarKey ? .toolbar : (character ? .character : .utility)
         func finish(selected: Bool, pressed: Bool) -> TerminalTouchKeyArtwork.Finish {
-            let colors = TerminalTouchKeyboardModel.keyColors(dark: dark, character: character, pressed: pressed, selected: selected)
+            let colors = TerminalTouchKeyboardModel.keyColors(dark: dark, pressed: pressed, selected: selected)
             var surface = TerminalTouchKeyColor(red: colors.background, green: colors.background,
                                                 blue: colors.background + (dark && !selected ? 4 / 255 : 0))
             var ink = TerminalTouchKeyColor(red: colors.ink, green: colors.ink, blue: colors.ink)
@@ -411,7 +411,7 @@ final class TerminalTouchSculptedKeycap: TerminalTouchKeycap {
         CATransaction.setDisableActions(true)
         artwork.image = images.indices.contains(index) ? images[index] : nil
         plate.backgroundColor = artwork.image == nil ? finish.surface.uiColor : .clear
-        let ink = finish.ink.uiColor
+        let ink = legendInk(finish.ink.uiColor, selected: index >= 2, on: finish.surface.uiColor)
         label.textColor = ink
         subtitleLabel.textColor = ink
         icon.tintColor = ink
@@ -488,15 +488,14 @@ final class TerminalTouchSculptedKeyPreview: TerminalTouchKeyPreview {
     override var palette: TerminalTouchKeyboardPalette? { didSet { updateAppearance() } }
 
     init() {
-        // Match showPreview's existing geometry and warm the texture before the
-        // first key press. Subsequent origin-only moves reuse that same texture.
+        // The keyboard's layout sizes this for its keys, which warms the texture
+        // before the first press. Origin-only moves reuse that same texture.
         super.init(frame: CGRect(x: 0, y: 0, width: 52, height: 55))
         isUserInteractionEnabled = false
         isAccessibilityElement = false
         accessibilityElementsHidden = true
         artwork.isUserInteractionEnabled = false
         addSubview(artwork)
-        label.font = .systemFont(ofSize: 32, weight: .regular)
         label.textAlignment = .center
         label.adjustsFontSizeToFitWidth = true
         label.minimumScaleFactor = 0.65

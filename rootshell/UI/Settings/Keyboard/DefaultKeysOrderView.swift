@@ -32,10 +32,10 @@ struct DefaultKeysOrderView: View {
                             sshKeyManager.addToDefaults(id: key.id)
                         } label: {
                             HStack {
-                                NonDefaultKeyRow(key: key)
+                                DefaultKeyRow(key: key, priority: nil)
                                 Spacer()
                                 Image(systemName: "plus.circle.fill")
-                                    .foregroundColor(.green)
+                                    .themedForeground(.green)
                             }
                         }
                         .buttonStyle(.plain)
@@ -54,14 +54,14 @@ struct DefaultKeysOrderView: View {
                     VStack(spacing: 12) {
                         Image(systemName: "key.fill")
                             .font(.system(size: 48))
-                            .foregroundColor(.secondary)
+                            .themedForeground(.secondary)
 
                         Text("No SSH Keys")
                             .font(.headline)
 
                         Text("Import or generate SSH keys in Settings to use as defaults")
                             .font(.subheadline)
-                            .foregroundColor(.secondary)
+                            .themedForeground(.secondary)
                             .multilineTextAlignment(.center)
                     }
                     .frame(maxWidth: .infinity)
@@ -100,7 +100,7 @@ struct DefaultKeysOrderView: View {
     private var defaultKeysFooter: some View {
         if sshKeyManager.defaultKeyIDs.count > 6 {
             Label("SSH servers typically allow only 6 key attempts. Some keys may not be tried.", systemImage: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
+                .themedForeground(.orange)
                 .font(.caption)
         } else {
             Text("Drag to reorder. Keys are tried from top to bottom until one succeeds.")
@@ -114,8 +114,10 @@ struct DefaultKeysOrderView: View {
     }
 
     private func removeFromDefaults(at offsets: IndexSet) {
-        for index in offsets {
-            let keyID = sshKeyManager.defaultKeyIDs[index]
+        // Offsets index the displayed rows, which skip IDs with no saved key.
+        let shown = defaultKeys
+        let keyIDs = offsets.filter { shown.indices.contains($0) }.map { shown[$0].id }
+        for keyID in keyIDs {
             sshKeyManager.removeFromDefaults(id: keyID)
         }
     }
@@ -133,95 +135,14 @@ private struct DefaultKeyRow: View {
             if let priority = priority {
                 Text("\(priority + 1)")
                     .font(.caption.bold())
-                    .foregroundColor(.white)
+                    .themedForeground(.white)
                     .frame(width: 24, height: 24)
+                    .themedSurface(.blue)
                     .background(Color.blue)
                     .clipShape(Circle())
             }
 
-            // Key type badge
-            Text(key.keyType.shortName)
-                .font(.caption.bold())
-                .foregroundStyle(keyTypeColor)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(keyTypeColor.opacity(0.18))
-                .cornerRadius(4)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(key.name)
-                    .font(.body)
-
-                Text(key.formattedFingerprint)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var keyTypeColor: Color {
-        switch key.keyType {
-        case .rsa: return .red
-        case .ed25519: return .blue
-        case .ecdsaP256: return .green
-        case .ecdsaP384: return .orange
-        case .ecdsaP521: return .purple
-        case .yubiKeyPIV: return .yellow
-        case .yubiKeyFIDO2: return .cyan
-        case .appleFIDO2: return .teal
-        case .applePasskey: return .blue
-        case .secureEnclaveP256: return .indigo
-        case .externalAgent: return .mint
-        case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87: return .pink
-        }
-    }
-}
-
-// MARK: - Non-Default Key Row
-
-private struct NonDefaultKeyRow: View {
-    let key: SSHKey
-
-    var body: some View {
-        HStack(spacing: 12) {
-            // Key type badge
-            Text(key.keyType.shortName)
-                .font(.caption.bold())
-                .foregroundStyle(keyTypeColor)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 3)
-                .background(keyTypeColor.opacity(0.18))
-                .cornerRadius(4)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(key.name)
-                    .font(.body)
-
-                Text(key.formattedFingerprint)
-                    .font(.caption)
-                    .foregroundColor(.secondary)
-                    .lineLimit(1)
-            }
-        }
-        .padding(.vertical, 2)
-    }
-
-    private var keyTypeColor: Color {
-        switch key.keyType {
-        case .rsa: return .red
-        case .ed25519: return .blue
-        case .ecdsaP256: return .green
-        case .ecdsaP384: return .orange
-        case .ecdsaP521: return .purple
-        case .yubiKeyPIV: return .yellow
-        case .yubiKeyFIDO2: return .cyan
-        case .appleFIDO2: return .teal
-        case .applePasskey: return .blue
-        case .secureEnclaveP256: return .indigo
-        case .externalAgent: return .mint
-        case .mldsa44Ed25519, .mldsa44, .mldsa65, .mldsa87: return .pink
+            SSHKeyLabel(key: key)
         }
     }
 }

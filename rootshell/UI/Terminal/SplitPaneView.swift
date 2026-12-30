@@ -39,6 +39,12 @@ class SplitPaneView: UIView, Identifiable {
     /// out (but retains its container) so exit re-attaches via normal layout.
     var isDetachedForFullScreen: Bool = false
 
+    /// This pane's gesture began as a pane swipe and stays one until it ends,
+    /// even if the swipe is dropped or its host replaced: the rest of the
+    /// movement must not turn into a tab swipe.
+    fileprivate var drivesPaneSwipe = false
+    fileprivate weak var drivenPaneSwipe: PaneSwipeController?
+
     init(uuid: UUID = UUID(), frame: CGRect = .zero) {
         self.uuid = uuid
         self.presentation = PanePresentationState(paneID: uuid)
@@ -107,6 +113,9 @@ class SplitPaneView: UIView, Identifiable {
     /// Authoritative destination frame for a docked custom keyboard. Its
     /// self-sizing height can change without a system keyboard notification.
     var dockedTouchKeyboardFrameInScreen: CGRect? { nil }
+
+    /// Whether the pane draws scrollback under its toolbar and keyboard.
+    var allowsKeyboardUnderlap: Bool { false }
 
     /// Live interaction state for bottom-edge system-gesture arbitration.
     /// Unlike the reserved height, this must never remain latched after focus
@@ -188,10 +197,42 @@ extension SplitPaneView {
     }
 }
 
+extension Ghostty.TerminalView {
+    /// Window frame of this pane's scroll container; null while the pane
+    /// is detached or hidden, as the others are behind a zoomed pane.
+    var visibleWindowFrame: CGRect {
+        let chain = sequence(first: self as UIView, next: \.superview)
+        guard window != nil, chain.allSatisfy({ !$0.isHidden }),
+              let container = chain.first(where: { $0 is Ghostty.TerminalScrollView }) else { return .null }
+        return container.convert(container.bounds, to: nil)
+    }
+}
+
 extension SplitTree where ViewType == SplitPaneView {
     /// All terminal leaves in layout order, skipping non-terminal panes.
     var terminalLeaves: [Ghostty.TerminalView] {
         compactMap { $0.asTerminal }
+    }
+
+    /// The terminals on screen: not those of minimized local groups.
+    var shownTerminalLeaves: [Ghostty.TerminalView] {
+        shownLeaves.compactMap { $0.asTerminal }
+    }
+
+    /// A zoom only the server that owns the layout can move: one in the
+    /// layout, or a floating pane filling the window.
+    var holdsServerZoom: Bool {
+        (zoomed != nil || floating.contains(where: \.fillsWindow)) && !shownServerTerminals.isEmpty
+    }
+
+    var shownServerTerminals: [Ghostty.TerminalView] {
+        shownTerminalLeaves.filter { $0.isMultiplexerPane || $0.isRexPane || $0.isHerdrCorePane }
+    }
+
+    /// Shows or occludes the tab's panes; minimized panes stay occluded.
+    func setOcclusion(visible: Bool) {
+        let shown = visible ? Set(shownLeaves.map(ObjectIdentifier.init)) : []
+        for pane in self { pane.setOcclusion(shown.contains(ObjectIdentifier(pane))) }
     }
 }
 
@@ -200,18 +241,55 @@ extension SplitTree where ViewType == SplitPaneView {
 /// Shared by every pane type that can drive the interactive app-tab swipe
 /// (terminal scroll-mode pan, trackpad swipe, VNC 3-finger pan). MainView
 /// filters on `notification.object as? SplitPaneView` belonging to its
-/// window, so any pane in the tree may post these.
+/// window, so any pane in the tree may post these. A pane preset takes the
+/// same calls, but its split host tracks it instead of MainView.
 extension SplitPaneView {
 
+    /// The tab or pane preset `binding` drives with the finger. A pane preset
+    /// becomes its tab preset when the tab shows fewer than two panes or Shift
+    /// is held. Read at the start of a swipe; the choice then holds to its end.
+    func interactivePreset(for binding: SwipeGestureBinding) -> SwipeGesturePreset? {
+        guard case .preset(let preset) = binding, binding.drivesAppTabSwipe else { return nil }
+        guard let fallback = preset.tabFallback else { return preset }
+        let staysInTab = !swipesTabsWithShift && (enclosingSplitHost?.swipeablePanes.count ?? 0) > 1
+        return staysInTab ? preset : fallback
+    }
+
+    /// Shift on a hardware keyboard turns a pane swipe into a tab swipe.
+    var swipesTabsWithShift: Bool {
+        KeyboardTracker.previewModifierFlags.contains(.shift)
+    }
+
+    /// The half where `pan` started, matching the terminal's area-specific swipes.
+    func swipeStartArea(of pan: UIPanGestureRecognizer) -> TerminalSwipeArea {
+        pan.location(in: self).y - pan.translation(in: self).y < bounds.midY ? .top : .bottom
+    }
+
     /// Ask the owning MainView to begin an app-tab swipe. Returns whether it
-    /// accepted (a target tab exists and no swipe is settling).
-    func requestAppTabSwipeBegin(direction: SwipeDirection, velocityX: CGFloat) -> Bool {
+    /// accepted (a target tab exists and no swipe is settling). A nil `preset`
+    /// means the shared binding for `direction`. A pane preset starts a pane
+    /// swipe in this pane's split host.
+    func requestAppTabSwipeBegin(
+        direction: SwipeDirection,
+        velocityX: CGFloat,
+        preset: SwipeGesturePreset? = nil
+    ) -> Bool {
+        drivesPaneSwipe = false
+        drivenPaneSwipe = nil
+        if let preset, preset.isPaneCycle {
+            guard let swipe = enclosingSplitHost?.paneSwipe,
+                  swipe.begin(forward: preset == .nextPane, direction: direction, from: self) else { return false }
+            drivesPaneSwipe = true
+            drivenPaneSwipe = swipe
+            return true
+        }
         var accepted = false
         postAppTabSwipeNotification(
             .appTabSwipeBegan,
             direction: direction,
             translationX: 0,
             velocityX: velocityX,
+            preset: preset,
             accept: { if $0 { accepted = true } }
         )
         return accepted
@@ -222,14 +300,30 @@ extension SplitPaneView {
         direction: SwipeDirection,
         translationX: CGFloat,
         velocityX: CGFloat,
+        preset: SwipeGesturePreset? = nil,
         accept: ((Bool) -> Void)? = nil
     ) {
+        if drivesPaneSwipe {
+            let ended = name == .appTabSwipeEnded
+            if let swipe = drivenPaneSwipe, swipe.isTracking(self) {
+                if ended {
+                    swipe.end(translationX: translationX, velocityX: velocityX)
+                } else {
+                    swipe.update(translationX: translationX)
+                }
+            }
+            if ended { drivesPaneSwipe = false }
+            return
+        }
         var userInfo: [String: Any] = [
             "direction": direction,
             "translationX": translationX,
             "velocityX": velocityX,
             "width": max(bounds.width, 1),
         ]
+        if let preset {
+            userInfo["preset"] = preset
+        }
         if let accept {
             userInfo["accept"] = accept
         }
@@ -241,9 +335,10 @@ extension SplitPaneView {
     }
 
     /// Clamp a raw pan translation to the committed direction (a swipe can't
-    /// overshoot past its origin or beyond one pane width).
+    /// overshoot past its origin or beyond one pane width). A pane swipe's
+    /// travel doesn't depend on how narrow the pane under the finger is.
     func normalizedAppTabSwipeTranslation(_ translationX: CGFloat, direction: SwipeDirection) -> CGFloat {
-        let width = max(bounds.width, 1)
+        let width = drivesPaneSwipe ? .greatestFiniteMagnitude : max(bounds.width, 1)
         switch direction {
         case .left:
             return min(0, max(-width, translationX))

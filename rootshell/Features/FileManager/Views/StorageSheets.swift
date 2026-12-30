@@ -82,12 +82,12 @@ struct StorageObjectInfoSheet: View {
                     headerSection
                     metadataSection
                 } else if let loadError {
-                    Section { Text(loadError).foregroundStyle(.red).themedRow() }
+                    Section { Text(loadError).themedForeground(.red).themedRow() }
                 } else {
                     Section { ProgressView().frame(maxWidth: .infinity).themedRow() }
                 }
                 if let saveError {
-                    Section { Text(saveError).foregroundStyle(.red).themedRow() }
+                    Section { Text(saveError).themedForeground(.red).themedRow() }
                 }
             }
             .themedList()
@@ -95,7 +95,7 @@ struct StorageObjectInfoSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Close", comment: "Close button"), action: onDismiss)
+                    PanelBarButton.close(title: String(localized: "Close", comment: "Close button"), action: onDismiss)
                         .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .confirmationAction) {
@@ -188,7 +188,7 @@ struct StorageObjectInfoSheet: View {
             if !isValid {
                 Text("Names use letters, numbers, “-”, “_” and “.”; values and headers use plain ASCII.",
                      comment: "Storage object info: invalid metadata")
-                    .foregroundStyle(.red)
+                    .themedForeground(.red)
             } else {
                 Text("Stored as x-amz-meta- headers. Names are lowercased.", comment: "Storage object info: metadata explanation")
             }
@@ -298,7 +298,7 @@ struct StorageShareLinkSheet: View {
                             .lineLimit(6)
                             .themedRow()
                     } else if let error {
-                        Text(error).foregroundStyle(.red).themedRow()
+                        Text(error).themedForeground(.red).themedRow()
                     } else {
                         ProgressView().frame(maxWidth: .infinity).themedRow()
                     }
@@ -329,7 +329,7 @@ struct StorageShareLinkSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button(String(localized: "Done", comment: "Done button"), action: onDismiss)
+                    PanelBarButton.confirm(title: String(localized: "Done", comment: "Done button"), action: onDismiss)
                         .keyboardShortcut(.cancelAction)
                 }
             }
@@ -390,7 +390,7 @@ struct StorageIncompleteUploadsSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(String(localized: "Close", comment: "Close button"), action: onDismiss)
+                    PanelBarButton.close(title: String(localized: "Close", comment: "Close button"), action: onDismiss)
                         .keyboardShortcut(.cancelAction)
                 }
                 ToolbarItem(placement: .destructiveAction) {
@@ -418,7 +418,7 @@ struct StorageIncompleteUploadsSheet: View {
     private var list: some View {
         List {
             if let error {
-                Text(error).foregroundStyle(.red).themedRow()
+                Text(error).themedForeground(.red).themedRow()
             }
             if let uploads {
                 Section {
@@ -429,7 +429,7 @@ struct StorageIncompleteUploadsSheet: View {
                                 if let initiated = upload.initiated {
                                     Text(String(localized: "Started \(initiated.formatted(.relative(presentation: .named)))",
                                                 comment: "Storage incomplete upload start; argument is a relative date"))
-                                        .font(.caption).foregroundStyle(.secondary)
+                                        .font(.caption).themedDetail()
                                 }
                             }
                             Spacer()

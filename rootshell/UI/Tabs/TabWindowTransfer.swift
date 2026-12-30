@@ -70,6 +70,14 @@ enum TerminalWindowRegistry {
         models[windowId]?.model
     }
 
+    static func allTabsModels() -> [TabsModel] {
+        models.values.compactMap(\.model)
+    }
+
+    #if DEBUG
+    static var registeredWindowIDs: [String] { Array(models.keys) }
+    #endif
+
     static func sceneSessionId(for windowId: String) -> String? {
         models[windowId]?.sceneSessionId
     }
@@ -168,7 +176,11 @@ final class TabTransferCoordinator {
     }
 
     func isActiveDrag(sourceWindowId: String, tabID: UUID) -> Bool {
-        activeDragPayload == DragPayload(sourceWindowId: sourceWindowId, tabID: tabID)
+        #if targetEnvironment(macCatalyst)
+        let titlebar = TabDragState.shared
+        if titlebar.isDragging(windowId: sourceWindowId), titlebar.draggedTabID == tabID { return true }
+        #endif
+        return activeDragPayload == DragPayload(sourceWindowId: sourceWindowId, tabID: tabID)
     }
 
     func canAcceptActiveDrag(in destinationWindowId: String) -> Bool {
@@ -347,10 +359,12 @@ final class TabTransferCoordinator {
             TerminalWindowRegistry.refreshSelectionAfterMutation(in: sourceWindowId, allowFocus: true)
         }
 
-        // 2. Retarget every moved tab (placeholders: near no-op) + rebind callbacks.
+        // 2. Retarget every moved tab (placeholders: near no-op) + rebind
+        // callbacks; queued trust prompts follow their panes.
         for tab in movable {
             tab.retargetWindow(to: destinationWindowId, isWindowFocused: isDestinationWindowFocused)
             TerminalWindowRegistry.rebindCallbacks(for: tab, in: destinationWindowId)
+            MainAlertController.movePrompts(for: tab, from: sourceWindowId, to: destinationWindowId)
         }
 
         // 3. Insert contiguously, preserving order.
@@ -449,6 +463,7 @@ final class TabTransferCoordinator {
 
         tab.retargetWindow(to: destinationWindowId, isWindowFocused: isDestinationWindowFocused)
         TerminalWindowRegistry.rebindCallbacks(for: tab, in: destinationWindowId)
+        MainAlertController.movePrompts(for: tab, from: payload.sourceWindowId, to: destinationWindowId)
 
         let destinationIndex: Int
         if let requestedIndex {
@@ -514,7 +529,7 @@ final class TabTransferCoordinator {
         UIApplication.shared.requestSceneSessionDestruction(scene.session, options: options)
     }
 
-    private func notifyDragStateChanged() {
+    func notifyDragStateChanged() {
         NotificationCenter.default.post(name: .tabTransferDragStateChanged, object: nil)
     }
 
@@ -535,6 +550,12 @@ final class TabTransferCoordinator {
             // projected tabs. Detach first.
             && !tab.isHerdrWindow
             && !tab.isHerdrGateway
+            && !tab.isHerdrCoreWindow
+            && !tab.isHerdrCoreGateway
+            && !tab.isRexWindow
+            && !tab.isRexGateway
+            // The shell carrying a Rex connection, likewise.
+            && tab.rexGatewayUUID == nil
     }
 
     /// A tmux family member that may move under the relaxed (hidden /

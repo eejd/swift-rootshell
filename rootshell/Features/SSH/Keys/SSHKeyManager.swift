@@ -9,6 +9,7 @@ import Crypto      // Must import for Insecure namespace
 import Citadel     // Import AFTER Crypto so extensions take precedence
 import os.log
 import SwiftUI
+import enum YubiKit.FormFactor
 
 /// Union type to hold either a standard NIOSSHPrivateKey, custom RSA key, or hardware key reference.
 ///
@@ -25,12 +26,11 @@ enum SSHPrivateKeyVariant: @unchecked Sendable {
     case rsa(Insecure.RSA.PrivateKey)
     case yubiKey(YubiKeyReference)
     case appleFIDO2(AppleFIDO2Reference)
-    /// Secure Enclave P-256 key, reconstructed from its device-bound
-    /// `dataRepresentation` and wrapped in NIOSSH's native
-    /// `secureEnclaveP256Key` backing. Signing routes through CryptoKit's
-    /// `SecureEnclave.P256.Signing.PrivateKey`, so the key never leaves the
-    /// enclave. All-platform (the Secure Enclave exists on visionOS too).
-    case secureEnclaveP256(NIOSSHPrivateKey)
+    /// Secure Enclave key (P-256 or P-384), reconstructed from its
+    /// device-bound `dataRepresentation`. Signing happens inside the
+    /// enclave, so the key never leaves it. All-platform (the Secure
+    /// Enclave exists on visionOS too).
+    case secureEnclave(NIOSSHPrivateKey)
     #if targetEnvironment(macCatalyst) && STANDALONE
     /// Key served by an external OpenSSH agent (1Password, Secretive,
     /// ssh-agent). Signing round-trips over the agent's unix socket.
@@ -305,7 +305,7 @@ class SSHKeyManager: ObservableObject {
 
     // MARK: - Secure Enclave Key Generation
 
-    /// Generates a P-256 signing key inside the Secure Enclave. The private
+    /// Generates a signing key inside the Secure Enclave. The private
     /// key is created in, and never leaves, the enclave: no software (this
     /// app included) can read it. Only the device-bound, opaque
     /// `dataRepresentation` reference is stored in the Keychain, so these
@@ -314,6 +314,8 @@ class SSHKeyManager: ObservableObject {
     ///
     /// - Parameters:
     ///   - name: User-facing key name.
+    ///   - kind: P-256, or P-384 or the ML-DSA-87 + P-384 composite where the
+    ///     device's enclave accepts them.
     ///   - authRequirement: `.none` signs silently while the device is
     ///     unlocked; `.perSession` / `.perUse` require Face ID / Touch ID
     ///     (or passcode) per the enclave key's own access control.
@@ -321,9 +323,10 @@ class SSHKeyManager: ObservableObject {
     ///   enclave).
     func createSecureEnclaveKey(
         name: String,
+        kind: SecureEnclaveKeyKind = .p256,
         authRequirement: KeyAuthRequirement = .perSession
     ) throws -> SSHKey {
-        guard SecureEnclave.isAvailable else {
+        guard SecureEnclave.isAvailable, kind.isAvailable else {
             throw SecureEnclaveError.unavailable
         }
 
@@ -332,36 +335,58 @@ class SSHKeyManager: ObservableObject {
             throw ImportError.invalidName
         }
 
-        Self.logger.info("Generating Secure Enclave P-256 key '\(trimmedName)' (auth=\(authRequirement.rawValue))")
+        let keyType = kind.keyType
+        Self.logger.info("Generating \(keyType.rawValue) key '\(trimmedName)' (auth=\(authRequirement.rawValue))")
 
         // Build the enclave key's access control. The biometric/passcode
         // gate (when requested) is enforced here, at the key, rather than on
         // the Keychain item that stores its reference.
         let access = try Self.secureEnclaveAccessControl(for: authRequirement)
 
-        let seKey: SecureEnclave.P256.Signing.PrivateKey
+        let x963: Data
+        let dataRep: Data
+        let nioKey: NIOSSHPrivateKey
+        // Fingerprint over the raw x963 public point, or the composite public
+        // key, matching the conventions in SSHKeyParser / SSHKeyGenerator so
+        // dedup is consistent with imported / generated software keys.
+        let fingerprintMaterial: Data
         do {
-            seKey = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
+            switch kind {
+            case .p256:
+                let seKey = try SecureEnclave.P256.Signing.PrivateKey(accessControl: access)
+                x963 = Data(seKey.publicKey.x963Representation)
+                dataRep = seKey.dataRepresentation
+                nioKey = NIOSSHPrivateKey(secureEnclaveP256Key: seKey)
+                fingerprintMaterial = x963
+            case .p384:
+                let seKey = try SecureEnclaveP384Key(accessControl: access)
+                x963 = Data(seKey.publicKey.x963Representation)
+                dataRep = seKey.dataRepresentation
+                nioKey = NIOSSHPrivateKey(custom: SecureEnclaveP384PrivateKey(key: seKey))
+                fingerprintMaterial = x963
+            case .mldsa87P384:
+                guard #available(iOS 26, macOS 26, macCatalyst 26, visionOS 26, *) else {
+                    throw SecureEnclaveError.unavailable
+                }
+                let seKey = try SecureEnclaveMLDSA87P384Key(accessControl: access)
+                x963 = seKey.publicKey.p384X963
+                dataRep = seKey.dataRepresentation
+                nioKey = seKey.nioSSHPrivateKey
+                fingerprintMaterial = seKey.publicKey.rawRepresentation
+            }
         } catch {
             Self.logger.error("Secure Enclave key creation failed: \(error.localizedDescription)")
             throw SecureEnclaveError.creationFailed(error)
         }
 
-        // Fingerprint over the raw x963 public point, matching the ECDSA
-        // P-256 convention in SSHKeyParser / SSHKeyGenerator so dedup is
-        // consistent with imported / generated software P-256 keys.
-        let x963 = Data(seKey.publicKey.x963Representation)
-        let fingerprint = Self.sha256Hex(x963)
+        let fingerprint = Self.sha256Hex(fingerprintMaterial)
         if savedKeys.contains(where: { $0.fingerprint == fingerprint }) {
             throw ImportError.duplicateKey
         }
 
-        let dataRep = seKey.dataRepresentation
-        let nioKey = NIOSSHPrivateKey(secureEnclaveP256Key: seKey)
-
         var sshKey = SSHKey(
             name: trimmedName,
-            keyType: .secureEnclaveP256,
+            keyType: keyType,
             fingerprint: fingerprint,
             hasPassphrase: false,
             storageLevel: .deviceOnly,
@@ -374,7 +399,7 @@ class SSHKeyManager: ObservableObject {
         // nil on purpose: the enclave can't expose the scalar GPG's PKSIGN
         // needs, so SE keys must never be advertised as GPG identities.
         let signer = SSHAgentSigner(keyManager: self)
-        let blobBuffer = signer.generatePublicKeyBlob(from: .secureEnclaveP256(nioKey), keyType: .secureEnclaveP256)
+        let blobBuffer = signer.generatePublicKeyBlob(from: .secureEnclave(nioKey), keyType: keyType)
         sshKey.publicKeyBlob = blobBuffer.getData(at: blobBuffer.readerIndex, length: blobBuffer.readableBytes)
 
         // Store the opaque dataRepresentation (device-bound, useless
@@ -465,6 +490,17 @@ class SSHKeyManager: ObservableObject {
             throw DeleteError.keyNotFound
         }
 
+        // Certificate identity secrets go first: a refresh token or remembered
+        // provisioner password must not outlive the key that owns it, and the
+        // key must still be listed so the user can retry a failed delete.
+        do {
+            for service in KeychainManager.IdentitySecretsService.allCases {
+                try keychainManager.deleteIdentitySecrets(forKey: id.uuidString, service: service)
+            }
+        } catch {
+            throw DeleteError.keychainError(error)
+        }
+
         // Remove from Keychain (private key + metadata + passphrase). For a
         // Secure Enclave key the "private key" item is the opaque
         // dataRepresentation; removing it makes the enclave key permanently
@@ -479,10 +515,6 @@ class SSHKeyManager: ObservableObject {
 
         // Drop any cached Secure Enclave auth context for this key.
         SSHKeyAuthManager.shared.clearSecureEnclaveContext(for: id)
-
-        // Drop OpenPubkey secrets (refresh token + PK token) if this was an
-        // opkssh identity key.
-        keychainManager.deleteOpenPubkeySecrets(forKey: id.uuidString)
 
         // Remove from saved keys
         savedKeys.remove(at: index)
@@ -581,7 +613,7 @@ class SSHKeyManager: ObservableObject {
         if savedKey.yubiKeyInfo != nil ||
            savedKey.appleFIDO2Info != nil ||
            savedKey.secureEnclaveInfo != nil ||
-           savedKey.externalAgentInfo != nil {
+           savedKey.externalAgentInfo != nil || savedKey.nativeFIDO2Info != nil {
             return try resolvedHardwareVariant(id: id)
         }
 
@@ -610,6 +642,13 @@ class SSHKeyManager: ObservableObject {
         return try Self.materializeParsedKey(parsedKey)
     }
 
+    /// Includes software keys protected by app-level authentication even
+    /// when their synchronized Keychain material carries no access control.
+    func mayRequireInteraction(_ key: SSHKey) -> Bool {
+        key.authRequirement != .none || key.isHardwareKey || key.isExternalAgentKey
+            || key.nativeFIDO2Info != nil || key.hasManagedCertificate || keysNeedingUnlock.contains(key.id)
+    }
+
     /// Async variant of ``loadPrivateKey(id:)`` that enforces the key's
     /// authentication requirement, then runs the CPU-bound parsing
     /// (OpenSSH bcrypt KDF + AES-CTR for encrypted keys, ASN.1 walks for
@@ -621,8 +660,16 @@ class SSHKeyManager: ObservableObject {
     /// especially `SSHConnectionHelper.buildAuthMethod`, which is the
     /// hot path for every new SSH connection.
     func loadPrivateKey(id: UUID) async throws -> SSHPrivateKeyVariant {
+        try await loadPrivateKey(id: id, batchMode: false)
+    }
+
+    func loadPrivateKey(id: UUID, batchMode: Bool) async throws -> SSHPrivateKeyVariant {
         guard let savedKey = savedKeys.first(where: { $0.id == id }) else {
             throw LoadError.keyNotFound
+        }
+
+        if batchMode && mayRequireInteraction(savedKey) {
+            throw SSHError.invalidConfiguration("Identity requires interaction in batch mode")
         }
 
         // All async consumers are use sites (SSH connections, signing, agents),
@@ -644,7 +691,7 @@ class SSHKeyManager: ObservableObject {
         // until the registry changes) so the sync resolver below is exact.
         await ExternalSSHAgentRegistry.shared.verifyAgent(forKeyID: id)
         #endif
-        guard let prep = try preparePrivateKeyLoad(id: id) else {
+        guard let prep = try preparePrivateKeyLoad(id: id, batchMode: batchMode) else {
             return try resolvedHardwareVariant(id: id)
         }
         let keyString = prep.keyString
@@ -664,7 +711,7 @@ class SSHKeyManager: ObservableObject {
 
     /// Shared prep: metadata lookup + Keychain reads. Returns
     /// `nil` when the key is a hardware reference (no parse needed).
-    private func preparePrivateKeyLoad(id: UUID) throws -> (keyString: String, passphrase: String?)? {
+    private func preparePrivateKeyLoad(id: UUID, batchMode: Bool = false) throws -> (keyString: String, passphrase: String?)? {
         Self.logger.info("Loading private key with ID: \(id.uuidString)")
 
         guard let savedKey = savedKeys.first(where: { $0.id == id }) else {
@@ -688,16 +735,24 @@ class SSHKeyManager: ObservableObject {
         }
         // External-agent keys have no keychain material at all; the agent
         // holds the secret and the variant is a socket reference.
-        if savedKey.externalAgentInfo != nil {
+        if savedKey.externalAgentInfo != nil || savedKey.nativeFIDO2Info != nil {
             return nil
         }
 
-        let keyData = try keychainManager.loadPrivateKey(identifier: id.uuidString)
+        let keyData: Data
+        if batchMode {
+            guard case .readable(let data) = keychainManager.readSSHPrivateKeyInBackground(keyID: id) else {
+                throw SSHError.invalidConfiguration("Cannot read identity in batch mode")
+            }
+            keyData = data
+        } else {
+            keyData = try keychainManager.loadPrivateKey(identifier: id.uuidString)
+        }
         Self.logger.info("Loaded \(keyData.count) bytes from keychain")
         guard let keyString = String(data: keyData, encoding: .utf8) else {
             throw LoadError.dataConversionFailed
         }
-        let passphrase = keychainManager.loadPassphrase(forKey: id.uuidString)
+        let passphrase = keychainManager.loadPassphrase(forKey: id.uuidString, batchMode: batchMode)
         return (keyString, passphrase)
     }
 
@@ -718,25 +773,25 @@ class SSHKeyManager: ObservableObject {
                 serialNumber: yubiKeyInfo.serialNumber,
                 pivSlot: yubiKeyInfo.pivSlot,
                 publicKeyBlob: publicKeyBlob,
-                algorithm: yubiKeyInfo.algorithm
+                algorithm: yubiKeyInfo.algorithm,
+                pinPolicy: yubiKeyInfo.pinPolicy
             ))
         }
-        if let fido2Info = savedKey.appleFIDO2Info {
-            Self.logger.info("Loading Apple FIDO2 reference (no keychain data)")
-            guard let publicKeyBlob = savedKey.publicKeyBlob else {
-                throw LoadError.invalidKeyData
-            }
-            return .appleFIDO2(AppleFIDO2Reference(
-                keyID: savedKey.id,
-                credentialID: fido2Info.credentialID,
-                publicKeyBlob: publicKeyBlob,
-                userName: fido2Info.userName,
-                backing: fido2Info.backing
-            ))
+        if savedKey.appleFIDO2Info != nil {
+            return .appleFIDO2(try loadAppleFIDO2Reference(id: id))
         }
         if savedKey.secureEnclaveInfo != nil {
             Self.logger.info("Loading Secure Enclave reference (no PEM, opaque dataRepresentation)")
             return try secureEnclaveVariant(for: savedKey)
+        }
+        if savedKey.nativeFIDO2Info != nil {
+            #if os(iOS) && (!targetEnvironment(macCatalyst) || STANDALONE)
+            let provider = try nativeSecurityKey(for: savedKey)
+            return .nioSSH(NIOSSHPrivateKey(custom: try makeExternalAgentPrivateKey(
+                publicKeyBlob: provider.publicKey, algorithm: provider.algorithm.rawValue, signer: provider)))
+            #else
+            throw LoadError.nativeSecurityKeyUnavailable
+            #endif
         }
         if savedKey.externalAgentInfo != nil {
             #if targetEnvironment(macCatalyst) && STANDALONE
@@ -776,15 +831,44 @@ class SSHKeyManager: ObservableObject {
         let context = authManager.cachedSecureEnclaveContext(for: savedKey.id)
             ?? authManager.makeSecureEnclaveContext(for: savedKey, reason: reason)
         do {
-            let seKey = try SecureEnclave.P256.Signing.PrivateKey(
+            return try .secureEnclave(Self.secureEnclaveNIOKey(
+                keyType: savedKey.keyType,
                 dataRepresentation: dataRep,
                 authenticationContext: context
-            )
-            return .secureEnclaveP256(NIOSSHPrivateKey(secureEnclaveP256Key: seKey))
+            ))
         } catch {
             Self.logger.error("Failed to reconstruct Secure Enclave key: \(error.localizedDescription)")
             throw LoadError.invalidKeyData
         }
+    }
+
+    /// Rebuilds an enclave key from its stored reference, as the key's kind.
+    nonisolated private static func secureEnclaveNIOKey(
+        keyType: SSHKey.KeyType,
+        dataRepresentation: Data,
+        authenticationContext: LAContext?
+    ) throws -> NIOSSHPrivateKey {
+        if keyType == .secureEnclaveMLDSA87P384 {
+            guard #available(iOS 26, macOS 26, macCatalyst 26, visionOS 26, *) else {
+                throw SecureEnclaveError.unavailable
+            }
+            return try SecureEnclaveMLDSA87P384Key(
+                dataRepresentation: dataRepresentation,
+                authenticationContext: authenticationContext
+            ).nioSSHPrivateKey
+        }
+        if keyType == .secureEnclaveP384 {
+            let key = try SecureEnclaveP384Key(
+                dataRepresentation: dataRepresentation,
+                authenticationContext: authenticationContext
+            )
+            return NIOSSHPrivateKey(custom: SecureEnclaveP384PrivateKey(key: key))
+        }
+        let key = try SecureEnclave.P256.Signing.PrivateKey(
+            dataRepresentation: dataRepresentation,
+            authenticationContext: authenticationContext
+        )
+        return NIOSSHPrivateKey(secureEnclaveP256Key: key)
     }
 
     /// Authenticate a Secure Enclave key at LOAD time (off the SSH event
@@ -811,7 +895,15 @@ class SSHKeyManager: ObservableObject {
                     throw LoadError.invalidKeyData
                 }
                 let access = try Self.secureEnclaveAccessControl(for: savedKey.authRequirement)
-                try await Self.evaluateAccessControl(access, on: fresh, reason: reason)
+                // This context belongs only to the in-flight unlock. Invalidate
+                // it on disconnect without affecting cached or shared contexts.
+                try await withTaskCancellationHandler {
+                    try Task.checkCancellation()
+                    try await Self.evaluateAccessControl(access, on: fresh, reason: reason)
+                } onCancel: {
+                    fresh.invalidate()
+                }
+                try Task.checkCancellation()
                 // Record the session only now that auth has succeeded.
                 if savedKey.authRequirement == .perSession {
                     authManager.recordAuthentication(for: savedKey.id)
@@ -822,11 +914,11 @@ class SSHKeyManager: ObservableObject {
         }
 
         do {
-            let seKey = try SecureEnclave.P256.Signing.PrivateKey(
+            return try .secureEnclave(Self.secureEnclaveNIOKey(
+                keyType: savedKey.keyType,
                 dataRepresentation: dataRep,
                 authenticationContext: context
-            )
-            return .secureEnclaveP256(NIOSSHPrivateKey(secureEnclaveP256Key: seKey))
+            ))
         } catch {
             Self.logger.error("Failed to reconstruct Secure Enclave key: \(error.localizedDescription)")
             throw LoadError.invalidKeyData
@@ -1027,12 +1119,12 @@ class SSHKeyManager: ObservableObject {
     /// real foreground resume will pick up the latest Keychain state.
     func refreshKeysAsync(shouldApply: (@MainActor () -> Bool)? = nil) async {
         let oldKeys = savedKeys
-        let oldKeysByID = Dictionary(uniqueKeysWithValues: oldKeys.map { ($0.id, $0) })
+        let oldKeysByID = Dictionary(firstWins: oldKeys.map { ($0.id, $0) })
 
         let (loaded, discovered) = await Task.detached(priority: .utility) {
             () -> (loaded: [SSHKey], discovered: [SSHKey]) in
             let loaded = Self.loadKeysFromKeychain()
-            let existingIDs = Set(loaded.map { $0.id.uuidString })
+            let existingIDs = Set(loaded.map(\.id))
             let discovered = Self.discoverSyncedKeysFromKeychain(existingIDs: existingIDs)
             return (loaded, discovered)
         }.value
@@ -1089,7 +1181,8 @@ class SSHKeyManager: ObservableObject {
                    oldKey.authRequirement != newKey.authRequirement ||
                    oldKey.securityModifiedDate != newKey.securityModifiedDate ||
                    oldKey.userCertificate != newKey.userCertificate ||
-                   oldKey.openPubkeyInfo != newKey.openPubkeyInfo {
+                   oldKey.openPubkeyInfo != newKey.openPubkeyInfo ||
+                   oldKey.stepCAInfo != newKey.stepCAInfo {
                     hasChanges = true
                     let keyName = newKey.name
                     Self.logger.info("Key metadata changed: \(keyName)")
@@ -1178,6 +1271,59 @@ class SSHKeyManager: ObservableObject {
         savedKeys[index].openPubkeyInfo = info
         saveKeys()
         keysDidChange.send()
+    }
+
+    /// Sets (or clears) the step-ca identity metadata on a key.
+    func setStepCAInfo(keyID: UUID, info: StepCAInfo?) {
+        guard let index = savedKeys.firstIndex(where: { $0.id == keyID }) else {
+            return
+        }
+        savedKeys[index].stepCAInfo = info
+        saveKeys()
+        keysDidChange.send()
+    }
+
+    // MARK: - YubiKey Usage Policies
+
+    /// Record the policies a YubiKey slot holds on every saved reference to that
+    /// slot. A rewrite of the slot otherwise leaves older references stale. Nil
+    /// leaves that policy as recorded.
+    func updateYubiKeyPolicies(
+        serial: UInt32,
+        slot: PIVSlot,
+        pinPolicy: YubiKeyPINPolicy?,
+        touchPolicy: YubiKeyTouchPolicy?
+    ) {
+        updateYubiKeyInfo(serial: serial, slot: slot) { info in
+            if let pinPolicy { info.pinPolicy = pinPolicy }
+            if let touchPolicy { info.touchPolicy = touchPolicy }
+        }
+    }
+
+    func clearYubiKeyPINPolicy(serial: UInt32, slot: PIVSlot) {
+        updateYubiKeyInfo(serial: serial, slot: slot) { $0.pinPolicy = nil }
+    }
+
+    /// Record what kind of YubiKey this is on every key that lives on it.
+    func updateYubiKeyFormFactor(serial: UInt32, formFactor: FormFactor) {
+        guard formFactor != .unknown else { return }
+        updateYubiKeyInfo(serial: serial) { $0.formFactorCode = formFactor.rawValue }
+    }
+
+    /// Runs while a YubiKey connects, so only the keys that changed are written.
+    private func updateYubiKeyInfo(serial: UInt32, slot: PIVSlot? = nil, change: (inout YubiKeyInfo) -> Void) {
+        var changed = false
+        for index in savedKeys.indices {
+            guard let old = savedKeys[index].yubiKeyInfo, old.serialNumber == serial,
+                  slot == nil || old.pivSlot == slot else { continue }
+            var info = old
+            change(&info)
+            guard info != old else { continue }
+            savedKeys[index].yubiKeyInfo = info
+            saveMetadata(of: savedKeys[index])
+            changed = true
+        }
+        if changed { keysDidChange.send() }
     }
 
     // MARK: - User Certificates
@@ -1301,9 +1447,11 @@ class SSHKeyManager: ObservableObject {
     ///                                (used when importing a software key to YubiKey, keeping both)
     /// - Throws: Error if save fails
     func saveYubiKeyReference(_ sshKey: SSHKey, allowDuplicateFingerprint: Bool = false) throws {
-        guard sshKey.yubiKeyInfo != nil else {
+        guard let serial = sshKey.yubiKeyInfo?.serialNumber else {
             throw ImportError.invalidName
         }
+        var sshKey = sshKey
+        sshKey.yubiKeyInfo?.formFactorCode = YubiKeyConnectionManager.shared.formFactor(ofSerial: serial).rawValue
 
         Self.logger.info("Saving YubiKey reference for '\(sshKey.name)'")
 
@@ -1328,6 +1476,16 @@ class SSHKeyManager: ObservableObject {
         savedKeys.append(sshKey)
         keysDidChange.send()
 
+        // The slot was just written or read: older references to it take its policies.
+        if let info = sshKey.yubiKeyInfo, let slot = info.pivSlot {
+            updateYubiKeyPolicies(
+                serial: info.serialNumber,
+                slot: slot,
+                pinPolicy: info.pinPolicy,
+                touchPolicy: info.touchPolicy
+            )
+        }
+
         Self.logger.info("YubiKey reference saved: \(sshKey.name)")
     }
 
@@ -1337,11 +1495,27 @@ class SSHKeyManager: ObservableObject {
     /// agent socket only exists on this Mac, so syncing the key elsewhere
     /// would produce an unusable entry.
     func saveExternalAgentReference(_ sshKey: SSHKey) throws {
-        guard sshKey.externalAgentInfo != nil, sshKey.publicKeyBlob != nil else {
+        try saveLocalReference(sshKey)
+    }
+    #endif
+
+    #if os(iOS) && (!targetEnvironment(macCatalyst) || STANDALONE)
+    func nativeSecurityKey(for key: SSHKey) throws -> NativeSecurityKey {
+        guard NativeSecurityKey.isAvailable else { throw LoadError.nativeSecurityKeyUnavailable }
+        guard key.keyType == .nativeFIDO2, key.storageLevel == .deviceOnly,
+              let info = key.nativeFIDO2Info, let blob = key.publicKeyBlob else { throw LoadError.invalidKeyData }
+        return try NativeSecurityKey(publicKey: blob, info: info)
+    }
+    #endif
+
+    func saveLocalReference(_ sshKey: SSHKey) throws {
+        let isAgent = sshKey.keyType == .externalAgent && sshKey.externalAgentInfo != nil && sshKey.nativeFIDO2Info == nil
+        let isResident = sshKey.keyType == .nativeFIDO2 && sshKey.nativeFIDO2Info != nil && sshKey.externalAgentInfo == nil
+        guard isAgent || isResident, sshKey.publicKeyBlob != nil else {
             throw ImportError.invalidName
         }
 
-        Self.logger.info("Saving external-agent reference for '\(sshKey.name)'")
+        Self.logger.info("Saving device-local key reference for '\(sshKey.name)'")
 
         if savedKeys.contains(where: {
             $0.fingerprint == sshKey.fingerprint ||
@@ -1367,9 +1541,8 @@ class SSHKeyManager: ObservableObject {
         savedKeys.append(key)
         keysDidChange.send()
 
-        Self.logger.info("External-agent reference saved: \(key.name)")
+        Self.logger.info("Local key reference saved: \(key.name)")
     }
-    #endif
 
     // MARK: - Apple FIDO2 Support
 
@@ -1421,6 +1594,22 @@ class SSHKeyManager: ObservableObject {
         Self.logger.info("Apple FIDO2 reference saved: \(sshKey.name)")
     }
 
+    /// Reference-only keys have no private Keychain read to enforce the local
+    /// authentication policy. Check it at each signature, including agent use.
+    func authorizeSecurityKeySignature(_ reference: AppleFIDO2Reference) async throws {
+        guard let key = findKey(id: reference.keyID),
+              try loadAppleFIDO2Reference(id: key.id) == reference else { throw LoadError.invalidKeyData }
+        let manager = SSHKeyAuthManager.shared
+        guard !key.isPasskey, manager.needsAuthentication(for: key) else { return }
+
+        let reason = String(localized: "Authenticate to use ‘\(key.name)’")
+        let context = manager.createContext(for: key, reason: reason)
+        try await Self.evaluateDeviceOwnerAuthentication(on: context, reason: reason)
+        try Task.checkCancellation()
+        guard try loadAppleFIDO2Reference(id: key.id) == reference else { throw LoadError.invalidKeyData }
+        if key.authRequirement == .perSession { manager.recordAuthentication(for: key.id) }
+    }
+
     /// Loads an Apple FIDO2 reference for signing
     /// - Parameter id: The key ID to load
     /// - Returns: AppleFIDO2Reference for use with AppleFIDO2Signer
@@ -1430,11 +1619,12 @@ class SSHKeyManager: ObservableObject {
             throw LoadError.keyNotFound
         }
 
-        guard let fido2Info = savedKey.appleFIDO2Info else {
-            throw LoadError.invalidKeyData
-        }
-
-        guard let publicKeyBlob = savedKey.publicKeyBlob else {
+        guard let fido2Info = savedKey.appleFIDO2Info,
+              savedKey.keyType == (fido2Info.backing.isPasskey ? .applePasskey : .appleFIDO2),
+              fido2Info.rpID == AppleFIDO2CredentialInfo.sshRpID,
+              !fido2Info.credentialID.isEmpty,
+              let publicKeyBlob = savedKey.publicKeyBlob,
+              publicKeyBlob == fido2Info.publicKeySSH else {
             throw LoadError.invalidKeyData
         }
 
@@ -1443,7 +1633,9 @@ class SSHKeyManager: ObservableObject {
             credentialID: fido2Info.credentialID,
             publicKeyBlob: publicKeyBlob,
             userName: fido2Info.userName,
-            backing: fido2Info.backing
+            backing: fido2Info.backing,
+            publicKeyPoint: fido2Info.publicKeyPoint,
+            requireVerification: fido2Info.requireVerification
         )
     }
 
@@ -1469,7 +1661,8 @@ class SSHKeyManager: ObservableObject {
             serialNumber: yubiKeyInfo.serialNumber,
             pivSlot: yubiKeyInfo.pivSlot,
             publicKeyBlob: publicKeyBlob,
-            algorithm: yubiKeyInfo.algorithm
+            algorithm: yubiKeyInfo.algorithm,
+            pinPolicy: yubiKeyInfo.pinPolicy
         )
     }
 
@@ -1503,28 +1696,19 @@ class SSHKeyManager: ObservableObject {
                 serialNumber: yubiKeyInfo.serialNumber,
                 pivSlot: yubiKeyInfo.pivSlot,
                 publicKeyBlob: publicKeyBlob,
-                algorithm: yubiKeyInfo.algorithm
+                algorithm: yubiKeyInfo.algorithm,
+                pinPolicy: yubiKeyInfo.pinPolicy
             ))
         }
 
         // Handle Apple FIDO2 keys - authentication via touch on security key
-        if let fido2Info = savedKey.appleFIDO2Info {
-            Self.logger.info("Loading Apple FIDO2 reference (hardware auth handled by security key)")
-            guard let publicKeyBlob = savedKey.publicKeyBlob else {
-                throw LoadError.invalidKeyData
-            }
-            return .appleFIDO2(AppleFIDO2Reference(
-                keyID: savedKey.id,
-                credentialID: fido2Info.credentialID,
-                publicKeyBlob: publicKeyBlob,
-                userName: fido2Info.userName,
-                backing: fido2Info.backing
-            ))
+        if savedKey.appleFIDO2Info != nil {
+            return .appleFIDO2(try loadAppleFIDO2Reference(id: id))
         }
 
         // External-agent keys: approval/authentication is the agent's job,
         // so the with-auth path is the same socket reference as the plain load.
-        if savedKey.externalAgentInfo != nil {
+        if savedKey.externalAgentInfo != nil || savedKey.nativeFIDO2Info != nil {
             return try resolvedHardwareVariant(id: id)
         }
 
@@ -1715,6 +1899,41 @@ class SSHKeyManager: ObservableObject {
             throw MigrationError.systemManagedPasskey
         }
 
+        if key.nativeFIDO2Info != nil || key.externalAgentInfo != nil {
+            throw MigrationError.deviceBound
+        }
+
+        // Hardware references and synced software keys have no protected
+        // private-key read to enforce the *existing* device-auth policy.
+        let context: LAContext?
+        if key.authRequirement != .none {
+            let reason = String(localized: "Authenticate to update ‘\(key.name)’ security settings")
+            let auth = SSHKeyAuthManager.shared.createContext(for: key, reason: reason)
+            context = auth
+            if key.isHardwareKey || key.storageLevel == .iCloudSync {
+                do {
+                    try await Self.evaluateDeviceOwnerAuthentication(on: auth, reason: reason)
+                } catch LoadError.authenticationCancelled {
+                    throw MigrationError.authenticationCancelled
+                } catch LoadError.authenticationUnavailable {
+                    throw MigrationError.authenticationUnavailable
+                } catch {
+                    throw MigrationError.authenticationFailed
+                }
+            }
+        } else {
+            context = nil
+        }
+
+        // The prompt can suspend while the Keychain refreshes or reorders keys.
+        // Require the same metadata before the first write, even on hardware.
+        try Task.checkCancellation()
+        guard let currentIndex = savedKeys.firstIndex(where: { $0.id == id }),
+              savedKeys[currentIndex] == key else {
+            throw MigrationError.keyChangedDuringAuthentication
+        }
+        keyIndex = currentIndex
+
         // Hardware keys (FIDO2/YubiKey) only have metadata stored - no private key to migrate
         if key.isHardwareKey {
             Self.logger.info("Hardware key detected, migrating metadata only")
@@ -1746,46 +1965,16 @@ class SSHKeyManager: ObservableObject {
             }
 
             savedKeys[keyIndex] = migratedKey
+            SSHKeyAuthManager.shared.clearAuthentication(for: id)
             keysDidChange.send()
             ConnectionProfileManager.shared.refreshVPNSharedProfiles()
             Self.logger.info("Hardware key migration completed successfully")
             return
         }
 
-        // Step 1: Load existing key data (may require authentication with current settings)
+        // Step 1: Load existing key data using the current security settings.
         let keyData: Data
         do {
-            // Use existing auth requirement to load
-            let context: LAContext?
-            if key.authRequirement != .none {
-                let authManager = SSHKeyAuthManager.shared
-                context = authManager.createContext(for: key, reason: "Authenticate to update '\(key.name)' security settings")
-            } else {
-                context = nil
-            }
-
-            // Synced items have no SecAccessControl for Keychain to evaluate.
-            // Authenticate explicitly before allowing a protected key's
-            // security metadata or storage placement to be changed.
-            if key.storageLevel == .iCloudSync, let context {
-                try await Self.evaluateDeviceOwnerAuthentication(
-                    on: context,
-                    reason: "Authenticate to update '\(key.name)' security settings"
-                )
-            }
-
-            // The authentication await above is actor-reentrant. A Keychain
-            // refresh can replace or reorder savedKeys while the prompt is
-            // visible, so never retain the pre-await array index. Re-resolve
-            // by identity and require the complete metadata snapshot to still
-            // match before the first destructive Keychain operation below.
-            guard let currentKeyIndex = savedKeys.firstIndex(where: { $0.id == id }),
-                  savedKeys[currentKeyIndex] == key else {
-                Self.logger.warning("Aborting security migration because key metadata changed during authentication")
-                throw MigrationError.keyChangedDuringAuthentication
-            }
-            keyIndex = currentKeyIndex
-
             keyData = try keychainManager.loadPrivateKey(
                 identifier: id.uuidString,
                 authRequirement: key.authRequirement,
@@ -1800,14 +1989,6 @@ class SSHKeyManager: ObservableObject {
             default:
                 throw MigrationError.keychainError(error)
             }
-        } catch LoadError.authenticationCancelled {
-            throw MigrationError.authenticationCancelled
-        } catch LoadError.authenticationUnavailable {
-            throw MigrationError.authenticationUnavailable
-        } catch LoadError.authenticationFailed {
-            throw MigrationError.authenticationFailed
-        } catch let error as MigrationError {
-            throw error
         } catch {
             throw MigrationError.keychainError(error)
         }
@@ -1837,6 +2018,31 @@ class SSHKeyManager: ObservableObject {
         // Keep the old in-memory metadata authoritative until its durable
         // Keychain replacement succeeds. This is especially important for
         // synchronizable keys, where metadata is the authentication gate.
+        // Step 3b: Move certificate identity secrets (refresh tokens, a
+        // remembered provisioner password) to the new storage level; they can
+        // mint certificates on their own, so they must not stay synced.
+        var originalSecrets: [(KeychainManager.IdentitySecretsService, Data)] = []
+        do {
+            for service in KeychainManager.IdentitySecretsService.allCases {
+                guard let data = try keychainManager.loadIdentitySecrets(forKey: id.uuidString, service: service) else {
+                    continue
+                }
+                originalSecrets.append((service, data))
+                try keychainManager.saveIdentitySecrets(
+                    data,
+                    forKey: id.uuidString,
+                    service: service,
+                    storageLevel: newStorageLevel
+                )
+            }
+        } catch {
+            let originalError = error
+            Self.logger.error("Identity-secrets migration failed, restoring original key and secrets")
+            var rollbackFailures = restorePrivateKeyAfterFailedMigration(keyData, originalKey: key)
+            rollbackFailures.append(contentsOf: restoreIdentitySecretsAfterFailedMigration(originalSecrets, originalKey: key))
+            throw migrationError(original: originalError, rollbackFailures: rollbackFailures)
+        }
+
         var migratedKey = key
         migratedKey.storageLevel = newStorageLevel
         migratedKey.authRequirement = newAuthRequirement
@@ -1857,6 +2063,7 @@ class SSHKeyManager: ObservableObject {
             let originalError = error
             Self.logger.error("Metadata migration failed, restoring original key and metadata")
             var rollbackFailures = restorePrivateKeyAfterFailedMigration(keyData, originalKey: key)
+            rollbackFailures.append(contentsOf: restoreIdentitySecretsAfterFailedMigration(originalSecrets, originalKey: key))
             rollbackFailures.append(contentsOf: restoreMetadataAfterFailedMigration(
                 originalKey: key,
                 originalWasDeleted: metadataWasDeleted
@@ -1901,6 +2108,28 @@ class SSHKeyManager: ObservableObject {
             failures.append("restore original private key: \(error.localizedDescription)")
         }
 
+        return failures
+    }
+
+    /// Best-effort restoration of certificate identity secrets at the key's
+    /// original storage level.
+    private func restoreIdentitySecretsAfterFailedMigration(
+        _ originals: [(KeychainManager.IdentitySecretsService, Data)],
+        originalKey: SSHKey
+    ) -> [String] {
+        var failures: [String] = []
+        for (service, data) in originals {
+            do {
+                try keychainManager.saveIdentitySecrets(
+                    data,
+                    forKey: originalKey.id.uuidString,
+                    service: service,
+                    storageLevel: originalKey.storageLevel
+                )
+            } catch {
+                failures.append("restore \(service.rawValue) secrets: \(error.localizedDescription)")
+            }
+        }
         return failures
     }
 
@@ -1986,7 +2215,7 @@ class SSHKeyManager: ObservableObject {
 
     /// Discovers keys synced from other devices via iCloud Keychain
     private func discoverSyncedKeys() {
-        let existingIDs = Set(savedKeys.map { $0.id.uuidString })
+        let existingIDs = Set(savedKeys.map(\.id))
         let newKeys = Self.discoverSyncedKeysFromKeychain(existingIDs: existingIDs)
         if !newKeys.isEmpty {
             savedKeys.append(contentsOf: newKeys)
@@ -1996,20 +2225,24 @@ class SSHKeyManager: ObservableObject {
 
     /// Pure Keychain read for synced-key discovery. Safe to invoke from any
     /// thread; caller is responsible for applying results on the main actor.
-    private nonisolated static func discoverSyncedKeysFromKeychain(existingIDs: Set<String>) -> [SSHKey] {
+    private nonisolated static func discoverSyncedKeysFromKeychain(existingIDs: Set<UUID>) -> [SSHKey] {
         let km = KeychainManager.shared
         let discovered = km.discoverAllSSHKeyMetadata()
 
+        // Compare decoded UUIDs: account strings may differ in case from the metadata id.
+        var seenIDs = existingIDs
         var newKeys: [SSHKey] = []
         for (identifier, data, isSynced) in discovered {
-            guard !existingIDs.contains(identifier) else { continue }
+            if let accountID = UUID(uuidString: identifier), seenIDs.contains(accountID) { continue }
             guard isSynced else { continue }
 
             do {
                 let key = try JSONDecoder().decode(SSHKey.self, from: data)
+                guard !seenIDs.contains(key.id) else { continue }
                 guard try km.sshPrivateKeyExists(identifier: identifier, synchronizable: true) else {
                     throw KeychainManager.KeychainError.itemNotFound
                 }
+                seenIDs.insert(key.id)
                 newKeys.append(key)
                 logger.info("Discovered synced key: \(key.name)")
             } catch {
@@ -2029,11 +2262,14 @@ class SSHKeyManager: ObservableObject {
         let km = KeychainManager.shared
         let identifiers = km.listSSHKeyMetadataIdentifiers()
         var keys: [SSHKey] = []
+        var seenIDs = Set<UUID>()
 
         for identifier in identifiers {
             do {
                 let data = try km.loadSSHKeyMetadata(identifier: identifier)
                 let key = try JSONDecoder().decode(SSHKey.self, from: data)
+                // One key can have both a synced and a device-only metadata item.
+                guard seenIDs.insert(key.id).inserted else { continue }
                 keys.append(key)
             } catch {
                 logger.warning("Failed to load key metadata \(identifier): \(error.localizedDescription)")
@@ -2045,23 +2281,25 @@ class SSHKeyManager: ObservableObject {
     }
 
     private func saveKeys() {
-        // Save each key's metadata to keychain
-        for key in savedKeys {
+        for key in savedKeys { saveMetadata(of: key) }
+    }
+
+    /// Save one key's metadata to the keychain.
+    private func saveMetadata(of key: SSHKey) {
+        do {
+            let data = try JSONEncoder().encode(key)
+            // Try update first, fall back to save if not found
             do {
-                let data = try JSONEncoder().encode(key)
-                // Try update first, fall back to save if not found
-                do {
-                    try keychainManager.updateSSHKeyMetadata(data, identifier: key.id.uuidString)
-                } catch KeychainManager.KeychainError.itemNotFound {
-                    try keychainManager.saveSSHKeyMetadata(
-                        data,
-                        identifier: key.id.uuidString,
-                        storageLevel: key.storageLevel
-                    )
-                }
-            } catch {
-                Self.logger.error("Failed to save key metadata \(key.name): \(error.localizedDescription)")
+                try keychainManager.updateSSHKeyMetadata(data, identifier: key.id.uuidString)
+            } catch KeychainManager.KeychainError.itemNotFound {
+                try keychainManager.saveSSHKeyMetadata(
+                    data,
+                    identifier: key.id.uuidString,
+                    storageLevel: key.storageLevel
+                )
             }
+        } catch {
+            Self.logger.error("Failed to save key metadata \(key.name): \(error.localizedDescription)")
         }
     }
 
@@ -2237,7 +2475,8 @@ class SSHKeyManager: ObservableObject {
                 serialNumber: info.serialNumber,
                 pivSlot: info.pivSlot,
                 publicKeyBlob: blob,
-                algorithm: info.algorithm
+                algorithm: info.algorithm,
+                pinPolicy: info.pinPolicy
             )
             if let grip = SSHKeyGPGBridge.keygripHex(for: .yubiKey(ref), keyType: key.keyType) {
                 savedKeys[index].gpgKeygripHex = grip
@@ -2276,7 +2515,7 @@ class SSHKeyManager: ObservableObject {
             guard key.publicKeyBlob == nil || key.gpgKeygripHex == nil else { return nil }
             guard key.authRequirement == .none else { return nil }
             guard key.yubiKeyInfo == nil else { return nil }
-            guard key.appleFIDO2Info == nil else { return nil }
+            guard key.appleFIDO2Info == nil, key.nativeFIDO2Info == nil else { return nil }
             return Candidate(id: key.id, keyType: key.keyType, name: key.name)
         }
 
@@ -2450,7 +2689,7 @@ class SSHKeyManager: ObservableObject {
         }
         let candidates: [Candidate] = savedKeys.compactMap { key in
             guard key.yubiKeyInfo == nil,
-                  key.appleFIDO2Info == nil,
+                  key.appleFIDO2Info == nil, key.nativeFIDO2Info == nil,
                   key.secureEnclaveInfo == nil,
                   key.externalAgentInfo == nil,
                   key.authRequirement == .none || key.storageLevel == .iCloudSync else {
@@ -2652,6 +2891,7 @@ class SSHKeyManager: ObservableObject {
         case authenticationUnavailable
         case authenticationFailed
         case externalAgentUnavailable
+        case nativeSecurityKeyUnavailable
         case legacyKeyNeedsUnlock(keyID: UUID, keyName: String)
 
         var errorDescription: String? {
@@ -2670,6 +2910,8 @@ class SSHKeyManager: ObservableObject {
                 return "Device authentication is unavailable. Set a device passcode and try again."
             case .authenticationFailed:
                 return "Authentication failed. Please try again."
+            case .nativeSecurityKeyUnavailable:
+                return String(localized: "This OpenSSH security key needs NFC on iPhone or USB in rootshell Standalone on Mac.")
             case .externalAgentUnavailable:
                 return "This key is served by an SSH agent on a Mac and can't be used on this device."
             case .legacyKeyNeedsUnlock(_, let keyName):
@@ -2686,6 +2928,7 @@ class SSHKeyManager: ObservableObject {
         case authenticationCancelled
         case authenticationUnavailable
         case authenticationFailed
+        case deviceBound
         case systemManagedPasskey
 
         var errorDescription: String? {
@@ -2704,6 +2947,7 @@ class SSHKeyManager: ObservableObject {
                 return "Device authentication is unavailable. Set a device passcode and try again."
             case .authenticationFailed:
                 return "Authentication failed. Please try again."
+            case .deviceBound: return String(localized: "This key reference stays on this device.")
             case .systemManagedPasskey:
                 return String(
                     localized: "Passkey storage and authentication are managed by the system and cannot be changed in rootshell.",

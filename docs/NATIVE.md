@@ -19,7 +19,7 @@ Catalyst process that lacks a provisioning profile:
 | Need | Why it fails | NATIVE's answer |
 |---|---|---|
 | Keychain | A Catalyst process only has the data protection keychain (Apple TN3137). That keychain needs `application-identifier` / `keychain-access-groups`, which the OS honours only with a provisioning profile. Every `SecItem*` call returns `errSecMissingEntitlement` (-34018) regardless of who signed the app; adding the entitlement without a profile stops the app launching. | A native macOS tool, `rootshell-keychain`, embedded in `Contents/Helpers`. A native process uses the login keychain under any signature. |
-| Local shells | Standalone reaches the PTY through `rootshell-helper`, which validates its peer by Team ID. With no team the helper must be told to trust an ad-hoc peer by bundle identifier. | The unsandboxed app opens the PTY and spawns `login(1)` itself. |
+| Local shells | Standalone reaches the PTY through `rootshell-helper`, which validates its peer by Team ID. | The unsandboxed app opens the PTY and starts the login shell directly. |
 
 NATIVE is still the Catalyst app: the UI is UIKit. It is "native" in that the
 blocked operations run as genuine macOS code.
@@ -89,8 +89,8 @@ rebuild, since an ad-hoc identity is the binary's hash.
 
 ## Local shells under NATIVE
 
-Same `login -flp USER /bin/bash --noprofile --norc -c "exec -l SHELL"` command
-line, from-scratch environment and shell-integration injection as the helper.
+The app runs `/bin/bash --noprofile --norc -c` and uses `exec -l` to start
+the selected shell as a login shell without going through `login(1)`.
 TCC prompts for programs run in the shell are attributed to rootshell itself.
 
 Still helper-only: piped processes, one-shot command execution (AI agent,

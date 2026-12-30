@@ -259,7 +259,7 @@ final class BedrockProvider: AIProvider {
         //    `model` is in the URL (not the body), `anthropic_version` is the
         //    Bedrock-specific constant, and beta features go in an
         //    `anthropic_beta` array (not the `anthropic-beta` header).
-        let anthropicMessages = AnthropicMessageHelpers.buildMessages(messages)
+        let anthropicMessages = AnthropicMessageHelpers.buildMessages(messages, keepsFallbackBlocks: false)
         let anthropicTools = AnthropicMessageHelpers.buildTools(tools)
 
         // Bedrock model IDs map back to the same Anthropic model family for
@@ -268,11 +268,6 @@ final class BedrockProvider: AIProvider {
         let modelInfo = AIProviderModel.anthropicModel(id: familyID)
         let supportsThinking = modelInfo?.supportsThinking ?? false
         let maxTokens = modelInfo?.effectiveMaxCompletionTokens ?? AIProviderModel.ModelTier.standard.defaultMaxCompletionTokens
-
-        let temperature = AICredentialsManager.shared.effectiveTemperature(
-            for: BedrockProvider.providerID,
-            supportsTemperature: !supportsThinking
-        )
 
         // Pick thinking flavor by family. Fable 5.x, Opus 5.x, Opus 4.x, Sonnet 4.6, Sonnet 5.x,
         // and Haiku 5.x use `thinking.type: "adaptive"` (Fable, Opus 5.x, Opus 4.8, Sonnet 5.x, and
@@ -283,7 +278,7 @@ final class BedrockProvider: AIProvider {
         // progress notes models that write them leave between tool calls.
         let adaptivePrefixes = ["claude-fable-5", "claude-opus-5", "claude-opus-4-", "claude-sonnet-4-6", "claude-sonnet-5", "claude-haiku-5"]
         let usesAdaptiveThinking = adaptivePrefixes.contains { familyID.hasPrefix($0) }
-        let updatesPrefixes = ["claude-fable-5", "claude-opus-5-5", "claude-sonnet-5-5"]
+        let updatesPrefixes = ["claude-fable-5", "claude-opus-5-6", "claude-sonnet-5-6"]
         let thinkingConfig: AnthropicThinkingConfig?
         let beta: [String]?
         if !supportsThinking {
@@ -307,7 +302,6 @@ final class BedrockProvider: AIProvider {
             system: systemPrompt,
             maxTokens: maxTokens,
             tools: anthropicTools.isEmpty ? nil : anthropicTools,
-            temperature: temperature,
             thinking: thinkingConfig,
             outputConfig: AnthropicProvider.outputConfig(for: familyID)
         )

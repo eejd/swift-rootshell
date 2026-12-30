@@ -2,6 +2,37 @@ import XCTest
 
 @MainActor
 final class TmuxLayoutTests: XCTestCase {
+    func testDetachedPaneBreakIdentifiesOnlyTheReturnedWindow() {
+        var request = TmuxPaneBreak(paneID: 27, sourceWindowID: 2, appWindowID: "transferred")
+        XCTAssertEqual(request.command, "break-pane -d -PF \"#{window_id}\" -s %27")
+        for reply in ["", "42", "%27", "@-1", "@23\n@42", "@2"] {
+            XCTAssertNil(request.confirm(reply))
+        }
+        XCTAssertNil(request.destinationWindowID)
+        XCTAssertEqual(request.confirm("@42\r\n"), 42)
+        request.observePlacement(of: 27, in: 19)
+        XCTAssertEqual(request.destinationWindowID, 42)
+    }
+
+    func testBreaksKeepTheirOwnHostWhenLayoutsArriveBeforeReplies() {
+        var first = TmuxPaneBreak(paneID: 27, sourceWindowID: 2, appWindowID: "left")
+        var second = TmuxPaneBreak(paneID: 9, sourceWindowID: 4, appWindowID: "right")
+        first.observePlacement(of: 27, in: 2)
+        first.observePlacement(of: 22, in: 11)
+        XCTAssertNil(first.destinationWindowID)
+        for (pane, window) in [(9, 7), (22, 8), (27, 0)] {
+            first.observePlacement(of: pane, in: window)
+            second.observePlacement(of: pane, in: window)
+        }
+        let requests = [first, second]
+        XCTAssertEqual(requests.first { $0.destinationWindowID == 0 }?.appWindowID, "left")
+        XCTAssertEqual(requests.first { $0.destinationWindowID == 7 }?.appWindowID, "right")
+        XCTAssertNil(requests.first { $0.destinationWindowID == 8 })
+        XCTAssertNil(first.confirm("@7"))
+        XCTAssertEqual(first.confirm("@0"), 0)
+        XCTAssertEqual(second.confirm("@7"), 7)
+    }
+
     private func pane(_ id: Int, width: Int = 20, height: Int = 24) -> TmuxLayoutNode {
         .pane(paneId: id, width: width, height: height, x: 0, y: 0)
     }
@@ -68,8 +99,23 @@ final class TmuxLayoutTests: XCTestCase {
         return String(repeating: "0", count: 4 - hex.count) + hex + "," + value
     }
 
-    private func reply(_ node: TmuxLayoutNode, zoom: Int? = nil, status: String = "off", scrollbars: String = "off") -> String {
-        "\(wireLayout(node))|\(zoom == nil ? 0 : 1)|%\(zoom ?? node.paneIDs[0])|\(status)|\(scrollbars)\r\n"
+    private func reply(_ node: TmuxLayoutNode, zoom: Int? = nil, status: String = "off", scrollbars: String = "off",
+                       version: String = "3.7c", floating: Int = 0, borderType: String = "") -> String {
+        "\(wireLayout(node))|\(zoom == nil ? 0 : 1)|%\(zoom ?? node.paneIDs[0])|\(status)|\(scrollbars)|\(version)"
+            + "|\(node.paneIDs.count + floating)|\(borderType)\r\n"
+    }
+
+    /// Columns split top/bottom in a 50-row window; bottom pane IDs follow the tops.
+    private func gridColumns(_ widths: [Int]) -> TmuxLayoutNode {
+        var x = 0
+        let columns = widths.enumerated().map { index, width -> TmuxLayoutNode in
+            defer { x += width + 1 }
+            return .split(direction: .vertical, children: [
+                .pane(paneId: index, width: width, height: 25, x: x, y: 0),
+                .pane(paneId: index + widths.count, width: width, height: 24, x: x, y: 26)
+            ], width: width, height: 50, x: x, y: 0)
+        }
+        return .split(direction: .horizontal, children: columns, width: x - 1, height: 50, x: 0, y: 0)
     }
 
     private func nestedGroups(_ widths: [[Int]]) -> TmuxLayoutNode {
@@ -444,12 +490,13 @@ final class TmuxLayoutTests: XCTestCase {
     }
 
     func testDecorationsFailClosedInsteadOfUndercountingMinimumCells() async {
-        for (status, scrollbars) in [("top", "off"), ("off", "on")] {
+        for (status, scrollbars, borderType) in [("top", "off", ""), ("off", "on", ""),
+                                                 ("off", "off", "separate"), ("off", "off", "separate-active")] {
             var calls = 0
             do {
                 try await TmuxSplitEqualizer.run(windowID: 0, layout: pair()) { _ in
                     calls += 1
-                    return self.reply(self.pair(), status: status, scrollbars: scrollbars)
+                    return self.reply(self.pair(), status: status, scrollbars: scrollbars, borderType: borderType)
                 }
                 XCTFail("Decoration minima must not be ignored")
             } catch TmuxSplitEqualizer.Failure.unsafeLayout {
@@ -483,6 +530,98 @@ final class TmuxLayoutTests: XCTestCase {
         } catch { XCTFail("Unexpected error: \(error)") }
     }
 
+    func testTmux38AndAmbiguousDevelopmentBuildsMatchTheSpreadBug() {
+        for version in ["3.8", "3.8-rc", "3.8-rc2", "3.8-rc3", "3.8a", "next-3.8", "next-3.9",
+                        "openbsd-7.9", "openbsd-8.0"] {
+            XCTAssertTrue(TmuxSplitEqualizer.spreadSkipsNestedGroups(version: version), version)
+        }
+        for version in ["3.7c", "3.9", "next-3.10", "openbsd-7.8", "openbsd-8.1", ""] {
+            XCTAssertFalse(TmuxSplitEqualizer.spreadSkipsNestedGroups(version: version), version)
+        }
+    }
+
+    func testTmux38NestedLayoutResizesInsteadOfSpreading() async throws {
+        let original = gridColumns([101, 50, 50])
+        let equalized = gridColumns([67, 67, 67])
+        for version in ["3.8", "3.7c"] {
+            var current = original
+            var commands: [String] = []
+            try await TmuxSplitEqualizer.run(windowID: 1, layout: original) { command in
+                commands.append(command)
+                if command.hasPrefix("display-message") { return self.reply(current, version: version) }
+                current = equalized
+                return ""
+            }
+            XCTAssertEqual(current.leaves, equalized.leaves)
+            let spreads = commands.filter { $0.hasPrefix("select-layout") }
+            if version == "3.8" {
+                XCTAssertTrue(spreads.isEmpty)
+                XCTAssertEqual(commands.filter { $0.hasPrefix("resize-pane") }, ["resize-pane -t @1.%0 -x 67"])
+            } else {
+                XCTAssertFalse(spreads.isEmpty)
+            }
+        }
+    }
+
+    func testTmux38RejectsUnplannableNestedLayoutWithoutSpreading() async {
+        let original = nestedGroups([[75, 75], [25, 25]])
+        XCTAssertTrue(original.nativeEqualizationProducesEqualLeaves)
+        var commands: [String] = []
+        do {
+            try await TmuxSplitEqualizer.run(windowID: 1, layout: original) { command in
+                commands.append(command)
+                return self.reply(original, version: "3.8")
+            }
+            XCTFail("tmux 3.8 must not receive -E for nested groups")
+        } catch TmuxSplitEqualizer.Failure.unsafeLayout {
+            XCTAssertEqual(commands.count, 1)
+            XCTAssertTrue(commands[0].hasPrefix("display-message"))
+        } catch { XCTFail("Unexpected error: \(error)") }
+    }
+
+    func testTmux38RejectsFloatingPaneThatCanHideNesting() async {
+        let flat = split(.horizontal, [pane(0, width: 120), pane(1, width: 31), pane(2, width: 50)])
+        var commands: [String] = []
+        do {
+            try await TmuxSplitEqualizer.run(windowID: 1, layout: flat) { command in
+                commands.append(command)
+                return self.reply(flat, version: "3.8", floating: 1)
+            }
+            XCTFail("The legacy layout cannot show what a floating pane collapsed")
+        } catch TmuxSplitEqualizer.Failure.unsafeLayout {
+            XCTAssertEqual(commands.count, 1)
+            XCTAssertTrue(commands[0].hasPrefix("display-message"))
+        } catch { XCTFail("Unexpected error: \(error)") }
+    }
+
+    func testStableButUnequalSpreadIsNotReportedAsSuccess() async {
+        let original = gridColumns([101, 50, 50])
+        var spreads = 0
+        do {
+            try await TmuxSplitEqualizer.run(windowID: 1, layout: original) { command in
+                if command.hasPrefix("display-message") { return self.reply(original) }
+                spreads += 1
+                return ""
+            }
+            XCTFail("An unchanged, unequal layout must not count as equalized")
+        } catch TmuxSplitEqualizer.Failure.didNotConverge {
+            XCTAssertEqual(spreads, original.paneIDs.count)
+        } catch { XCTFail("Unexpected error: \(error)") }
+    }
+
+    func testTmux35RemainderOnLastSiblingCountsAsEqualized() async throws {
+        // 82 cells: tmux 3.5a's -E settles at 26/26/28, all remainder last.
+        let settled = split(.horizontal, [pane(0, width: 26), pane(1, width: 26), pane(2, width: 28)])
+        XCTAssertEqual(settled.width, 82)
+        var spreads = 0
+        try await TmuxSplitEqualizer.run(windowID: 1, layout: settled) { command in
+            if command.hasPrefix("display-message") { return self.reply(settled, version: "3.5a") }
+            spreads += 1
+            return ""
+        }
+        XCTAssertEqual(spreads, settled.paneIDs.count)
+    }
+
     func testSinglePaneNeedsNoCommands() async throws {
         try await TmuxSplitEqualizer.run(windowID: 0, layout: pane(0)) { _ in
             XCTFail("A single pane is already equalized")
@@ -499,5 +638,89 @@ final class TmuxLayoutTests: XCTestCase {
             XCTFail("Expected malformed topology to fail")
         } catch TmuxSplitEqualizer.Failure.layoutChanged {
         } catch { XCTFail("Unexpected error: \(error)") }
+    }
+
+    // MARK: - tmux 3.8 JSON layouts (verbatim server output)
+
+    func testRefloatAfterWindowMoveRestoresContentBounds() {
+        let pane = TmuxFloatingPane(paneId: 2, x: 9, y: 6, width: 35, height: 19, z: 0)
+        XCTAssertEqual(pane.refloatCommand, "break-pane -d -W -s %2 -x 37 -y 21 -X 8 -Y 5")
+        let overhang = TmuxFloatingPane(paneId: 0, x: -3, y: 0, width: 50, height: 12, z: 0)
+        XCTAssertEqual(overhang.refloatCommand, "break-pane -d -W -s %0 -x 52 -y 14 -X -4 -Y -1")
+    }
+
+    func testJSONLayoutLiftsFloatingPanesOutBackToFront() throws {
+        let layout = try XCTUnwrap(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"h","w":120,"h":40,"x":0,"y":0,"c":[{"t":"p","w":60,"h":40,"x":0,"y":0,"l":2,"i":0,"I":"%0"},{"t":"p","w":59,"h":40,"x":61,"y":0,"l":1,"i":1,"I":"%1"},{"t":"p","w":38,"h":8,"x":6,"y":4,"l":0,"i":2,"z":1,"I":"%2"},{"t":"p","w":60,"h":10,"x":4,"y":2,"a":true,"i":3,"z":0,"I":"%3"}]}}"#))
+        XCTAssertTrue(layout.supportsFloating)
+        XCTAssertEqual(layout.width, 120)
+        XCTAssertEqual(layout.height, 40)
+        XCTAssertEqual(layout.tiled, .split(direction: .horizontal, children: [
+            .pane(paneId: 0, width: 60, height: 40, x: 0, y: 0),
+            .pane(paneId: 1, width: 59, height: 40, x: 61, y: 0),
+        ], width: 120, height: 40, x: 0, y: 0))
+        XCTAssertEqual(layout.floating, [
+            TmuxFloatingPane(paneId: 2, x: 6, y: 4, width: 38, height: 8, z: 1),
+            TmuxFloatingPane(paneId: 3, x: 4, y: 2, width: 60, height: 10, z: 0),
+        ])
+        XCTAssertEqual(layout.paneIDs, [0, 1, 2, 3])
+    }
+
+    func testJSONLayoutCollapsesASplitLeftWithOneTiledPane() throws {
+        let layout = try XCTUnwrap(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"v","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":100,"h":30,"x":0,"y":0,"l":0,"i":0,"I":"%4"},{"t":"p","w":50,"h":7,"x":4,"y":2,"a":true,"i":1,"z":0,"I":"%5"}]}}"#))
+        XCTAssertEqual(layout.tiled, .pane(paneId: 4, width: 100, height: 30, x: 0, y: 0))
+        XCTAssertEqual(layout.floating.map(\.paneId), [5])
+    }
+
+    func testJSONLayoutWithEveryPaneFloatingHasNoTiledTree() throws {
+        let layout = try XCTUnwrap(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"v","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":50,"h":7,"x":8,"y":4,"l":0,"i":0,"z":1,"I":"%4"},{"t":"p","w":50,"h":7,"x":4,"y":2,"a":true,"i":1,"z":0,"I":"%6"}]}}"#))
+        XCTAssertNil(layout.tiled)
+        XCTAssertEqual(layout.width, 100)
+        XCTAssertEqual(layout.floating.map(\.paneId), [4, 6])
+        let lone = try XCTUnwrap(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"p","w":50,"h":7,"x":8,"y":4,"a":true,"i":0,"z":0,"I":"%4"}}"#))
+        XCTAssertNil(lone.tiled)
+        XCTAssertEqual(lone.floating.count, 1)
+        XCTAssertEqual(lone.width, 0)
+        let off = try XCTUnwrap(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"p","w":50,"h":7,"x":-4,"y":-2,"a":true,"i":0,"z":0,"I":"%4"}}"#))
+        XCTAssertEqual(off.floating.first?.x, -4)
+    }
+
+    func testJSONLayoutRejectsMalformedInputAndKeepsLegacyParsing() throws {
+        for bad in [
+            "{", #"{"V":3,"L":{"t":"p","w":8,"h":2,"x":0,"y":0,"i":0,"I":"%1"}}"#, #"{"V":2}"#,
+            #"{"V":2,"L":{"t":"q","w":8,"h":2,"x":0,"y":0}}"#,
+            #"{"V":2,"L":{"t":"p","w":8,"h":2,"x":-1,"y":0,"i":0,"I":"%1"}}"#,
+            #"{"V":2,"L":{"t":"p","w":8,"h":2,"x":0,"y":0,"i":0}}"#,
+            #"{"V":2,"L":{"t":"h","w":8,"h":2,"x":0,"y":0,"c":[{"t":"p","w":4,"h":2,"x":0,"y":0,"I":"%1"},{"t":"p","w":3,"h":2,"x":5,"y":0,"I":"%1"}]}}"#,
+            // Out-of-range geometry would overflow refloat and equalize arithmetic.
+            #"{"V":2,"L":{"t":"p","w":9223372036854775807,"h":2,"x":0,"y":0,"i":0,"z":0,"I":"%1"}}"#,
+            #"{"V":2,"L":{"t":"p","w":8,"h":2,"x":-9223372036854775808,"y":0,"i":0,"z":0,"I":"%1"}}"#,
+            #"{"V":2,"L":{"t":"h","w":8,"h":2,"x":9223372036854775807,"y":0,"c":[{"t":"p","w":4,"h":2,"x":0,"y":0,"I":"%1"},{"t":"p","w":3,"h":2,"x":5,"y":0,"I":"%2"}]}}"#,
+        ] {
+            XCTAssertNil(TmuxWindowLayout.parse(bad), bad)
+        }
+        // A floating pane may hang off the window.
+        XCTAssertEqual(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[{"t":"p","w":80,"h":24,"x":0,"y":0,"i":0,"I":"%1"},{"t":"p","w":20,"h":5,"x":-3,"y":-1,"i":1,"z":0,"I":"%2"}]}}"#)?.floating.first?.x, -3)
+        // move-pane can push one past tmux's WINDOW_MAXIMUM.
+        let far = try XCTUnwrap(TmuxWindowLayout.parse(#"{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[{"t":"p","w":80,"h":24,"x":0,"y":0,"i":0,"I":"%1"},{"t":"p","w":20,"h":5,"x":10001,"y":-10001,"i":1,"z":0,"I":"%2"}]}}"#))
+        XCTAssertEqual(far.floating.first?.x, 10_001)
+        XCTAssertEqual(far.floating.first?.y, -10_001)
+        XCTAssertEqual(far.floating.first?.refloatCommand, "break-pane -d -W -s %2 -x 22 -y 7 -X 10000 -Y -10002")
+        let legacy = try XCTUnwrap(TmuxWindowLayout.parse("b25d,80x24,0,0,0"))
+        XCTAssertFalse(legacy.supportsFloating)
+        XCTAssertEqual(legacy.tiled, pane(0, width: 80, height: 24))
+    }
+
+    func testWindowTopologyComparesFloatingPanesAsASet() throws {
+        let a = TmuxWindowLayout(tiled: pane(0), floating: [
+            TmuxFloatingPane(paneId: 1, x: 0, y: 0, width: 5, height: 5, z: 0),
+            TmuxFloatingPane(paneId: 2, x: 9, y: 0, width: 5, height: 5, z: 1),
+        ], width: 20, height: 24, supportsFloating: true)
+        var raised = a
+        raised.floating.reverse()
+        XCTAssertTrue(a.hasSameTopology(as: raised))
+        var docked = a
+        docked.floating.removeLast()
+        XCTAssertFalse(a.hasSameTopology(as: docked))
+        XCTAssertFalse(a.hasSameTopology(as: TmuxWindowLayout(tiled: nil, floating: a.floating, width: 20, height: 24)))
     }
 }

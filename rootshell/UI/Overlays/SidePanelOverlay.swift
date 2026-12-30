@@ -61,7 +61,7 @@ struct SidePanelOverlay<Content: View>: UIViewControllerRepresentable {
     var preventDismissal: Bool = false
     var resignFirstResponderOnDismiss: Bool = false
     /// Close the panel on the ESC key via a UIKit key command. Opt-in because
-    /// some panels deliberately ignore ESC (the connection sidebar). See the
+    /// the tab sidebar's search field must keep first responder. See the
     /// controller property for why this lives at the UIKit layer.
     var escapeDismisses: Bool = false
     @ViewBuilder var content: () -> Content
@@ -156,11 +156,11 @@ class SidePanelOverlayViewController: UIViewController {
     /// Host `EmptyView` while the panel is fully dismissed. A "closed" panel
     /// is only translated offscreen — its hosting view stays in the window,
     /// fully live — so hidden content keeps ticking TimelineViews and
-    /// re-rendering on `objectWillChange` churn, burning idle CPU. Gesture-free
-    /// adopters opt in; the tab sidebar must stay false because its edge-swipe
-    /// drags the panel in before the binding flips, so content has to exist
-    /// while hidden. Behaviorally free for adopters: `presentationVersion`
-    /// already resets hosted @State on every fresh open.
+    /// re-rendering on observable churn, burning idle CPU. Adopters (including
+    /// the tab sidebar, whose interactive edge-swipe flips the presentation
+    /// binding at gesture-begin so content mounts at progress 0) opt in.
+    /// Behaviorally free for adopters: `presentationVersion` already resets
+    /// hosted @State on every fresh open.
     var unmountsContentWhenHidden = false
     /// Whether the hosting controller currently holds caller content (vs the
     /// EmptyView placeholder).
@@ -168,8 +168,22 @@ class SidePanelOverlayViewController: UIViewController {
 
     var onClose: (() -> Void)?
 
+    /// Leaves the far-side safe area undimmed and live, for a panel whose
+    /// actions move into the side rail there (iPhone Duo).
+    var uncoversFarSafeArea = false {
+        didSet { if oldValue != uncoversFarSafeArea { viewIfLoaded?.setNeedsLayout() } }
+    }
+    private var backdropFarEdgeConstraint: NSLayoutConstraint?
+    /// Behind the backdrop, so it only sees the uncovered column: a tap there
+    /// dismisses unless it lands on one of the rail's controls.
+    private let uncoveredTapCatcher = SidePanelUncoveredTapCatcher()
+
     private var usesCompactLayout: Bool {
         view.traitCollection.horizontalSizeClass != .regular
+    }
+
+    override func loadView() {
+        view = SidePanelOverlayRootView()
     }
 
     override func viewDidLoad() {
@@ -180,11 +194,20 @@ class SidePanelOverlayViewController: UIViewController {
         view.isUserInteractionEnabled = false
         view.insetsLayoutMarginsFromSafeArea = false
 
+        uncoveredTapCatcher.translatesAutoresizingMaskIntoConstraints = false
+        uncoveredTapCatcher.isHidden = true
+        uncoveredTapCatcher.addTarget(self, action: #selector(handleBackdropTap), for: .touchUpInside)
+        view.addSubview(uncoveredTapCatcher)
+
         backdropView.translatesAutoresizingMaskIntoConstraints = false
         backdropView.backgroundColor = UIColor.black.withAlphaComponent(0.5)
         backdropView.alpha = 0
         backdropView.addTarget(self, action: #selector(handleBackdropTap), for: .touchUpInside)
         view.addSubview(backdropView)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(handleTextDidEndEditing(_:)),
+            name: UITextField.textDidEndEditingNotification, object: nil
+        )
 
         addChild(hostingController)
         hostingController.view.translatesAutoresizingMaskIntoConstraints = false
@@ -202,7 +225,8 @@ class SidePanelOverlayViewController: UIViewController {
         let widthConstraint = hostingController.view.widthAnchor.constraint(equalToConstant: effectiveWidth)
         self.widthConstraint = widthConstraint
 
-        // Anchor the panel to its edge; the backdrop always fills the view.
+        // Anchor the panel to its edge; the backdrop fills the view up to
+        // `uncoversFarSafeArea`'s column.
         let horizontalAnchor: NSLayoutConstraint
         switch edge {
         case .leading:
@@ -210,10 +234,18 @@ class SidePanelOverlayViewController: UIViewController {
         case .trailing:
             horizontalAnchor = hostingController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         }
+        let backdropLeading = backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor)
+        let backdropTrailing = backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+        backdropFarEdgeConstraint = edge == .leading ? backdropTrailing : backdropLeading
 
         NSLayoutConstraint.activate([
-            backdropView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            backdropView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            uncoveredTapCatcher.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            uncoveredTapCatcher.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            uncoveredTapCatcher.topAnchor.constraint(equalTo: view.topAnchor),
+            uncoveredTapCatcher.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+
+            backdropLeading,
+            backdropTrailing,
             backdropView.topAnchor.constraint(equalTo: view.topAnchor),
             backdropView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
@@ -291,6 +323,7 @@ class SidePanelOverlayViewController: UIViewController {
 
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
+        updateEffectiveWidth()
         if clearsWindowControls {
             updateWindowControlsClearance()
         }
@@ -326,13 +359,28 @@ class SidePanelOverlayViewController: UIViewController {
     }
 
     var effectiveWidth: CGFloat {
-        min(panelWidth, view.bounds.width)
+        max(0, min(panelWidth, view.bounds.width - oppositeSafeAreaInset))
+    }
+
+    /// The panel stops at the safe area on its far side, so a tap on a toolbar
+    /// rail there (iPhone Duo's front display) lands on the dismissing backdrop.
+    private var oppositeSafeAreaInset: CGFloat {
+        let rightToLeft = view.effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let farSideIsRight = (edge == .leading) != rightToLeft
+        let insets = [view.safeAreaInsets, windowControlsClearanceSourceView?.safeAreaInsets ?? .zero]
+        return insets.map { farSideIsRight ? $0.right : $0.left }.max() ?? 0
     }
 
     private func updateEffectiveWidth() {
         if widthConstraint?.constant != effectiveWidth {
             widthConstraint?.constant = effectiveWidth
         }
+        let farInset = uncoversFarSafeArea ? oppositeSafeAreaInset : 0
+        let farConstant = edge == .leading ? -farInset : farInset
+        if backdropFarEdgeConstraint?.constant != farConstant {
+            backdropFarEdgeConstraint?.constant = farConstant
+        }
+        uncoveredTapCatcher.isHidden = !uncoversFarSafeArea
     }
 
     @objc
@@ -360,6 +408,34 @@ class SidePanelOverlayViewController: UIViewController {
     @objc
     private func handleEscapeKeyCommand() {
         onClose?()
+    }
+
+    /// Takes first responder for the ESC command only when nothing in the panel
+    /// holds it; a focused field (e.g. a profile search) keeps its own keys.
+    private func claimEscapeResponderIfUnfocused() {
+        guard escapeDismisses, currentPresented, !panelHoldsFirstResponder else { return }
+        // Pointless work while backgrounded. Not a secure-draw guard: this
+        // controller has no inputView and only wires up ESC, so it cannot
+        // present a keyboard. The panel's own keyboard-bearing field
+        // (SidebarSearchField) carries that gate.
+        guard UIApplication.shared.applicationState != .background else { return }
+        becomeFirstResponder()
+    }
+
+    private var panelHoldsFirstResponder: Bool {
+        func holds(_ view: UIView) -> Bool { view.isFirstResponder || view.subviews.contains(where: holds) }
+        return holds(hostingController.view)
+    }
+
+    /// A panel field losing focus (tab switch, Return) leaves no responder; reclaim ESC.
+    @objc
+    private func handleTextDidEndEditing(_ notification: Notification) {
+        guard escapeDismisses,
+              let field = notification.object as? UIView,
+              field.isDescendant(of: hostingController.view) else { return }
+        DispatchQueue.main.async { [weak self] in
+            self?.claimEscapeResponderIfUnfocused()
+        }
     }
 
     /// Fully-hidden transform for the current edge. Phone bottom-sheet adopters
@@ -411,14 +487,7 @@ class SidePanelOverlayViewController: UIViewController {
             // cancels the pending grab if a rapid re-close already happened.
             if escapeDismisses {
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.escapeDismisses, self.currentPresented else { return }
-                    // Pointless work while backgrounded. Not a secure-draw
-                    // guard: this controller has no inputView and only wires up
-                    // ESC, so it cannot present a keyboard. The panel's own
-                    // keyboard-bearing field (SidebarSearchField) carries that
-                    // gate.
-                    guard UIApplication.shared.applicationState != .background else { return }
-                    self.becomeFirstResponder()
+                    self?.claimEscapeResponderIfUnfocused()
                 }
             }
         } else {
@@ -461,6 +530,29 @@ class SidePanelOverlayViewController: UIViewController {
         guard unmountsContentWhenHidden, hostsLiveContent, !currentPresented else { return }
         hostingController.rootView = AnyView(EmptyView())
         hostsLiveContent = false
+    }
+}
+
+/// Lets the window's own controls beneath it (the side rail's items) take their taps.
+private final class SidePanelUncoveredTapCatcher: UIControl {
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        guard super.point(inside: point, with: event),
+              let content = window?.rootViewController?.view,
+              !isDescendant(of: content) else { return false }
+        var hit = content.hitTest(convert(point, to: content), with: event)
+        while let view = hit {
+            if view is UIControl { return false }
+            hit = view.superview
+        }
+        return true
+    }
+}
+
+/// Points the backdrop and panel leave uncovered reach the window beneath.
+private final class SidePanelOverlayRootView: UIView {
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        return hit === self ? nil : hit
     }
 }
 

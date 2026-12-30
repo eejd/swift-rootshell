@@ -18,9 +18,16 @@ import UIKit
 final class TailnetInAppEngine {
     static let shared = TailnetInAppEngine()
 
+    /// Posted on the main actor when the in-app Tailscale engine transitions to
+    /// `Running`, or carries traffic again after a suspension, so sessions
+    /// sleeping in reconnect backoff can retry right away.
+    static let didBecomeRunningNotification = Notification.Name("TailnetInAppEngineDidBecomeRunning")
+
     private static let logger = Logger(subsystem: "com.rootshell", category: "TailnetInApp")
 
     private(set) var status: TailnetStatus?
+    /// Observable even when an on-demand engine hasn't started yet.
+    private(set) var routingEnabled = TailnetRouting.shared.state.enabled
     /// The Go engine is up (in any login state).
     private(set) var isStarted = false
     private(set) var lastError: String?
@@ -30,6 +37,11 @@ final class TailnetInAppEngine {
     private(set) var connectedSince: Date?
     private var startTask: Task<Void, Error>?
     private var trafficTask: Task<Void, Never>?
+    /// Continuations awaiting `Running` (or early exit on `needsLogin`/`stop`).
+    private var readyWaiters: [UUID: CheckedContinuation<Bool, Never>] = [:]
+    /// Monotonically incremented with every `didBecomeRunningNotification`, so
+    /// callers can detect one that came while an error crossed actors.
+    private(set) var runningGeneration: UInt64 = 0
     #if canImport(ActivityKit) && !targetEnvironment(macCatalyst)
     private var feedsLiveActivity = false
     #endif
@@ -55,6 +67,7 @@ final class TailnetInAppEngine {
             MainActor.assumeIsolated {
                 let engine = TailnetInAppEngine.shared
                 engine.backgroundedAt = .now
+                TailnetRouting.shared.update { $0.shellProxy.invalidate() }
                 if engine.isStarted { Self.debugLog("entered background") }
             }
         }
@@ -70,6 +83,10 @@ final class TailnetInAppEngine {
         #if !targetEnvironment(macCatalyst)
         let away = backgroundedAt.map { ContinuousClock.now - $0 }
         backgroundedAt = nil
+        if TailnetRouting.shared.state.shellProxy.enabled {
+            TailnetRouting.shared.update { $0.shellProxy.invalidate() }
+            Task { await updateShellProxy() }
+        }
         #endif
         guard isStarted else { return }
         #if targetEnvironment(macCatalyst)
@@ -88,22 +105,32 @@ final class TailnetInAppEngine {
             return
         }
         resetTask = Task {
-            await resetSockets()
-            // After the reset, so the network check's rebind doesn't race it.
-            TailnetPathMonitor.shared.refresh()
+            let resetSucceeded = await resetSockets(away: away)
+            // After the reset, so a netmon rebind doesn't race BindClose/BindUpdate.
+            // When ResetSockets succeeded it already rebound and re-STUNned, so only
+            // push an event if the physical interface changed; on failure force a check.
+            if isStarted {
+                TailnetPathMonitor.shared.refresh(forceImmediate: !resetSucceeded)
+            }
             resetTask = nil
         }
         #endif
     }
 
     #if !targetEnvironment(macCatalyst)
-    private func resetSockets() async {
+    /// Returns true if sockets were rebound cleanly (or the engine was
+    /// restarted cleanly after a stuck reset); false on a bind/restart failure
+    /// so the caller forces a fallback network refresh.
+    private func resetSockets(away: Duration) async -> Bool {
         let started = ContinuousClock.now
         let stops = stopCount
         Self.debugLog("socket reset started")
         do {
-            try await TailnetGo.resetSockets()
+            try await TailnetGo.resetSockets(away: away)
             Self.debugLog("socket reset finished in \(ContinuousClock.now - started)")
+            // Also succeeds, doing nothing, while a stop() is closing the engine.
+            if stopCount == stops, TailnetGo.isRunning { noteRunning() }
+            return true
         } catch let error as TailnetGo.GoError where error.isResetStuck {
             // The engine is wedged; a fresh one replaces the force quit this
             // used to take. Sessions re-dial through it.
@@ -111,7 +138,7 @@ final class TailnetInAppEngine {
             // waited also called stop(); recovering would undo it.
             guard stopCount == stops else {
                 Self.debugLog("socket reset stuck; engine already stopped elsewhere")
-                return
+                return false
             }
             Self.logger.error("Tailscale socket reset stuck; restarting the engine")
             Self.debugLog("socket reset stuck; restarting the engine")
@@ -119,57 +146,80 @@ final class TailnetInAppEngine {
             let mode = TailnetModeSettings.load()
             guard stopCount == stops + 1, mode.effectiveMode == .rootshellOnly, mode.inAppEnabled else {
                 Self.debugLog("engine stopped elsewhere; not restarting")
-                return
+                return false
             }
             do {
                 try await start()
+                return true
             } catch is CancellationError {
                 Self.debugLog("restart overruled by a stop")
+                return false
             } catch {
                 lastError = error.localizedDescription
                 Self.debugLog("restart failed: \(error.localizedDescription)")
+                return false
             }
         } catch {
             Self.logger.error("Tailscale socket reset failed: \(error.localizedDescription, privacy: .public)")
             Self.debugLog("socket reset failed: \(error.localizedDescription)")
+            return false
         }
     }
     #endif
 
     // MARK: - Lifecycle
 
-    /// Applies saved settings at launch; without connect-on-demand a turned-on
-    /// engine starts right away.
+    /// Applies saved settings at launch; starts the engine immediately when
+    /// always-on is selected or any restored tab targets a tailnet host.
     func appDidLaunch() {
         syncRouting()
         let mode = TailnetModeSettings.load()
         guard mode.effectiveMode == .rootshellOnly, mode.inAppEnabled else { return }
-        Task {
-            await updateShellProxy()
-            if !mode.connectOnDemand { try? await start() }
-        }
+        Task { await updateShellProxy() }
+        prewarmIfNeeded(for: WindowStateManager.shared.pendingRestoration)
+    }
+
+    /// Starts the in-app engine ahead of session restoration when always-on is
+    /// configured or any restored tab targets a tailnet host, overlapping
+    /// control-plane login with window and PTY initialization.
+    func prewarmIfNeeded(for state: AppWindowState?) {
+        syncRouting()
+        guard !isStarted, startTask == nil else { return }
+        let mode = TailnetModeSettings.load()
+        guard mode.effectiveMode == .rootshellOnly, mode.inAppEnabled else { return }
+        let hosts = state?.restorableHosts ?? []
+        guard !mode.connectOnDemand || TailnetRouting.shared.shouldPrewarm(forHosts: hosts) else { return }
+        Self.debugLog(mode.connectOnDemand ? "prewarming for restored tailnet tabs" : "starting on launch")
+        Task { try? await start() }
     }
 
     /// Turns rootshell Only on and starts the engine, showing the login page
-    /// if it needs one.
-    func turnOn() async throws {
+    /// if it needs one. Widgets turn it on from the background, where a login
+    /// page would land on the Home Screen, and ask for sign-in themselves.
+    func turnOn(showsLogin: Bool = true) async throws {
         var mode = TailnetModeSettings.load()
         mode.inAppEnabled = true
         TailnetModeSettings.store(mode)
+        VPNStartController.reloadWidgetTimelines()
         syncRouting()
         do {
             try await start()
         } catch is CancellationError {
             return // Turned off again before it finished starting.
         }
+        // So VPN settings offers it back after a disconnect.
+        VPNLastConnected.record(VPNTailnetProfile.id)
+        VPNManager.shared.reloadLastVPN()
         await updateShellProxy()
-        TailnetLoginCoordinator.shared.watch()
+        if showsLogin { TailnetLoginCoordinator.shared.watch() }
     }
 
     func turnOff() async {
         var mode = TailnetModeSettings.load()
         mode.inAppEnabled = false
         TailnetModeSettings.store(mode)
+        setWidgetFailure(nil)
+        VPNStartController.reloadWidgetTimelines()
         syncRouting()
         await stop()
         await updateShellProxy()
@@ -183,7 +233,27 @@ final class TailnetInAppEngine {
         let task = Task { try await performStart(since: stops) }
         startTask = task
         defer { startTask = nil }
-        try await task.value
+        do {
+            try await task.value
+            setWidgetFailure(nil)
+        } catch let error where !(error is CancellationError) {
+            setWidgetFailure(error.localizedDescription)
+            throw error
+        }
+    }
+
+    /// Tailscale stays turned on after a failed start, so widgets need telling
+    /// that it isn't working.
+    private func setWidgetFailure(_ message: String?) {
+        let id = VPNTailnetProfile.id
+        if let message {
+            VPNWidgetFailure.record(VPNWidgetFailure(profileID: id, message: message))
+        } else if VPNWidgetFailure.read(id) != nil {
+            VPNWidgetFailure.clear(id)
+        } else {
+            return
+        }
+        VPNStartController.reloadWidgetTimelines()
     }
 
     /// stop() returns early while this is still starting; it bumps stopCount
@@ -193,6 +263,7 @@ final class TailnetInAppEngine {
         guard TailnetGo.isSupported else {
             throw TailnetGo.GoError(message: String(localized: "Tailscale isn't available in this build.", comment: "In-app Tailscale unsupported error"))
         }
+        guard let controlURL = VPNTailnetProfile.settings().normalizedControlURL else { throw VPNError.invalidControlURL }
         // One node key can't run in two processes.
         if TailnetPlatform.supportsWholeDevice {
             await VPNManager.shared.stopTailnetVPNAndWait()
@@ -208,6 +279,8 @@ final class TailnetInAppEngine {
             "acceptRoutes": settings.acceptRoutes,
             "exitNodeID": mode.exitNodeID ?? "",
             "exitNodeAllowLAN": mode.exitNodeAllowLAN,
+            "controlURL": controlURL,
+            "authKey": TailnetAuthKey.read() ?? "",
             "stateDir": stateDir,
         ]
         let json = String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
@@ -245,6 +318,7 @@ final class TailnetInAppEngine {
     func stop() async {
         stopCount += 1
         startTask?.cancel()
+        resolveReadyWaiters(running: false)
         guard isStarted else { return }
         Self.logger.info("Stopping in-app Tailscale")
         let started = ContinuousClock.now
@@ -256,6 +330,7 @@ final class TailnetInAppEngine {
         status = nil
         stopTrafficSampling()
         TailnetRouting.shared.update { $0.routedHosts = [] }
+        resolveReadyWaiters(running: false)
     }
 
     /// The Whole Device VPN is about to start with the same node key.
@@ -266,6 +341,7 @@ final class TailnetInAppEngine {
     /// Starts the engine if needed and waits for it to come online. False
     /// when it needs a sign-in (the login page is offered) or times out.
     func ensureRunning(timeout: Duration = .seconds(10)) async -> Bool {
+        guard !Task.isCancelled else { return false }
         if TailnetGo.isRunning { return true }
         do {
             try await start()
@@ -277,22 +353,71 @@ final class TailnetInAppEngine {
             Self.debugLog("ensureRunning start failed: \(error.localizedDescription)")
             return false
         }
-        let deadline = ContinuousClock.now + timeout
-        while ContinuousClock.now < deadline {
-            if TailnetGo.isRunning { return true }
+        guard !Task.isCancelled else { return false }
+        if TailnetGo.isRunning { return true }
+        if status?.needsLogin == true {
+            Self.logger.info("In-app Tailscale needs sign-in")
+            TailnetLoginCoordinator.shared.watch()
+            return false
+        }
+
+        let waiterID = UUID()
+        let timeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.finishReadyWaiter(id: waiterID, result: TailnetGo.isRunning)
+        }
+        defer { timeoutTask.cancel() }
+
+        let running = await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+                if Task.isCancelled {
+                    continuation.resume(returning: false)
+                    return
+                }
+                if TailnetGo.isRunning {
+                    continuation.resume(returning: true)
+                    return
+                }
+                if status?.needsLogin == true {
+                    Self.logger.info("In-app Tailscale needs sign-in")
+                    TailnetLoginCoordinator.shared.watch()
+                    continuation.resume(returning: false)
+                    return
+                }
+                readyWaiters[waiterID] = continuation
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                self?.finishReadyWaiter(id: waiterID, result: false)
+            }
+        }
+
+        guard !Task.isCancelled else { return false }
+        let finalRunning = running || TailnetGo.isRunning
+        if !finalRunning {
             if status?.needsLogin == true {
                 Self.logger.info("In-app Tailscale needs sign-in")
                 TailnetLoginCoordinator.shared.watch()
-                return false
+            } else {
+                Self.logger.error("In-app Tailscale not running after \(String(describing: timeout), privacy: .public) (state \(self.status?.state ?? "none", privacy: .public))")
+                Self.debugLog("not running after \(timeout) (state \(status?.state ?? "none"))")
             }
-            try? await Task.sleep(for: .milliseconds(200))
         }
-        let running = TailnetGo.isRunning
-        if !running {
-            Self.logger.error("In-app Tailscale not running after \(String(describing: timeout), privacy: .public) (state \(self.status?.state ?? "none", privacy: .public))")
-            Self.debugLog("not running after \(timeout) (state \(status?.state ?? "none"))")
+        return finalRunning
+    }
+
+    private func finishReadyWaiter(id: UUID, result: Bool) {
+        guard let continuation = readyWaiters.removeValue(forKey: id) else { return }
+        continuation.resume(returning: result)
+    }
+
+    private func resolveReadyWaiters(running: Bool) {
+        guard !readyWaiters.isEmpty else { return }
+        let waiters = readyWaiters
+        readyWaiters.removeAll()
+        for continuation in waiters.values {
+            continuation.resume(returning: running)
         }
-        return running
     }
 
     // MARK: - Commands
@@ -355,13 +480,33 @@ final class TailnetInAppEngine {
         if newStatus?.state != status?.state {
             Self.debugLog("state \(newStatus?.state ?? "none")")
         }
+        let wasRegistered = status?.registered == true
+        let wasRunning = status?.isRunning == true
         status = newStatus
         updateTrafficSampling()
         guard let newStatus else { return }
-        VPNTailnetProfile.recordBackendState(newStatus.state)
+        // Registered: the auth key is spent or unneeded.
+        if newStatus.registered == true, !wasRegistered { TailnetAuthKey.clear() }
+        if VPNTailnetProfile.recordBackendState(newStatus.state) {
+            VPNStartController.reloadWidgetTimelines()
+        }
         if newStatus.isRunning {
             cachePeers(newStatus)
+            resolveReadyWaiters(running: true)
+            if !wasRunning {
+                noteRunning()
+            }
+        } else if newStatus.needsLogin {
+            // Only wake active `ensureRunning()` callers (which will start the
+            // login watcher themselves). Passive status polls from Settings must
+            // not reopen a dismissed sign-in sheet or restart after sign-out.
+            resolveReadyWaiters(running: false)
         }
+    }
+
+    private func noteRunning() {
+        runningGeneration &+= 1
+        NotificationCenter.default.post(name: Self.didBecomeRunningNotification, object: nil)
     }
 
     // MARK: - Traffic
@@ -433,28 +578,12 @@ final class TailnetInAppEngine {
     func syncRouting() {
         let mode = TailnetModeSettings.load()
         TailnetRouting.shared.update { TailnetRouting.apply(mode, to: &$0) }
+        routingEnabled = TailnetRouting.shared.state.enabled
     }
 
     /// Starts the loopback proxy local-shell tools use, or stops it.
     func updateShellProxy() async {
-        let mode = TailnetModeSettings.load()
-        let wanted = mode.effectiveMode == .rootshellOnly && mode.inAppEnabled && mode.useInLocalShell
-        guard wanted, TailnetGo.isSupported else {
-            await TailnetGo.stopProxy()
-            TailnetRouting.shared.update { $0.shellProxyEnvironment = nil }
-            return
-        }
-        do {
-            let info = try await TailnetGo.startProxy()
-            let env = [
-                "ALL_PROXY": "socks5h://\(info.user):\(info.pass)@127.0.0.1:\(info.port)",
-                "NO_PROXY": "localhost,127.0.0.1,::1",
-            ]
-            TailnetRouting.shared.update { $0.shellProxyEnvironment = env }
-        } catch {
-            Self.logger.error("Tailscale shell proxy failed: \(error.localizedDescription, privacy: .public)")
-            TailnetRouting.shared.update { $0.shellProxyEnvironment = nil }
-        }
+        await TailnetGo.updateShellProxy()
     }
 
     // MARK: - Peer cache

@@ -71,6 +71,8 @@ nonisolated struct VPNSharedProfileSnapshot: Codable, Identifiable, Sendable, Ha
     var transportType: VPNSharedTransportType
     var auth: VPNSharedProfileAuth
     var jumpHost: VPNSharedJumpHostSnapshot?
+    // Hops after jumpHost, in order. Optional so mirrors from older builds decode.
+    var extraJumpHosts: [VPNSharedJumpHostSnapshot]? = nil
     var trzszMode: String?
     var trzszUDPPortMin: Int?
     var trzszUDPPortMax: Int?
@@ -85,6 +87,13 @@ nonisolated struct VPNSharedProfileSnapshot: Codable, Identifiable, Sendable, Ha
     var isBackgroundStartable: Bool
     var hostKey: VPNPinnedHostKey?
     var trustedCAKeys: [String]?
+}
+
+nonisolated extension VPNSharedProfileSnapshot {
+    /// Every jump hop in connection order.
+    var jumpChain: [VPNSharedJumpHostSnapshot] {
+        jumpHost.map { [$0] + (extraJumpHosts ?? []) } ?? []
+    }
 }
 
 private nonisolated struct VPNSharedProfileStorePayload: Codable, Sendable {
@@ -109,10 +118,11 @@ nonisolated enum VPNSharedProfileStore {
         containerURL?.appendingPathComponent(fileName)
     }
 
-    static func write(_ profiles: [VPNSharedProfileSnapshot]) {
+    /// Returns whether the file was written.
+    static func write(_ profiles: [VPNSharedProfileSnapshot]) -> Bool {
         guard let fileURL else {
             logger.error("App group container unavailable for VPN shared profile write")
-            return
+            return false
         }
 
         let payload = VPNSharedProfileStorePayload(
@@ -128,8 +138,10 @@ nonisolated enum VPNSharedProfileStore {
             encoder.dateEncodingStrategy = .iso8601
             let data = try encoder.encode(payload)
             try data.write(to: fileURL, options: .atomic)
+            return true
         } catch {
             logger.error("Failed to write VPN shared profiles: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -261,6 +273,8 @@ nonisolated struct VPNTailnetSettings: Codable, Sendable, Hashable {
     var rules: [VPNRoutingRule] = []
     /// Resolvers for names Tailscale doesn't own; empty uses public defaults.
     var dnsServers: [String] = []
+    /// Coordination server, such as Headscale; empty uses Tailscale's.
+    var controlURL: String = ""
 
     init() {}
 
@@ -272,6 +286,22 @@ nonisolated struct VPNTailnetSettings: Codable, Sendable, Hashable {
         sendAllViaSSH = try c.decodeIfPresent(Bool.self, forKey: .sendAllViaSSH) ?? false
         rules = try c.decodeIfPresent([VPNRoutingRule].self, forKey: .rules) ?? []
         dnsServers = try c.decodeIfPresent([String].self, forKey: .dnsServers) ?? []
+        controlURL = try c.decodeIfPresent(String.self, forKey: .controlURL) ?? ""
+    }
+
+    /// `controlURL` as the engine takes it: "" for Tailscale's server, nil when
+    /// it isn't an https URL. Plain http would let an on-path attacker swap the
+    /// server's Noise key and read the auth key. A bare host gets https://.
+    var normalizedControlURL: String? {
+        let trimmed = controlURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        guard var parts = URLComponents(string: trimmed.contains("://") ? trimmed : "https://" + trimmed),
+              parts.scheme?.lowercased() == "https",
+              parts.host?.isEmpty == false, parts.user == nil, parts.query == nil, parts.fragment == nil
+        else { return nil }
+        parts.scheme = "https"
+        while parts.path.hasSuffix("/") { parts.path.removeLast() }
+        return parts.string
     }
 }
 
@@ -403,6 +433,8 @@ nonisolated enum VPNTailnetProfile {
         storeLoginState(login)
         return (login.state == "Running") != (previous.state == "Running")
             || login.needsLogin != previous.needsLogin
+            // Signing in and waiting for approval read differently.
+            || (login.needsLogin && login.state != previous.state)
             || login.signedIn != previous.signedIn
     }
     /// The egress profile's snapshot, kept apart from vpn_profiles.json so a
@@ -421,15 +453,23 @@ nonisolated enum VPNTailnetProfile {
             .appendingPathComponent(egressFileName)
     }
 
-    static func storeEgress(_ snapshot: VPNSharedProfileSnapshot?) {
-        guard let egressFileURL else { return }
-        guard let snapshot else {
-            try? FileManager.default.removeItem(at: egressFileURL)
-            return
+    /// Returns whether the file now matches `snapshot`.
+    static func storeEgress(_ snapshot: VPNSharedProfileSnapshot?) -> Bool {
+        guard let egressFileURL else { return false }
+        do {
+            guard let snapshot else {
+                try FileManager.default.removeItem(at: egressFileURL)
+                return true
+            }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            try encoder.encode(snapshot).write(to: egressFileURL, options: .atomic)
+            return true
+        } catch CocoaError.fileNoSuchFile where snapshot == nil {
+            return true
+        } catch {
+            return false
         }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try? encoder.encode(snapshot).write(to: egressFileURL, options: .atomic)
     }
 
     static func settings() -> VPNTailnetSettings {
@@ -633,5 +673,45 @@ nonisolated enum TailnetKeychainState {
 
     static func deleteAll() {
         SecItemDelete(AppIdentifiers.scopedKeychain(baseQuery(nil)) as CFDictionary)
+    }
+}
+
+/// A key that signs a new device in without the login page, such as a
+/// Headscale pre-auth key. Deleted once the device is signed in.
+nonisolated enum TailnetAuthKey {
+    private static var query: [String: Any] {
+        [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.rootshell.tailscale.authkey",
+            kSecAttrAccessGroup as String: AppIdentifiers.keychainAccessGroup,
+        ]
+    }
+
+    static func read() -> String? {
+        var query = query
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data, let key = String(data: data, encoding: .utf8), !key.isEmpty
+        else { return nil }
+        return key
+    }
+
+    /// An empty key clears it.
+    static func store(_ key: String) {
+        let key = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return clear() }
+        let data = Data(key.utf8)
+        if SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecItemNotFound {
+            var add = query
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    static func clear() {
+        SecItemDelete(query as CFDictionary)
     }
 }

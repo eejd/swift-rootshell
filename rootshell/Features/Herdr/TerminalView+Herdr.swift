@@ -50,11 +50,22 @@ extension Ghostty.TerminalView {
     }
 
     func finishHerdrReturnToLive() {
+        guard enclosingTerminalScrollView?.isUserActivelyScrolling != true else {
+            cancelHerdrReturnToLive()
+            return
+        }
         _ = cancelMomentumScrolling()
         enclosingTerminalScrollView?.prepareHerdrReturnToLive()
-        // Let the next core scrollbar sample synchronize UIKit. Sending a
-        // scroll_to_row based on a pre-replay sample would undo this jump.
+        // Pin the active screen to live bottom synchronously before reading back
+        // its scrollbar, so UIKit synchronizes even when Ghostty was already at
+        // the bottom after a snapshot replay (where scroll_to_bottom emits no
+        // new GHOSTTY_ACTION_SCROLLBAR).
+        if let surface {
+            ghostty_surface_scroll_to_row_smooth(surface, UInt.max, 0)
+        }
         _ = performAction("scroll_to_bottom")
+        synchronizeScrollbarFromSurfaceIfNeeded(notify: false)
+        enclosingTerminalScrollView?.synchronizeToTerminalScrollbar()
     }
 
 
@@ -68,7 +79,7 @@ extension Ghostty.TerminalView {
             herdrGatewayHost?.view.removeFromSuperview()
             herdrGatewayHost?.removeFromParent()
             herdrGatewayHost = nil
-            rendererLayer?.isHidden = false
+            if !showsRexGatewayCard { rendererLayer?.isHidden = false }
             return
         }
         if herdrGatewayHost == nil {
@@ -203,6 +214,17 @@ extension Ghostty.TerminalView {
     /// gateway. Panes and unrelated splits have no controller and are unaffected.
     @discardableResult
     func detachHerdrGatewayIfCovered() -> Bool {
+        if let controller = RexController.controller(forGateway: uuid), controller.showsGatewayCard {
+            // Escape belongs to the dialog, including during its dismissal.
+            guard !controller.isPresentingGatewayDialog, !gatewayDialogOwnsKeyboard else { return true }
+            controller.disconnect()
+            return true
+        }
+        if let controller = herdrCoreController, controller.showsGatewayCard {
+            guard !gatewayDialogOwnsKeyboard else { return true }
+            controller.detach()
+            return true
+        }
         guard let controller = herdrController, controller.showsGatewayStatus else { return false }
         controller.detach(closeGateway: false)
         return true
@@ -212,16 +234,12 @@ extension Ghostty.TerminalView {
     /// rest would click, select, or scroll a shell the user cannot see.
     func herdrGatewayAllowsGesture(_ gesture: UIGestureRecognizer) -> Bool {
         if isTrackpadTabSwipeGesture(gesture) { return true }
-        #if !targetEnvironment(macCatalyst)
-        return gesture === appTabSwipePanGesture
-            || gesture === tabSwipeLeftGesture
-            || gesture === tabSwipeRightGesture
-            || gesture === twoFingerTapGesture
-            || gesture === twoFingerLongPressGesture
-            || gesture === pinchZoomGesture
-        #else
-        return false
-        #endif
+        return gesture === navigationGestures.tabPan
+            || gesture === navigationGestures.left
+            || gesture === navigationGestures.right
+            || gesture === navigationGestures.menu
+            || gesture === navigationGestures.newTab
+            || gesture === navigationGestures.pinch
     }
 
     /// Fixed space outside the grid. TerminalScrollView pins the terminal to
@@ -234,7 +252,8 @@ extension Ghostty.TerminalView {
             paddingX: PaddingManager.shared.effectivePaddingX,
             paddingY: PaddingManager.shared.effectivePaddingY,
             scale: scale,
-            bottomInsetPixels: currentBottomInsetPixels()
+            bottomInsetPixels: visibleBottomInsetPixels(),
+            topInsetPixels: currentTopInsetPixels()
         )
     }
 

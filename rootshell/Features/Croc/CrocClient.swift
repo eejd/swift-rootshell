@@ -153,7 +153,8 @@ nonisolated final class CrocClient: @unchecked Sendable {
             hashAlgorithm: options.hashAlgorithm,
             zipFolder: options.zipFolder,
             gitIgnore: options.gitIgnore,
-            exclude: options.exclude
+            exclude: options.exclude,
+            workingDirectory: options.workingDirectory
         )
         filesToTransfer = files
         emptyFoldersToTransfer = emptyFolders
@@ -781,8 +782,8 @@ nonisolated final class CrocClient: @unchecked Sendable {
                     }
                 }
 
-                let chunkMap = CrocReceiver.chunkRangesToChunks(request.currentFileChunkRanges)
                 let file = filesToTransfer[request.filesToTransferCurrentNum]
+                let chunkMap = try CrocReceiver.chunkRangesToChunks(request.currentFileChunkRanges, fileSize: file.size)
                 let fileIdx = request.filesToTransferCurrentNum
 
                 phase = .transferringData(fileIndex: fileIdx, totalFiles: filesToTransfer.count, progress: 0)
@@ -947,8 +948,9 @@ nonisolated final class CrocClient: @unchecked Sendable {
                     fileIndex += 1
                     continue
                 } else if !options.overwrite && !options.sendingText {
-                    let missingChunks = CrocReceiver.chunkRangesToChunks(
-                        CrocReceiver.missingChunks(at: destPath, fileSize: file.size, chunkSize: CrocConstants.chunkSize)
+                    let missingChunks = try CrocReceiver.chunkRangesToChunks(
+                        CrocReceiver.missingChunks(at: destPath, fileSize: file.size, chunkSize: CrocConstants.chunkSize),
+                        fileSize: file.size
                     )
                     let percentDone = 100 - (Double(missingChunks.count * CrocConstants.chunkSize) / Double(max(file.size, 1)) * 100)
                     let formattedPercent = String(format: "%.1f", percentDone)
@@ -968,7 +970,7 @@ nonisolated final class CrocClient: @unchecked Sendable {
 
             // Calculate missing chunks for resume support
             let chunkRanges = CrocReceiver.missingChunks(at: destPath, fileSize: file.size, chunkSize: CrocConstants.chunkSize)
-            currentFileChunks = CrocReceiver.chunkRangesToChunks(chunkRanges).sorted().map { Int64($0) }
+            currentFileChunks = try CrocReceiver.chunkRangesToChunks(chunkRanges, fileSize: file.size).sorted().map { Int64($0) }
 
             // Open file and set up state for long-lived data tasks.
             // Lock protects against concurrent data task access.
@@ -1125,7 +1127,13 @@ nonisolated final class CrocClient: @unchecked Sendable {
                         break
                     }
                     if !self.options.noCompress {
-                        payload = CrocCompression.decompress(payload)
+                        do {
+                            payload = try CrocCompression.decompress(payload, limit: CrocConstants.tcpBufferSize)
+                        } catch {
+                            Self.logger.error("data channel decompress failed: \(error.localizedDescription)")
+                            self.failReceive(error)
+                            break
+                        }
                     }
                     guard payload.count > 8 else { continue }
 
@@ -1232,9 +1240,10 @@ nonisolated final class CrocClient: @unchecked Sendable {
     // MARK: - Helpers
 
     private func findOpenPorts(starting: Int, count: Int) -> [Int] {
+        guard starting <= Int(in_port_t.max) else { return [] }
         var openPorts: [Int] = []
 
-        for port in starting..<(starting + 200) {
+        for port in starting..<(starting + CrocConstants.portSearchWindow) {
             guard let candidatePort = in_port_t(exactly: port) else { continue }
             let socketFD = socket(AF_INET, SOCK_STREAM, 0)
             if socketFD < 0 {

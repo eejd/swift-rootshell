@@ -38,6 +38,7 @@ protocol TerminalSurfaceHost: AnyObject {
     var surfaceLogFrequentLayout: Bool { get }
     var surfaceSuppressBottomInsetUpdatesForScrollRubberBand: Bool { get }
     var surfaceCurrentBottomInsetPixels: Double { get }
+    var surfaceCurrentTopInsetPixels: Double { get }
 
     func surfaceControllerDidSetSurface(_ surface: ghostty_surface_t?)
     func surfaceRegisterForScrollbackPersistence()
@@ -60,6 +61,7 @@ final class TerminalSurfaceController: NSObject {
     private(set) var surface: ghostty_surface_t?
     var slaveFd: Int32 = -1
     var responseFd: Int32 = -1
+    private(set) var responseReceiptTracker: TerminalResponseReceiptTracker?
 
     private(set) var hasRenderedFirstFrame = false
     /// The frame the layer showed when the pane was occluded or re-shown. The
@@ -77,6 +79,7 @@ final class TerminalSurfaceController: NSObject {
     private var lastSentSize: TerminalPTY.TerminalSize?
     private var lastSizedSessionID: ObjectIdentifier?
     private var lastBottomInsetPx: Double = -1
+    private var lastTopInsetPx: Double = -1
     private var suppressSizeUpdates = false
 
     init(host: TerminalSurfaceHost) {
@@ -111,10 +114,11 @@ final class TerminalSurfaceController: NSObject {
         return true
     }
 
-    func invalidateCachedSize() {
+    /// `keepingSentGrid` leaves the session alone unless the grid really changes.
+    func invalidateCachedSize(keepingSentGrid: Bool = false) {
         lastFramebufferSize = nil
         lastContentScaleFactor = nil
-        lastSentSize = nil
+        if !keepingSentGrid { lastSentSize = nil }
     }
 
     /// A pipe-backed surface sizes its session from the pty_resize action,
@@ -280,7 +284,7 @@ final class TerminalSurfaceController: NSObject {
         staleFrameContents = nil
         if failOpen {
             Ghostty.logger.warning("First frame poll timed out; treating surface as rendered")
-            if host.surfaceIsTmuxPane {
+            if host.surfaceIsTmuxPane || host.surfaceRequiresHerdrFirstFrameGeometry {
                 host.surfaceFirstFrameDidFailOpen()
             }
         }
@@ -339,6 +343,7 @@ final class TerminalSurfaceController: NSObject {
             &cfg)
 
         guard let surface else {
+            if let userdata = cfg.userdata { Ghostty.SurfaceCallbackContext.release(userdata) }
             Ghostty.logger.error("Failed to create tmux pane surface (window=\(binding.windowId) pane=\(binding.paneId))")
             TmuxDebugLogger.shared.event("PANE", "create FAILED win=\(binding.windowId) pane=\(binding.paneId)")
             return
@@ -347,11 +352,9 @@ final class TerminalSurfaceController: NSObject {
         installSurface(surface)
 
         if let controller = TmuxController.controller(forOwnerSurface: binding.parentSurface),
-           let target = controller.overrideFontSize(forWindowId: binding.windowId) {
-            let delta = Int((target - FontManager.shared.currentFontSize).rounded())
-            if delta != 0 {
-                host.surfaceGhosttyApp?.changeFontSize(surface: surface, delta: delta)
-            }
+           let target = controller.overrideFontSize(forWindowId: binding.windowId),
+           target != FontManager.shared.currentFontSize {
+            host.surfaceGhosttyApp?.setFontSize(surface: surface, points: target)
         }
 
         setInitialOcclusion(on: surface)
@@ -368,12 +371,22 @@ final class TerminalSurfaceController: NSObject {
             return
         }
 
+        // `parentSurface` is a raw pointer that can outlive its gateway, and its
+        // address can be reused. (id=tmux-stale-parent-surface)
+        if let binding = host.surfaceTmuxPaneBinding,
+           host.surfaceGhosttyApp?.surfaceView(for: binding.parentSurface)?.uuid != binding.parentUUID {
+            Ghostty.logger.error("Cannot create tmux pane surface: gateway is gone (window=\(binding.windowId) pane=\(binding.paneId))")
+            return
+        }
+
         var surfaceCfg = ghostty_surface_config_new()
         surfaceCfg.platform_tag = GHOSTTY_PLATFORM_IOS
         surfaceCfg.platform = ghostty_platform_u(ios: ghostty_platform_ios_s(
             uiview: Unmanaged.passUnretained(host.surfaceView).toOpaque()
         ))
-        surfaceCfg.userdata = Unmanaged.passUnretained(host.surfaceUserdata).toOpaque()
+        // Released by SurfaceCallbackContext.freeSurface, or right away if the
+        // constructor returns nil.
+        surfaceCfg.userdata = Ghostty.SurfaceCallbackContext.retainedUserdata(for: host.surfaceUserdata)
         surfaceCfg.scale_factor = host.surfaceView.contentScaleFactor
 
         // Ghostty starts its renderer thread before the constructor returns.
@@ -400,6 +413,7 @@ final class TerminalSurfaceController: NSObject {
         Ghostty.logger.info("ghostty_surface_new returned: \(newSurface != nil ? "success" : "nil")")
 
         guard let newSurface else {
+            if let userdata = surfaceCfg.userdata { Ghostty.SurfaceCallbackContext.release(userdata) }
             Ghostty.logger.error("Failed to create ghostty surface - ghostty_surface_new returned nil")
             return
         }
@@ -409,6 +423,13 @@ final class TerminalSurfaceController: NSObject {
 
         slaveFd = ghostty_surface_get_slave_fd(newSurface)
         responseFd = ghostty_surface_response_read_fd(newSurface)
+        if responseFd >= 0,
+           let tracker = Ghostty.SurfaceCallbackContext.receiptTracker(fromUserdata: surfaceCfg.userdata) {
+            ghostty_surface_set_response_receipt_target(newSurface, tracker.ringPointer)
+            responseReceiptTracker = tracker
+        } else {
+            responseReceiptTracker = nil
+        }
         host.surfaceOutputPipeline.configure(fd: slaveFd)
 
         if slaveFd >= 0 && responseFd >= 0 {
@@ -436,6 +457,9 @@ final class TerminalSurfaceController: NSObject {
         #endif
         Ghostty.logger.info("PTY and shell setup initiated")
 
+        // Session setup can tear the surface down (a received transfer whose
+        // ticket is gone removes its tab); its free is already queued.
+        guard surface == newSurface else { return }
         setInitialOcclusion(on: newSurface)
         startFirstFramePolling()
     }
@@ -497,8 +521,8 @@ final class TerminalSurfaceController: NSObject {
             Ghostty.logger.info("Surface config: Shell-launched Trzsz session - using external I/O (QUIC)")
         case .trzszTransfer:
             Ghostty.logger.info("Surface config: Trzsz transfer - using external I/O (QUIC)")
-        case .vnc:
-            Ghostty.logger.warning("Surface config: VNC on a terminal surface - handled by a VNC pane, not expected here")
+        case .vnc, .kvm, .browser:
+            Ghostty.logger.warning("Surface config: remote screen on a terminal surface - handled by its own pane, not expected here")
         }
     }
 
@@ -545,26 +569,71 @@ final class TerminalSurfaceController: NSObject {
         Ghostty.logger.info("Initial occlusion set: visible=\(visible)")
     }
 
-    func updateBottomInset() {
+    /// Insets held for the size push that follows in the same layout pass.
+    private var pendingInsets: (bottom: Double, top: Double)?
+
+    private nonisolated struct HeldInsets: Sendable {
+        let bottom: Double
+        let top: Double
+        /// Set after the size when the size grows, before it when it shrinks.
+        let afterSize: Bool
+    }
+
+    /// False while the window presents on an external display: its terminals lay
+    /// out at the display's size, which the keyboard never moves, so the
+    /// keyboard and overlay resize gates below would only drop real resizes.
+    private var keyboardMovesSize: Bool {
+        ExternalDisplayPresentation.contentScale(forWindow: host.surfaceWindowID) == nil
+    }
+
+    /// `deferringToSize`: the caller pushes the size next. When that size will
+    /// change too, both go in one block, so the grid never passes through a
+    /// size neither the old nor the new layout has (a glass toolbar's underlap
+    /// grows the drawable and the inset by the same amount).
+    func updateBottomInset(deferringToSize: Bool = false) {
         guard let surface else { return }
         guard !host.surfaceSuppressBottomInsetUpdatesForScrollRubberBand else { return }
         // Insets change the terminal's row count too. Keep them under the
         // same transition gates as the framebuffer size, otherwise a skipped
         // size update can still reflow the grid at the old dimensions.
         guard !sizeUpdatesSuppressed else { return }
-        if lastFramebufferSize != nil, KeyboardTracker.shared.isKeyboardAnimating { return }
+        if keyboardMovesSize, lastFramebufferSize != nil, KeyboardTracker.shared.isHoldingResizesForKeyboard { return }
         // The overlay round trip's safe-area shuffle moves this inset in
         // lockstep with the (dropped) size change — applying it against the
         // unchanged surface size would reflow the grid on its own. Dropped
         // together with the size (never-sized surfaces exempt); the
         // latch-release flush re-applies both.
-        if lastFramebufferSize != nil,
+        if keyboardMovesSize, lastFramebufferSize != nil,
            KeyboardTracker.shared.isPreservingKeyboardForOverlay(in: host.surfaceView.window) {
             return
         }
+        // The top inset rides the same gates and dedupe.
         let insetPx = host.surfaceCurrentBottomInsetPixels
-        if abs(insetPx - lastBottomInsetPx) < 0.5 { return }
+        let topInsetPx = host.surfaceCurrentTopInsetPixels
+        if abs(insetPx - lastBottomInsetPx) < 0.5, abs(topInsetPx - lastTopInsetPx) < 0.5 { return }
         lastBottomInsetPx = insetPx
+        lastTopInsetPx = topInsetPx
+        #if !targetEnvironment(macCatalyst)
+        if deferringToSize, let last = lastFramebufferSize {
+            let scale = host.surfaceView.contentScaleFactor
+            let size = host.surfaceView.bounds.size
+            if last.width != UInt32(size.width * scale) || last.height != UInt32(size.height * scale) {
+                pendingInsets = (insetPx, topInsetPx)
+                return
+            }
+        }
+        #endif
+        pushInsets(surface: surface, bottom: insetPx, top: topInsetPx)
+    }
+
+    /// Applies insets the size push did not take, so none is ever lost.
+    private func flushPendingInsets() {
+        guard let insets = pendingInsets, let surface else { return }
+        pendingInsets = nil
+        pushInsets(surface: surface, bottom: insets.bottom, top: insets.top)
+    }
+
+    private func pushInsets(surface: ghostty_surface_t, bottom insetPx: Double, top topInsetPx: Double) {
         // An inset can change rows without changing framebuffer bounds. The
         // size cache may then skip setSize, so notify the session here too;
         // updatePTYSize deduplicates an unchanged grid. A pipe-backed surface
@@ -572,23 +641,39 @@ final class TerminalSurfaceController: NSObject {
         // so sending here would race ahead of the grid.
         let sizesFromAction = sizesSessionFromPtyResizeAction
         #if targetEnvironment(macCatalyst)
+        ghostty_surface_set_top_inset(surface, topInsetPx)
         ghostty_surface_set_bottom_inset(surface, insetPx)
         if !sizesFromAction { host.surfaceUpdatePTYSize() }
         #else
         nonisolated(unsafe) let surfacePtr = surface
-        nonisolated(unsafe) let hostRef = host
-        Ghostty.TerminalView.ghosttyAPIQueue.async { [weak self] in
-            guard self != nil else { return }
+        onAPIQueue { [weak self] _ in
+            ghostty_surface_set_top_inset(surfacePtr, topInsetPx)
             ghostty_surface_set_bottom_inset(surfacePtr, insetPx)
             guard !sizesFromAction else { return }
-            Task { @MainActor in
-                hostRef.surfaceUpdatePTYSize()
+            Task { @MainActor [weak self] in
+                self?.liveHost?.surfaceUpdatePTYSize()
             }
         }
         #endif
     }
 
+    #if !targetEnvironment(macCatalyst)
+    /// Runs `work` on the API queue without the block owning the host. The
+    /// retain is dropped on main, so the view and its gesture recognizers
+    /// never deallocate on the API queue.
+    private func onAPIQueue(_ work: @escaping @Sendable (any TerminalSurfaceHost) -> Void) {
+        let retained = Unmanaged.passRetained(host as AnyObject)
+        nonisolated(unsafe) unowned(unsafe) let hostRef = host
+        Ghostty.TerminalView.ghosttyAPIQueue.async {
+            defer { DispatchQueue.main.async { retained.release() } }
+            work(hostRef)
+        }
+    }
+    #endif
+
     func sizeDidChange(_ size: CGSize) {
+        // Any inset held for this push still lands if a gate below skips it.
+        defer { flushPendingInsets() }
         guard let surface else {
             Ghostty.logger.warning("sizeDidChange called but surface is nil")
             return
@@ -618,11 +703,11 @@ final class TerminalSurfaceController: NSObject {
         // Never drop a never-sized surface's first size (same rule as the
         // overlay-preservation guard below): its grid is at default dims and
         // wrong no matter what. A tab opened or first displayed while a
-        // keyboard transition is in flight — including the minimized-keyboard
+        // keyboard transition is settling — including the minimized-keyboard
         // pill a pencil tap summons — otherwise renders a default-sized grid
         // with the theme background filling the rest of the drawable.
-        if lastFramebufferSize != nil, KeyboardTracker.shared.isKeyboardAnimating {
-            Ghostty.logger.debug("sizeDidChange: SKIPPED during keyboard animation (size=\(size.width)x\(size.height))")
+        if keyboardMovesSize, lastFramebufferSize != nil, KeyboardTracker.shared.isHoldingResizesForKeyboard {
+            Ghostty.logger.debug("sizeDidChange: HELD for keyboard settle (size=\(size.width)x\(size.height))")
             return
         }
 
@@ -634,7 +719,7 @@ final class TerminalSurfaceController: NSObject {
         // .overlayKeyboardPreservationEnded and the flush self-dedupes when
         // bounds returned to the size last sent. Never drop a never-sized
         // surface's first size (tab created while an overlay is open).
-        if lastFramebufferSize != nil,
+        if keyboardMovesSize, lastFramebufferSize != nil,
            KeyboardTracker.shared.isPreservingKeyboardForOverlay(in: host.surfaceView.window) {
             return
         }
@@ -682,6 +767,7 @@ final class TerminalSurfaceController: NSObject {
             return
         }
 
+        let previousHeight = lastFramebufferSize?.height
         lastFramebufferSize = (width: framebufferWidth, height: framebufferHeight)
         lastContentScaleFactor = scale
         host.surfaceGeometryDidChange()
@@ -702,6 +788,11 @@ final class TerminalSurfaceController: NSObject {
         }
 
         let needsRestore = host.surfacePendingScrollbackRestoreForLayout
+        // Grow first, then trim, so the grid never passes through a smaller size.
+        let insets = pendingInsets.map {
+            HeldInsets(bottom: $0.bottom, top: $0.top, afterSize: framebufferHeight > (previousHeight ?? 0))
+        }
+        pendingInsets = nil
 
         if previousScale == nil || previousScale != scale {
             setContentScaleAndSize(
@@ -709,7 +800,8 @@ final class TerminalSurfaceController: NSObject {
                 scale: scale,
                 framebufferWidth: framebufferWidth,
                 framebufferHeight: framebufferHeight,
-                needsRestore: needsRestore
+                needsRestore: needsRestore,
+                insets: insets
             )
             return
         }
@@ -718,7 +810,8 @@ final class TerminalSurfaceController: NSObject {
             surface: surface,
             framebufferWidth: framebufferWidth,
             framebufferHeight: framebufferHeight,
-            needsRestore: needsRestore
+            needsRestore: needsRestore,
+            insets: insets
         )
     }
 
@@ -727,7 +820,8 @@ final class TerminalSurfaceController: NSObject {
         scale: CGFloat,
         framebufferWidth: UInt32,
         framebufferHeight: UInt32,
-        needsRestore: Bool
+        needsRestore: Bool,
+        insets: HeldInsets? = nil
     ) {
         #if targetEnvironment(macCatalyst)
         guard !host.surfaceTmuxDetachInProgressAtomic else { return }
@@ -740,12 +834,10 @@ final class TerminalSurfaceController: NSObject {
         }
         #else
         nonisolated(unsafe) let surfacePtr = surface
-        nonisolated(unsafe) let hostRef = host
-        Ghostty.TerminalView.ghosttyAPIQueue.async { [weak self] in
-            guard self != nil else { return }
-            guard hostRef.surfaceTmuxDetachInProgressAtomic != true else { return }
+        onAPIQueue { [weak self] hostRef in
+            guard !hostRef.surfaceTmuxDetachInProgressAtomic else { return }
             ghostty_surface_set_content_scale(surfacePtr, scale, scale)
-            ghostty_surface_set_size(surfacePtr, framebufferWidth, framebufferHeight)
+            Self.setSize(surfacePtr, framebufferWidth, framebufferHeight, insets: insets)
             Task { @MainActor [weak self] in
                 self?.completeSurfaceResize(needsRestore: needsRestore)
             }
@@ -757,7 +849,8 @@ final class TerminalSurfaceController: NSObject {
         surface: ghostty_surface_t,
         framebufferWidth: UInt32,
         framebufferHeight: UInt32,
-        needsRestore: Bool
+        needsRestore: Bool,
+        insets: HeldInsets? = nil
     ) {
         #if targetEnvironment(macCatalyst)
         guard !host.surfaceTmuxDetachInProgressAtomic else { return }
@@ -769,11 +862,9 @@ final class TerminalSurfaceController: NSObject {
         }
         #else
         nonisolated(unsafe) let surfacePtr = surface
-        nonisolated(unsafe) let hostRef = host
-        Ghostty.TerminalView.ghosttyAPIQueue.async { [weak self] in
-            guard self != nil else { return }
-            guard hostRef.surfaceTmuxDetachInProgressAtomic != true else { return }
-            ghostty_surface_set_size(surfacePtr, framebufferWidth, framebufferHeight)
+        onAPIQueue { [weak self] hostRef in
+            guard !hostRef.surfaceTmuxDetachInProgressAtomic else { return }
+            Self.setSize(surfacePtr, framebufferWidth, framebufferHeight, insets: insets)
             Task { @MainActor [weak self] in
                 self?.completeSurfaceResize(needsRestore: needsRestore)
             }
@@ -781,9 +872,23 @@ final class TerminalSurfaceController: NSObject {
         #endif
     }
 
+    /// One block on the API queue: no size update is reported in between.
+    private nonisolated static func setSize(_ surface: ghostty_surface_t, _ width: UInt32, _ height: UInt32,
+                                            insets: HeldInsets?) {
+        if let insets, !insets.afterSize {
+            ghostty_surface_set_top_inset(surface, insets.top)
+            ghostty_surface_set_bottom_inset(surface, insets.bottom)
+        }
+        ghostty_surface_set_size(surface, width, height)
+        if let insets, insets.afterSize {
+            ghostty_surface_set_top_inset(surface, insets.top)
+            ghostty_surface_set_bottom_inset(surface, insets.bottom)
+        }
+    }
+
     func setOcclusion(_ visible: Bool) {
         let terminalID = host.surfaceTerminalDebugID
-        Ghostty.logger.info("setOcclusion(\(visible)): terminal=\(terminalID)")
+        Ghostty.logger.debug("setOcclusion(\(visible)): terminal=\(terminalID)")
         // The host updates surfaceIsTabVisible before calling in, so it can't
         // tell a re-show from a re-assert.
         let wasOccluded = isOccluded
@@ -797,7 +902,7 @@ final class TerminalSurfaceController: NSObject {
             suspendFirstFramePolling()
         }
 
-        guard surface != nil else {
+        guard let surface else {
             Ghostty.logger.debug("setOcclusion(\(visible)): no surface")
             return
         }
@@ -809,31 +914,27 @@ final class TerminalSurfaceController: NSObject {
             expireRenderedFrame()
         }
 
-        // Defer the GhosttyKit occlusion call onto a follow-up main-queue tick
-        // before hopping to the background API queue. The C call can dispatch
-        // CADisplayLink work back to main; one extra tick lets UIKit finish the
-        // current keyboard/scene event before we touch the display link. Re-read
-        // the live surface here so teardown that already ran leaves us with nil,
-        // and teardown after this call preserves serial queue ordering.
-        DispatchQueue.main.async { [weak self] in
-            guard let self, let surface = self.surface else { return }
-            // Secure-draw latch: while the device may be locked, occlusion(true)
-            // forces an immediate present in the core (even when redundant),
-            // which FrontBoard kills as insecure drawing (0x2BAD45EC). Drop
-            // true here and again at the final hop; false always delivers.
-            // surfaceIsTabVisible keeps the intent, and the foreground resume
-            // re-asserts from the tab model after the latch clears.
-            if visible && Ghostty.isSecureDrawProhibitedAtomic {
-                LifecycleDebugLogger.shared.checkpoint("SECURE.occlusion.dropped", ms: nil, [
-                    ("terminal", terminalID), ("hop", "main"),
-                ])
-                return
-            }
-            nonisolated(unsafe) let surfacePtr = surface
-            Ghostty.TerminalView.ghosttyAPIQueue.async {
-                if visible && Ghostty.isSecureDrawProhibitedAtomic { return }
-                ghostty_surface_set_occlusion(surfacePtr, visible)
-            }
+        // Secure-draw latch: while the device may be locked, occlusion(true)
+        // forces an immediate present in the core (even when redundant),
+        // which FrontBoard kills as insecure drawing (0x2BAD45EC). Drop
+        // true here and again at the final hop; false always delivers.
+        // surfaceIsTabVisible keeps the intent, and the foreground resume
+        // re-asserts from the tab model after the latch clears.
+        if visible && Ghostty.isSecureDrawProhibitedAtomic {
+            LifecycleDebugLogger.shared.checkpoint("SECURE.occlusion.dropped", ms: nil, [
+                ("terminal", terminalID), ("hop", "main"),
+            ])
+            return
+        }
+
+        // Dispatch directly onto the serial Ghostty API queue (skipping an
+        // extra main-queue hop) so un-occlusion wakes the renderer immediately
+        // while preserving strict FIFO ordering with teardown (`ghostty_surface_free`),
+        // which also runs on `ghosttyAPIQueue` after clearing `self.surface` on main.
+        nonisolated(unsafe) let surfacePtr = surface
+        Ghostty.TerminalView.ghosttyAPIQueue.async {
+            if visible && Ghostty.isSecureDrawProhibitedAtomic { return }
+            ghostty_surface_set_occlusion(surfacePtr, visible)
         }
     }
 
@@ -910,13 +1011,14 @@ final class TerminalSurfaceController: NSObject {
         host.surfaceControllerDidSetSurface(nil)
         slaveFd = -1
         responseFd = -1
+        responseReceiptTracker = nil
 
         nonisolated(unsafe) let surfacePtr = surface
         Ghostty.TerminalView.ghosttyAPIQueue.async {
             let saveCompleted = ScrollbackPersistenceManager.waitForSurfaceSave(surfacePtr)
             if saveCompleted {
                 Ghostty.logger.info("Freeing Ghostty surface on background queue...")
-                ghostty_surface_free(surfacePtr)
+                Ghostty.SurfaceCallbackContext.freeSurface(surfacePtr)
                 Ghostty.logger.info("Ghostty surface freed")
                 MallocPressureRelief.request()
             } else {
@@ -999,9 +1101,35 @@ extension Ghostty.TerminalView: TerminalSurfaceHost {
         suppressBottomInsetUpdatesForScrollRubberBand
     }
     var surfaceCurrentBottomInsetPixels: Double { currentBottomInsetPixels() }
+    var surfaceCurrentTopInsetPixels: Double { currentTopInsetPixels() }
 
     func surfaceControllerDidSetSurface(_ surface: ghostty_surface_t?) {
         self.surface = surface
+        self.lastAppliedGhosttyFocus = nil
+        // A new surface starts with prediction off and the default cutoff and
+        // underline; never compare against a freed one.
+        self.typingPredictionSurface = nil
+        self.typingPredictionCutoff = nil
+        self.typingPredictionUnderline = nil
+        if let surface {
+            // New surfaces start capturing; carry the pane's override over.
+            if mouseCaptureOverrideActive {
+                queueMouseReportingFlip(surface)
+            }
+            let size = ghostty_surface_size(surface)
+            if size.cell_width_px > 0, size.cell_height_px > 0 {
+                let seeded = CGSize(
+                    width: CGFloat(size.cell_width_px),
+                    height: CGFloat(size.cell_height_px)
+                )
+                if self.cellSize != seeded {
+                    self.cellSize = seeded
+                    if isHerdrPane, !usesHerdrFallbackScrolling {
+                        enclosingSplitHost?.herdrSurfaceMetricsDidChange()
+                    }
+                }
+            }
+        }
     }
 
     func surfaceRegisterForScrollbackPersistence() {
@@ -1017,6 +1145,7 @@ extension Ghostty.TerminalView: TerminalSurfaceHost {
     }
 
     func surfaceDidNeedSessionSetup() {
+        syncRexKeyOutput()
         setupPTYAndShell()
     }
 

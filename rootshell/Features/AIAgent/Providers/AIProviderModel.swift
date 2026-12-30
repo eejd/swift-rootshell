@@ -87,14 +87,14 @@ struct AIProviderModel: Identifiable, Codable, Sendable, Hashable {
 extension AIProviderModel {
     /// Available OpenAI models
     static let openAIModels: [AIProviderModel] = [
-        // Premium tier - GPT-6 flagship (recommended default)
+        // Premium tier - GPT-6.2 flagship (recommended default)
         .init(
-            id: "gpt-6-astra",
-            displayName: "GPT-6 Astra",
+            id: "gpt-6.2-astra",
+            displayName: "GPT-6.2 Astra",
             description: "Most intelligent, state-of-the-art (Recommended)",
             tier: .premium,
             supportsTools: true,
-            supportsTemperature: false,  // GPT-6 rejects temperature when reasoning is on
+            supportsTemperature: false,  // GPT-6.x rejects temperature when reasoning is on
             supportsThinking: false,
             source: .openAI,
             maxCompletionTokens: 128_000,
@@ -103,8 +103,8 @@ extension AIProviderModel {
 
         // Standard tier - balanced intelligence and cost
         .init(
-            id: "gpt-6-sol",
-            displayName: "GPT-6 Sol",
+            id: "gpt-6.2-sol",
+            displayName: "GPT-6.2 Sol",
             description: "Strong reasoning for coding and agentic work",
             tier: .standard,
             supportsTools: true,
@@ -131,7 +131,7 @@ extension AIProviderModel {
     ]
 
     /// Default model ID for new configurations
-    nonisolated static let defaultModelID = "gpt-6-astra"
+    nonisolated static let defaultModelID = "gpt-6.2-astra"
 
     /// Get model by ID
     static func openAIModel(id: String) -> AIProviderModel? {
@@ -216,42 +216,42 @@ extension AIProviderModel.ModelSource {
 extension AIProviderModel {
     /// Available Anthropic models
     static let anthropicModels: [AIProviderModel] = [
-        // Premium tier - Claude Fable 5.1, thinking always on (1M context)
+        // Premium tier - Claude Fable 5.2, thinking always on (1M context)
         .init(
-            id: "claude-fable-5-1",
-            displayName: "Claude Fable 5.1",
+            id: "claude-fable-5-2",
+            displayName: "Claude Fable 5.2",
             description: "Most capable, for the hardest long-running work",
             tier: .premium,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .anthropic,
             maxCompletionTokens: nil,
             contextWindowTokens: 1_000_000
         ),
 
-        // Premium tier - Claude Opus 5.5, thinking always on (1M context)
+        // Premium tier - Claude Opus 5.6, thinking always on (1M context)
         .init(
-            id: "claude-opus-5-5",
-            displayName: "Claude Opus 5.5",
+            id: "claude-opus-5-6",
+            displayName: "Claude Opus 5.6",
             description: "Frontier Opus, 1M context, adaptive thinking",
             tier: .premium,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .anthropic,
             maxCompletionTokens: nil,
             contextWindowTokens: 1_000_000
         ),
 
-        // Standard tier - Claude Sonnet 5.5 with adaptive thinking
+        // Standard tier - Claude Sonnet 5.6 with adaptive thinking
         .init(
-            id: "claude-sonnet-5-5",
-            displayName: "Claude Sonnet 5.5",
+            id: "claude-sonnet-5-6",
+            displayName: "Claude Sonnet 5.6",
             description: "Near-Opus quality, fast & capable, adaptive thinking",
             tier: .standard,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .anthropic,
             maxCompletionTokens: 64_000,
@@ -265,7 +265,7 @@ extension AIProviderModel {
             description: "Fastest, lowest cost",
             tier: .budget,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .anthropic,
             maxCompletionTokens: nil,
@@ -274,7 +274,7 @@ extension AIProviderModel {
     ]
 
     /// Default Anthropic model ID
-    static let defaultAnthropicModelID = "claude-sonnet-5-5"
+    static let defaultAnthropicModelID = "claude-sonnet-5-6"
 
     /// Get Anthropic model by ID
     static func anthropicModel(id: String) -> AIProviderModel? {
@@ -298,36 +298,36 @@ extension AIProviderModel {
     /// underlying model is the same — only the transport differs.
     static let bedrockModels: [AIProviderModel] = [
         .init(
-            id: "bedrock-claude-fable-5-1",
-            displayName: "Claude Fable 5.1 (Bedrock)",
+            id: "bedrock-claude-fable-5-2",
+            displayName: "Claude Fable 5.2 (Bedrock)",
             description: "Most capable, for the hardest long-running work",
             tier: .premium,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .bedrock,
             maxCompletionTokens: nil,
             contextWindowTokens: 1_000_000
         ),
         .init(
-            id: "bedrock-claude-opus-5-5",
-            displayName: "Claude Opus 5.5 (Bedrock)",
+            id: "bedrock-claude-opus-5-6",
+            displayName: "Claude Opus 5.6 (Bedrock)",
             description: "Frontier Opus, 1M context, adaptive thinking",
             tier: .premium,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .bedrock,
             maxCompletionTokens: nil,
             contextWindowTokens: 1_000_000
         ),
         .init(
-            id: "bedrock-claude-sonnet-5-5",
-            displayName: "Claude Sonnet 5.5 (Bedrock)",
+            id: "bedrock-claude-sonnet-5-6",
+            displayName: "Claude Sonnet 5.6 (Bedrock)",
             description: "Near-Opus quality, fast & capable, adaptive thinking",
             tier: .standard,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .bedrock,
             maxCompletionTokens: 64_000,
@@ -339,7 +339,7 @@ extension AIProviderModel {
             description: "Fastest, lowest cost",
             tier: .budget,
             supportsTools: true,
-            supportsTemperature: true,
+            supportsTemperature: false,
             supportsThinking: true,
             source: .bedrock,
             maxCompletionTokens: nil,
@@ -348,7 +348,7 @@ extension AIProviderModel {
     ]
 
     /// Default Bedrock model when the user first configures the provider.
-    static let defaultBedrockModelID = "bedrock-claude-sonnet-5-5"
+    static let defaultBedrockModelID = "bedrock-claude-sonnet-5-6"
 
     /// Get a Bedrock model entry by internal ID.
     static func bedrockModel(id: String) -> AIProviderModel? {

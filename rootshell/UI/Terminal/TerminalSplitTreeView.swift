@@ -14,10 +14,19 @@ import os
 
 struct TerminalSplitTreeView: UIViewRepresentable {
     @Environment(\.duoLayout) private var duoLayout
+    @Environment(\.terminalTopSafeEdge) private var terminalTopSafeEdge
+    @Environment(\.terminalKeyboardUnderlap) private var terminalKeyboardUnderlap
     @Environment(\.paneCardBackdrop) private var paneCardBackdrop
+    @Environment(\.paneCardRimPalette) private var paneCardRimPalette
+    @Environment(\.floatingPaneTheme) private var floatingPaneTheme
+    @Environment(\.duoRailInsets) private var duoRailInsets
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     let tree: SplitTree<SplitPaneView>
     let onResize: (SplitTree<SplitPaneView>.Node, Double) -> Void
     var onMove: ((SplitPaneView, SplitPaneView, PaneDropZone) -> Void)?
+    var tabMove: PaneTabMove?
+    var onZoom: ((SplitPaneView) -> Void)?
+    var onFocusPane: ((SplitPaneView) -> Bool)?
     var allowsPaneRearrangement: Bool = true
     /// Whether this tab is the visible one. Only the active tab drives the tmux
     /// client size.
@@ -30,6 +39,19 @@ struct TerminalSplitTreeView: UIViewRepresentable {
     /// True when the visible focused terminal presents OSC 9;4 progress on the
     /// integrated tab edge instead of as a duplicate straight pane-local bar.
     var routesFocusedProgressToIntegratedEdge: Bool = false
+    /// Pane-local progress bars hug the edge facing the visible tab strip.
+    var progressBarPosition: TabBarPosition = .top
+    /// Set while Integrated tabs join the cards; the top rim opens under the tab.
+    var integratedTabJoin: IntegratedTabJoin?
+    /// An app-tab swipe is sliding this tab.
+    var tracksSwipe = false
+    /// Receives pane backgrounds while Text Above Effect is active.
+    var paneUnderlay: PaneUnderlayModel?
+    /// Receives this tab's top-row pane backgrounds for the Integrated tab.
+    var integratedTabSurface: IntegratedTabSurface?
+    /// Receives this tab's split gaps for the window-wide effect's clip.
+    var paneCardGaps: PaneCardGaps?
+    var tabID: UUID?
 
     func makeUIView(context: Context) -> SplitTreeHostingView {
         SplitTreeHostingView()
@@ -39,24 +61,54 @@ struct TerminalSplitTreeView: UIViewRepresentable {
         uiView.dividerColor = PaneCardStyle.isEnabled ? .clear : UIColor.separator
         uiView.highlightColor = uiView.tintColor ?? UIColor.systemBlue
         uiView.cardBackdropColor = paneCardBackdrop.map { UIColor($0) }
+        uiView.cardRimPalette = paneCardRimPalette ?? .fallback
+        uiView.floatingTheme = floatingPaneTheme
+        uiView.floatingRailInsets = duoRailInsets
+        uiView.cardRimIncreasedContrast = colorSchemeContrast == .increased
+        uiView.integratedTabJoin = integratedTabJoin
+        uiView.surfaceTabID = tabID
+        uiView.integratedTabSurface = integratedTabSurface
+        uiView.paneCardGaps = paneCardGaps
+        uiView.tracksSwipe = tracksSwipe
+            && (integratedTabJoin != nil || integratedTabSurface != nil || paneCardGaps != nil)
         uiView.onResize = onResize
         uiView.onMove = onMove
+        uiView.tabMove = tabMove
+        uiView.onZoom = onZoom
+        uiView.onFocusPane = onFocusPane
         uiView.allowsPaneRearrangement = allowsPaneRearrangement
+        let animateFocus = uiView.isActiveTab && isActive && !tracksSwipe
         uiView.isActiveTab = isActive
         uiView.terminalEffectsEnabled = terminalEffectsEnabled
         uiView.reservesTerminalBottomSafeArea = !duoLayout.extendsTerminalToVerticalEdges
+        uiView.terminalTopSafeEdge = terminalTopSafeEdge
+        uiView.terminalKeyboardUnderlap = terminalKeyboardUnderlap
         uiView.routesFocusedProgressToIntegratedEdge = routesFocusedProgressToIntegratedEdge
-        uiView.update(tree: tree, focusedPane: focusedPane)
+        uiView.progressBarPosition = progressBarPosition
+        uiView.paneUnderlay = paneUnderlay
+        uiView.update(tree: tree, focusedPane: focusedPane, animateFocus: animateFocus)
     }
 
     static func dismantleUIView(_ uiView: SplitTreeHostingView, coordinator: ()) {
         uiView.detachAllPanes()
+        uiView.integratedTabJoin = nil
+        uiView.tracksSwipe = false
+        uiView.integratedTabSurface = nil
+        uiView.paneCardGaps = nil
+    }
+}
+
+private extension SplitTree where ViewType == SplitPaneView {
+    /// Focusing a floating group can bring it forward without moving a pane.
+    func hasSamePaneGeometry(as other: Self) -> Bool {
+        root == other.root && zoomed == other.zoomed && minimized == other.minimized
+            && floating.sorted { $0.id < $1.id } == other.floating.sorted { $0.id < $1.id }
     }
 }
 
 // MARK: - Hosting View
 
-final class SplitTreeHostingView: UIView {
+final class SplitTreeHostingView: UIView, IntegratedTabJoinObserver {
     var dividerColor: UIColor = .separator {
         didSet {
             // Assigned on every updateUIView; an unguarded relayout defeats update(tree:)'s guard.
@@ -82,17 +134,102 @@ final class SplitTreeHostingView: UIView {
     }
     private var cardBackdropView: CardBackdropView?
 
+    var paneUnderlay: PaneUnderlayModel? {
+        didSet {
+            guard oldValue !== paneUnderlay else { return }
+            pushPaneUnderlay()
+        }
+    }
+
+    var surfaceTabID: UUID? {
+        didSet {
+            if let surfaceTabID, surfaceTabID != oldValue {
+                Self.hostsByTab.setObject(self, forKey: surfaceTabID as NSUUID)
+            }
+        }
+    }
+    /// Each tab's host, for pictures of a tab whose every pane is minimized.
+    static let hostsByTab = NSMapTable<NSUUID, SplitTreeHostingView>.strongToWeakObjects()
+    var integratedTabSurface: IntegratedTabSurface? {
+        didSet {
+            guard oldValue !== integratedTabSurface else { return }
+            if let surfaceTabID { oldValue?.update(nil, for: surfaceTabID, from: self) }
+            pushIntegratedTabSurface()
+        }
+    }
+
+    var paneCardGaps: PaneCardGaps? {
+        didSet {
+            guard oldValue !== paneCardGaps else { return }
+            if let surfaceTabID { oldValue?.update(nil, for: surfaceTabID, from: self) }
+            pushPaneCardGaps()
+        }
+    }
+
+    /// Rounded Panes rim colors, from the tab's terminal surface.
+    var cardRimPalette: IntegratedTabEdgePalette = .fallback {
+        didSet {
+            guard oldValue != cardRimPalette else { return }
+            updateCardDepth()
+        }
+    }
+    var cardRimIncreasedContrast = false {
+        didSet {
+            guard oldValue != cardRimIncreasedContrast else { return }
+            updateCardDepth()
+        }
+    }
+    var integratedTabJoin: IntegratedTabJoin? {
+        didSet {
+            guard oldValue !== integratedTabJoin else { return }
+            oldValue?.removeObserver(self)
+            integratedTabJoin?.addObserver(self)
+            updateCardDepth()
+        }
+    }
+    private var cardRimView: CardRimView?
+    /// Set while an app-tab swipe slides this tab. The joined tab stays put,
+    /// so the rim's opening follows the card's on-screen position each frame.
+    var tracksSwipe = false {
+        didSet {
+            guard oldValue != tracksSwipe else { return }
+            swipeDisplayLink?.invalidate()
+            swipeDisplayLink = nil
+            if tracksSwipe {
+                let link = CADisplayLink(target: self, selector: #selector(swipeFrame))
+                link.add(to: .main, forMode: .common)
+                swipeDisplayLink = link
+            } else {
+                updateCardDepth()
+                pushIntegratedTabSurface()
+                pushPaneCardGaps()
+            }
+        }
+    }
+    private var swipeDisplayLink: CADisplayLink?
+
     var minSplitSize: CGFloat = 100
     var onResize: ((SplitTree<SplitPaneView>.Node, Double) -> Void)?
     var onMove: ((SplitPaneView, SplitPaneView, PaneDropZone) -> Void)?
+    var tabMove: PaneTabMove?
+    /// Zooms a pane of the layout, or ends the zoom.
+    var onZoom: ((SplitPaneView) -> Void)?
+    /// Moves the focus, and the zoom if there is one, to a swipe's pane.
+    /// False when the move can't be made now.
+    var onFocusPane: ((SplitPaneView) -> Bool)?
     var allowsPaneRearrangement = true
-    private lazy var paneRearrangement = SplitPaneRearrangementController(host: self)
+    private(set) lazy var paneRearrangement = SplitPaneRearrangementController(host: self)
+    private(set) lazy var paneSwipe = PaneSwipeController(host: self)
+    /// A pane swipe is drawing the focus border, on its way between panes.
+    var focusBorderIsSliding = false {
+        didSet { if oldValue != focusBorderIsSliding { updateFocusAppearance() } }
+    }
     private var paneZoomPicker: PaneZoomPickerView?
     private var paneZoomPickerPanes: [Ghostty.TerminalView] = []
     private var paneSwapSourceViewID: UUID?
     private var sceneDeactivationObserver: NSObjectProtocol?
     private var roundedPanesObserver: NSObjectProtocol?
-    private var roundsPanes = PaneCardStyle.isEnabled
+    private(set) var roundsPanes = PaneCardStyle.isEnabled
     private var paneZoomPresentationGeneration = 0
 
     private var windowCanPresentPaneZoomPicker: Bool {
@@ -108,14 +245,29 @@ final class SplitTreeHostingView: UIView {
 
     var canChoosePaneToZoom: Bool {
         guard isActiveTab, let panes = tree?.terminalLeaves, panes.count > 1,
-              panes.count == tree?.count else { return false }
-        return paneZoomRequest(for: panes) != nil
+              focusedPane?.asTerminal != nil else { return false }
+        return Self.paneZoomRequest(for: panes) != nil
     }
 
     var canChoosePaneToSwap: Bool {
         guard isActiveTab, let panes = tree?.terminalLeaves, panes.count > 1,
-              panes.count == tree?.count else { return false }
+              focusedPane?.asTerminal != nil else { return false }
         return paneSwapRequest(for: panes) != nil
+    }
+
+    var isZoomed: Bool { tree?.zoomed != nil }
+
+    /// Whether `pane`, in the layout, can fill the tab. Zoom belongs to a
+    /// server where one owns the layout, and only its terminals can ask.
+    func canZoom(_ pane: SplitPaneView) -> Bool {
+        guard isActiveTab, onZoom != nil, let tree, tree.isSplit, tree.root?.contains(pane) == true else { return false }
+        if let terminal = pane.asTerminal { return !terminal.isHerdrCorePane }
+        return !tree.terminalLeaves.contains { $0.isMultiplexerPane || $0.isHerdrCorePane || $0.isRexPane }
+    }
+
+    /// A touch moved focus to `pane`: its handle shows for a moment.
+    func revealPaneHandle(for pane: SplitPaneView) {
+        paneRearrangement.revealTouchHandle(for: pane)
     }
 
     private func canChoosePane(for action: PaneZoomPickerView.Action) -> Bool {
@@ -125,9 +277,16 @@ final class SplitTreeHostingView: UIView {
         }
     }
 
-    /// Swapping is tmux-only for now. Capture both server IDs and the original
+    /// Swapping is for tmux and Rex. Capture both server IDs and the original
     /// source view so a delayed selection cannot swap a newly focused pane.
     private func paneSwapRequest(for panes: [Ghostty.TerminalView]) -> ((UUID) -> Void)? {
+        if let source = focusedPane?.asTerminal, panes.contains(where: { $0 === source }),
+           let from = source.rexPaneBinding, let (controller, bindings) = Self.rexPaneBindings(for: panes) {
+            return { [weak controller, weak source, weak self] viewID in
+                guard let self, let source, self.focusedPane === source, let target = bindings[viewID] else { return }
+                controller?.requestSwap(from, with: target)
+            }
+        }
         guard let source = focusedPane?.asTerminal, panes.contains(where: { $0 === source }),
               let binding = source.tmuxPaneBinding,
               let controller = TmuxController.controller(forOwnerSurface: binding.parentSurface),
@@ -135,7 +294,7 @@ final class SplitTreeHostingView: UIView {
                   $0.tmuxPaneBinding?.parentUUID == binding.parentUUID &&
                   $0.tmuxPaneBinding?.windowId == binding.windowId
               }) else { return nil }
-        let ids = Dictionary(uniqueKeysWithValues: panes.compactMap { pane in
+        let ids = Dictionary(firstWins: panes.compactMap { pane in
             pane.tmuxPaneBinding.map { (pane.uuid, $0.paneId) }
         })
         return { [weak controller, weak source, weak self] viewID in
@@ -146,9 +305,31 @@ final class SplitTreeHostingView: UIView {
         }
     }
 
+    /// Panes a pane swipe steps through, in keyboard order.
+    var swipeablePanes: [SplitPaneView] {
+        guard let tree else { return [] }
+        // A server's zoom only moves between its own terminals.
+        return tree.holdsServerZoom ? tree.shownServerTerminals : tree.shownLeaves
+    }
+
+    /// Where the focus border sits while `pane` has the focus, in this view.
+    /// nil when it draws none.
+    func focusBorderFrame(for pane: SplitPaneView) -> CGRect? {
+        guard SettingsStore.shared.value(Settings.Window.splitFocusBorderStyle) != .none else { return nil }
+        if let layer = tree?.floatingLayer(containing: pane) {
+            return layer.fillsWindow ? nil : mirroredFloatingGroup(id: layer.id)?.contentFrame
+        }
+        let identifier = ObjectIdentifier(pane)
+        guard borderEligibility[identifier] == true, let container = attachedContainers[identifier],
+              container.superview === self, !container.isHidden, !pane.isDetachedForFullScreen else { return nil }
+        return decoratedFrame(container)
+    }
+
     /// Capture server IDs separately from the view IDs used by the picker.
     /// herdr can rebind an existing terminal view when a pane moves.
-    private func paneZoomRequest(for panes: [Ghostty.TerminalView]) -> ((UUID) -> Void)? {
+    /// nil unless every pane belongs to one server window. The request says
+    /// whether its controller took it.
+    static func paneZoomRequest(for panes: [Ghostty.TerminalView]) -> ((UUID) -> Bool)? {
         if let binding = panes.first?.tmuxPaneBinding,
            let controller = TmuxController.controller(forOwnerSurface: binding.parentSurface),
            controller.isActive,
@@ -156,32 +337,54 @@ final class SplitTreeHostingView: UIView {
                $0.tmuxPaneBinding?.parentUUID == binding.parentUUID &&
                $0.tmuxPaneBinding?.windowId == binding.windowId
            }) {
-            let ids = Dictionary(uniqueKeysWithValues: panes.compactMap { pane in
+            let ids = Dictionary(firstWins: panes.compactMap { pane in
                 pane.tmuxPaneBinding.map { (pane.uuid, $0.paneId) }
             })
             return { [weak controller] viewID in
-                guard let paneID = ids[viewID] else { return }
-                controller?.requestZoomPane(windowID: binding.windowId, paneID: paneID,
-                                            expectedPaneIDs: Set(ids.values))
+                guard let controller, let paneID = ids[viewID] else { return false }
+                return controller.requestZoomPane(windowID: binding.windowId, paneID: paneID,
+                                                  expectedPaneIDs: Set(ids.values))
             }
         }
         if let binding = panes.first?.herdrPaneBinding,
            let controller = HerdrController.controller(forGateway: binding.gatewayUUID),
-           controller.canChoosePaneToZoom(tabID: binding.tabId),
+           controller.canZoomPane(tabID: binding.tabId),
            panes.allSatisfy({
                $0.herdrPaneBinding?.gatewayUUID == binding.gatewayUUID &&
                $0.herdrPaneBinding?.tabId == binding.tabId
            }) {
-            let bindings = Dictionary(uniqueKeysWithValues: panes.compactMap { pane in
+            let bindings = Dictionary(firstWins: panes.compactMap { pane in
                 pane.herdrPaneBinding.map { (pane.uuid, $0) }
             })
             return { [weak controller] viewID in
-                guard let selected = bindings[viewID] else { return }
-                controller?.requestZoomPane(binding: selected,
-                                            expectedPaneIDs: Set(bindings.values.map(\.paneId)))
+                guard let controller, let selected = bindings[viewID] else { return false }
+                return controller.requestZoomPane(binding: selected,
+                                                  expectedPaneIDs: Set(bindings.values.map(\.paneId)))
+            }
+        }
+        if let (controller, bindings) = rexPaneBindings(for: panes) {
+            return { [weak controller] viewID in
+                guard let controller, let selected = bindings[viewID] else { return false }
+                return controller.requestZoom(selected, zoom: true)
             }
         }
         return nil
+    }
+
+    /// The blocks behind `panes` when they all belong to one Rex session
+    /// whose connection is up.
+    private static func rexPaneBindings(
+        for panes: [Ghostty.TerminalView]
+    ) -> (RexController, [UUID: Ghostty.TerminalView.RexPaneBinding])? {
+        guard let binding = panes.first?.rexPaneBinding,
+              let controller = RexController.controller(forGateway: binding.gatewayUUID), controller.isActive,
+              panes.allSatisfy({
+                  $0.rexPaneBinding?.gatewayUUID == binding.gatewayUUID &&
+                  $0.rexPaneBinding?.sessionID == binding.sessionID
+              }) else { return nil }
+        return (controller, Dictionary(firstWins: panes.compactMap { pane in
+            pane.rexPaneBinding.map { (pane.uuid, $0) }
+        }))
     }
 
     func showPaneZoomPicker() {
@@ -232,7 +435,7 @@ final class SplitTreeHostingView: UIView {
         let source: Ghostty.TerminalView?
         switch action {
         case .zoom:
-            request = paneZoomRequest(for: panes)
+            request = Self.paneZoomRequest(for: panes).map { zoom in { _ = zoom($0) } }
             source = nil
         case .swap:
             request = paneSwapRequest(for: panes)
@@ -304,9 +507,9 @@ final class SplitTreeHostingView: UIView {
     }
 
     private func layoutPaneZoomPicker() {
-        guard let picker = paneZoomPicker, let root = tree?.root else { return }
+        guard let picker = paneZoomPicker, let root = nestedServerRoot ?? tree?.root else { return }
         picker.frame = bounds
-        let layoutBounds = tmuxDeadMargin() ?? herdrSnapRect() ?? bounds
+        let layoutBounds = tmuxDeadMargin() ?? herdrSnapRect() ?? serverBounds
         let frames = paneZoomPickerPanes.compactMap {
             // The zoomed herdr pane's live grid fills the whole tab. Applying
             // it to the preview would cover the hidden panes' number targets.
@@ -344,9 +547,14 @@ final class SplitTreeHostingView: UIView {
     var isActiveTab: Bool = false {
         didSet {
             guard isActiveTab != oldValue else { return }
-            if !isActiveTab { dismissPaneZoomPicker(restoreFocus: false) }
-            setNeedsLayout()
+            if !isActiveTab {
+                dismissPaneZoomPicker(restoreFocus: false)
+                paneSwipe.finish()
+            }
             refreshProgressBarRouting()
+            if isActiveTab {
+                pushTmuxClientSizeIfNeeded()
+            }
         }
     }
     var terminalEffectsEnabled: Bool = true {
@@ -361,9 +569,40 @@ final class SplitTreeHostingView: UIView {
             updateTerminalEffectsEligibility()
         }
     }
+    var terminalTopSafeEdge: CGFloat = 0 {
+        didSet {
+            guard terminalTopSafeEdge != oldValue else { return }
+            updateTerminalEffectsEligibility()
+        }
+    }
+    /// How far panes on the bottom row draw below this view, under a glass
+    /// toolbar and the keyboard. Their grids stay above it.
+    var terminalKeyboardUnderlap: CGFloat = 0 {
+        didSet {
+            guard terminalKeyboardUnderlap != oldValue else { return }
+            setNeedsLayout()
+        }
+    }
+    /// A herdr pane overflowed its slot once, so panes are clipped to this view
+    /// from then on, except below its bottom edge while panes draw under the
+    /// toolbar and keyboard.
+    private var clipsPaneOverflow = false {
+        didSet { if clipsPaneOverflow != oldValue { applyOverflowClip() } }
+    }
+    private lazy var overflowMask: CALayer = {
+        let mask = CALayer()
+        mask.backgroundColor = UIColor.black.cgColor
+        return mask
+    }()
     var routesFocusedProgressToIntegratedEdge: Bool = false {
         didSet {
             guard routesFocusedProgressToIntegratedEdge != oldValue else { return }
+            refreshProgressBarRouting()
+        }
+    }
+    var progressBarPosition: TabBarPosition = .top {
+        didSet {
+            guard progressBarPosition != oldValue else { return }
             refreshProgressBarRouting()
         }
     }
@@ -372,8 +611,34 @@ final class SplitTreeHostingView: UIView {
     /// Rounded panes widen it to the card gap.
     static var dividerVisibleThickness: CGFloat { PaneCardStyle.isEnabled ? PaneCardStyle.gap : 2 }
     private let dividerTouchThickness: CGFloat = 24
-    private var tree: SplitTree<SplitPaneView>?
-    private var focusedPane: SplitPaneView?
+    private(set) var tree: SplitTree<SplitPaneView>?
+    /// When a client browser splits the viewport, only the remaining area
+    /// participates in server sizing, grid snapping and dead margins.
+    private var nestedServerRoot: SplitTree<SplitPaneView>.Node?
+    private var serverFrame: CGRect?
+    var serverBounds: CGRect { serverFrame ?? bounds }
+    private var layoutRoot: SplitTree<SplitPaneView>.Node? {
+        tree?.zoomed ?? nestedServerRoot ?? tree?.root
+    }
+    private(set) var focusedPane: SplitPaneView?
+    private let cursorTransition = PaneCursorTransition()
+    /// Floating panes: one chrome view per group, their panes' containers,
+    /// and where a group the user is dragging sits until the server agrees.
+    var floatingHost: FloatingPaneHostView?
+    var floatingLayerViews: [String: FloatingPaneLayerView] = [:]
+    var floatingContainers: [ObjectIdentifier: UIView] = [:]
+    var floatingTaskbar: FloatingTaskbarView?
+    /// Duo Wide View widens the layout under the rail; floating cards and
+    /// capsules stay inside these physical insets.
+    var floatingRailInsets: UIEdgeInsets = .zero {
+        didSet { if oldValue != floatingRailInsets { setNeedsLayout() } }
+    }
+    /// The tab bar's look, which the cards' headers wear.
+    var floatingTheme = FloatingPaneTheme.fallback {
+        didSet { if oldValue != floatingTheme { refreshFloatingCards() } }
+    }
+    /// The server added, removed or minimized a group since the last layout.
+    var floatingTransitionPending = false
     private var hasCompletedHerdrLayout = false
     private let herdrMetricsRefresh = HerdrLayoutRefresh()
     private var needsFocusRestoration = false
@@ -394,6 +659,8 @@ final class SplitTreeHostingView: UIView {
     // Observer for layout invalidation notifications
     private var layoutInvalidationObserver: NSObjectProtocol?
     private var overlayPreservationEndedObserver: NSObjectProtocol?
+    private var keyboardSettleObserver: NSObjectProtocol?
+    private var paneBackgroundObserver: NSObjectProtocol?
 
     /// Re-pushes the tmux window size once a keyboard show/hide animation
     /// settles. `pushTmuxClientSizeIfNeeded` is gated off during the
@@ -402,10 +669,9 @@ final class SplitTreeHostingView: UIView {
     /// keyboardAnimationTask for the single-pane path.
     private var keyboardAnimationTask: Task<Void, Never>?
 
-    #if !targetEnvironment(macCatalyst)
-    /// Refresh card fills when Tint by Host or a host's fingerprint changes.
+    /// Refresh card fills and the pane underlay when Tint by Host or a host's
+    /// fingerprint changes.
     private var hostTintTasks: [Task<Void, Never>] = []
-    #endif
 
     /// Frosted-glass cover for the dead margin when a smaller foreign tmux client
     /// has shrunk this window below the size we requested. nil until first needed;
@@ -426,6 +692,7 @@ final class SplitTreeHostingView: UIView {
             MainActor.assumeIsolated {
                 guard let self, let scene = notification.object as? UIScene,
                       scene === self.window?.windowScene else { return }
+                self.cursorTransition.cancel()
                 self.dismissPaneZoomPicker(restoreFocus: false)
             }
         }
@@ -444,12 +711,13 @@ final class SplitTreeHostingView: UIView {
         }
 
         armCardThemeObservation()
-        #if !targetEnvironment(macCatalyst)
         let settingChanges = SettingsStore.shared.changes()
         let fingerprintChanges = HostFingerprintRegistry.shared.changes()
+        let cornerChanges = SettingsStore.shared.changes()
         hostTintTasks = [
             Task { @MainActor [weak self] in
-                for await change in settingChanges where change.contains(Settings.Theme.hostTint.name) {
+                for await change in settingChanges where change.contains(Settings.Theme.hostTint.name)
+                    || change.contains(Settings.Window.dimInactivePanes.name) {
                     self?.updateFocusAppearance()
                 }
             },
@@ -458,8 +726,26 @@ final class SplitTreeHostingView: UIView {
                     self?.updateFocusAppearance()
                 }
             },
+            // Minimized floating panes line up in the chosen corner.
+            Task { @MainActor [weak self] in
+                for await change in cornerChanges where change.contains(Settings.Multiplexer.rexMinimizedCorner.name) {
+                    self?.setNeedsLayout()
+                }
+            },
         ]
-        #endif
+
+        // A program's OSC 11 recolors the fills that stand in for its background.
+        paneBackgroundObserver = NotificationCenter.default.addObserver(
+            forName: .terminalPaneBackgroundDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] notification in
+            MainActor.assumeIsolated {
+                guard let self, let terminal = notification.object as? Ghostty.TerminalView,
+                      self.tree?.contains(where: { $0 === terminal }) == true else { return }
+                self.updateFocusAppearance()
+            }
+        }
 
         // Listen for layout invalidation notifications (tab bar toggle, titlebar tabs, AI sidebar)
         layoutInvalidationObserver = NotificationCenter.default.addObserver(
@@ -477,6 +763,19 @@ final class SplitTreeHostingView: UIView {
                     self.pushTmuxClientSizeIfNeeded()
                     self.pushHerdrTabSizeIfNeeded()
                 }
+            }
+        }
+
+        keyboardSettleObserver = NotificationCenter.default.addObserver(
+            forName: .keyboardLayoutDidSettle,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.layoutIfNeeded()
+                self.pushTmuxClientSizeIfNeeded()
+                self.pushHerdrTabSizeIfNeeded()
             }
         }
 
@@ -511,20 +810,51 @@ final class SplitTreeHostingView: UIView {
         if let observer = overlayPreservationEndedObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = keyboardSettleObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = paneBackgroundObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
         keyboardAnimationTask?.cancel()
-        #if !targetEnvironment(macCatalyst)
         hostTintTasks.forEach { $0.cancel() }
-        #endif
     }
 
-    func update(tree: SplitTree<SplitPaneView>, focusedPane: SplitPaneView?) {
+    func update(tree: SplitTree<SplitPaneView>, focusedPane: SplitPaneView?, animateFocus: Bool) {
         paneRearrangement.update(tree: tree, enabled: isActiveTab && allowsPaneRearrangement && onMove != nil)
         // SwiftUI calls this on every MainView body evaluation. Only a real
         // tree or focus change may relayout every attached pane.
         let treeChanged = self.tree?.root != tree.root || self.tree?.zoomed != tree.zoomed
+            || self.tree?.floating != tree.floating || self.tree?.minimized != tree.minimized
+        if let old = self.tree,
+           old.floating.map(\.id) != tree.floating.map(\.id) || old.minimized.map(\.id) != tree.minimized.map(\.id) {
+            floatingTransitionPending = true
+        }
         let focusChanged = self.focusedPane !== focusedPane
+        if !animateFocus || treeChanged || focusChanged { cursorTransition.cancel() }
+        if animateFocus, focusChanged, let old = self.focusedPane?.asTerminal, let new = focusedPane?.asTerminal,
+           !treeChanged || self.tree?.hasSamePaneGeometry(as: tree) == true {
+            animateCursor(from: old, to: new)
+        }
         if treeChanged || focusChanged { dismissPaneZoomPicker(restoreFocus: false) }
-        if treeChanged { hasCompletedHerdrLayout = false }
+        if treeChanged {
+            hasCompletedHerdrLayout = false
+            let panes = tree.root?.leaves() ?? []
+            let mixed = panes.contains { $0 is any ConnectionPane } && panes.contains {
+                guard let terminal = $0.asTerminal else { return false }
+                return terminal.isMultiplexerPane || terminal.isHerdrCorePane || terminal.isRexPane
+            }
+            nestedServerRoot = mixed ? tree.root?.serverSubtree : nil
+            serverFrame = nil
+        }
+        if let slidingPane, slidingPane.terminalView !== focusedPane {
+            keyboardSlideChanged(in: slidingPane, depth: 0)
+        }
+        if focusChanged, let previous = self.focusedPane,
+           let wrapper = attachedContainers[ObjectIdentifier(previous)] as? Ghostty.TerminalScrollView,
+           wrapper.keyboardParked || wrapper.fullScreenKeyboardHidden {
+            wrapper.stopKeyboardParking()
+        }
         self.tree = tree
         self.focusedPane = focusedPane
         guard treeChanged || focusChanged else { return }
@@ -532,9 +862,208 @@ final class SplitTreeHostingView: UIView {
         focusRestorationGeneration &+= 1
         updateTerminalEffectsEligibility()
         recomputeBorderEligibility()
+        paneSwipe.hostDidUpdate()
         refreshProgressBarRouting()
         setNeedsLayout()
         updateFocusAppearance()
+    }
+
+    /// Ghostty's movement history is per surface. Only the host can take a
+    /// single snapshot spanning the two surfaces, including the split gap.
+    private func animateCursor(from old: Ghostty.TerminalView, to new: Ghostty.TerminalView) {
+        let manager = CursorManager.shared
+        let effect = manager.cursorEffect
+        guard effect != .none, ShaderManager.shared.animationMode != .disabled,
+              !UIAccessibility.isReduceMotionEnabled, new.windowGenuineFocusSignal(),
+              !paneRearrangement.isDragging, dividerDrags.isEmpty, paneZoomPicker == nil,
+              let source = cursorCell(of: old), let destination = cursorCell(of: new),
+              source != destination else { return }
+
+        let name = ThemeOverrideManager.shared.resolveTheme(tabId: new.containingTabID, windowId: new.windowId).themeName
+        let theme = ThemeManager.shared.themeInfo(for: name)?.colors ?? .default
+        let look = CursorStageLook(theme: theme, cursor: manager)
+        let scale = max(1, traitCollection.displayScale)
+        let previous = look.cursorShape(in: source, displayScale: scale).rect
+        let current = look.cursorShape(in: destination, displayScale: scale)
+        // The text it lands on isn't known here; most prompts use the default color.
+        let cursorColor = look.cursorColors(on: look.foreground).cursor
+        let size = bounds.size
+        let cap = PowerManager.shared.coreFrameRange.max
+        let interval = cap == 0 ? nil : 1.0 / Double(cap)
+        let start = CACurrentMediaTime()
+        let phase = start.truncatingRemainder(dividingBy: 60)
+        let configuration = UIHostingConfiguration {
+            TimelineView(.animation(minimumInterval: interval)) { _ in
+                let elapsed = CACurrentMediaTime() - start
+                Rectangle().fill(CursorStageShader.trail(
+                    effect: effect, size: size, cellHeight: destination.height, scale: scale,
+                    time: phase + elapsed, change: phase, current: current.rect, previous: previous,
+                    radius: current.radius, cursorColor: cursorColor, look: look, overlay: true))
+            }
+            .ignoresSafeArea()
+        }
+        .margins(.all, 0)
+        .minSize(width: 0, height: 0)
+        cursorTransition.show(configuration.makeContentView(), in: self, duration: effect.trailDuration)
+    }
+
+    private func cursorCell(of pane: Ghostty.TerminalView) -> CGRect? {
+        guard pane.isTabVisible, pane.markedTextString == nil, let surface = pane.surface,
+              let metrics = pane.surfaceSize else { return nil }
+        let inScrollback = pane.scrollbar.map { $0.offset + $0.len < $0.total } ?? false
+        var x = 0.0, y = 0.0, width = 0.0, height = 0.0
+        ghostty_surface_ime_point(surface, &x, &y, &width, &height)
+        return PaneCursorTransition.cell(
+            in: pane, host: self, imePoint: CGPoint(x: x, y: y), height: height,
+            widthPixels: CGFloat(metrics.cell_width_px), scale: pane.contentScaleFactor,
+            scrollOffsetPixels: pane.smoothScrollOffset, inScrollback: inScrollback)
+    }
+
+    // Pane slots stay fixed throughout the slide. Glass underlap alone
+    // must never move the decoration or resize the terminal.
+    private weak var slidingPane: Ghostty.TerminalScrollView?
+    private var visibleUnderlap: CGFloat = 0
+    private var extendedBorder: UIView?
+
+    private var decoratedBounds: CGRect {
+        var rect = bounds
+        rect.size.height += visibleUnderlap
+        return rect
+    }
+
+    private func decoratedFrame(_ container: UIView) -> CGRect {
+        var rect = container.frame
+        if let wrapper = container as? Ghostty.TerminalScrollView, wrapper.bottomUnderlap > 0 {
+            rect.size.height += min(visibleUnderlap, wrapper.bottomUnderlap)
+        }
+        return rect
+    }
+
+    func keyboardSlideChanged(in wrapper: Ghostty.TerminalScrollView, depth: CGFloat) {
+        let ownerChanged = slidingPane !== wrapper
+        if depth > 0 {
+            guard wrapper.superview === self, wrapper.terminalView === focusedPane else { return }
+            slidingPane = wrapper
+        } else {
+            guard slidingPane === wrapper else { return }
+            slidingPane = nil
+        }
+        // A row-snapped owner can travel farther than the shared keyboard
+        // band. Its last fraction of a row changes only its own indicator.
+        wrapper.updateScrollIndicator(visibleUnderlap: depth)
+        let next = min(depth, terminalKeyboardUnderlap)
+        guard visibleUnderlap != next || ownerChanged else { return }
+        visibleUnderlap = next
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for case let peer as Ghostty.TerminalScrollView in attachedContainers.values
+            where peer !== wrapper && peer.superview === self && !peer.isHidden {
+            peer.updateScrollIndicator(visibleUnderlap: next)
+            peer.followSiblingKeyboard(next)
+        }
+        updateExtendedBorder()
+        updateDividerExtensions()
+        updateCardDepth()
+        updateCardBackdrop()
+        pushPaneUnderlay()
+        pushPaneCardGaps()
+    }
+
+    func resizeKeyboardPeers(of owner: Ghostty.TerminalScrollView, expanded: Bool) {
+        guard slidingPane === owner else { return }
+        for case let peer as Ghostty.TerminalScrollView in attachedContainers.values
+            where peer !== owner && peer.superview === self && !peer.isHidden {
+            peer.setKeyboardGridExpanded(expanded)
+        }
+    }
+
+    private func updateDividerExtensions() {
+        for divider in dividerViews where !divider.isHidden {
+            divider.extendLine(by: divider.parentBounds.maxY >= bounds.maxY - 1 ? visibleUnderlap : 0)
+        }
+    }
+
+    private func restoreExtendedBorder() {
+        guard let border = extendedBorder else { return }
+        if let pane = border.superview as? Ghostty.TerminalScrollView {
+            pane.layer.borderWidth = border.layer.borderWidth
+            pane.layer.borderColor = border.layer.borderColor
+        }
+        border.removeFromSuperview()
+        extendedBorder = nil
+    }
+
+    private func updateExtendedBorder() {
+        guard visibleUnderlap > 0, let pane = slidingPane, pane.superview === self,
+              pane.terminalView === focusedPane, pane.bottomUnderlap > 0 else {
+            restoreExtendedBorder()
+            return
+        }
+        if extendedBorder?.superview !== pane {
+            restoreExtendedBorder()
+            let border = UIView()
+            border.isUserInteractionEnabled = false
+            border.layer.borderColor = pane.layer.borderColor
+            border.layer.borderWidth = pane.layer.borderWidth
+            pane.layer.borderWidth = 0
+            pane.addSubview(border)
+            extendedBorder = border
+        }
+        extendedBorder?.frame = CGRect(origin: .zero, size: decoratedFrame(pane).size)
+        extendedBorder?.applyPaneCorners(rounded: roundsPanes)
+    }
+
+    /// Only panes on the bottom row sit over the toolbar and keyboard. Each draws
+    /// on to the same edge: a herdr pane snapped to whole rows can end short of
+    /// this view's bottom, or past it while another client's grid is taller.
+    private func applyKeyboardUnderlap() {
+        #if !targetEnvironment(macCatalyst) && !os(visionOS)
+        applyOverflowClip()
+        guard let tree else { return }
+        let edge = bounds.maxY + terminalKeyboardUnderlap
+        for terminal in tree.terminalLeaves {
+            guard let wrapper = terminal.enclosingTerminalScrollView else { continue }
+            let scale = max(terminal.contentScaleFactor, 1)
+            let rowSlack = terminal.cellSize.height / scale + 1
+            let onBottomRow = wrapper.superview === self && wrapper.frame.maxY >= bounds.maxY - rowSlack
+            wrapper.bottomUnderlap = onBottomRow && terminalKeyboardUnderlap > 0
+                ? max(0, edge - wrapper.frame.maxY) : 0
+            if wrapper !== slidingPane {
+                wrapper.updateScrollIndicator(visibleUnderlap: visibleUnderlap)
+            }
+            // Side columns share the host's edge, not a pane's row-snapped gap.
+            if let slide = terminal.keyboardAccessoryController?.keyboardSlide,
+               slide.reservedHeight != terminalKeyboardUnderlap {
+                slide.reservedHeight = terminalKeyboardUnderlap
+            }
+        }
+        // Focus can move before SwiftUI delivers the new focusedPane, and
+        // a newly adopted wrapper may already have a displaced keyboard.
+        if let terminal = focusedPane?.asTerminal,
+           let wrapper = terminal.enclosingTerminalScrollView, wrapper.superview === self {
+            let depth = terminal.keyboardAccessoryController?.visibleUnderlap ?? 0
+            keyboardSlideChanged(in: wrapper, depth: min(depth, wrapper.bottomUnderlap))
+        }
+        #endif
+    }
+
+    /// Clips overflowing panes to this view, but lets bottom panes draw on under
+    /// the toolbar and keyboard.
+    private func applyOverflowClip() {
+        guard clipsPaneOverflow else { return }
+        let underlap = terminalKeyboardUnderlap
+        guard underlap > 0 else {
+            layer.mask = nil
+            clipsToBounds = true
+            return
+        }
+        clipsToBounds = false
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        overflowMask.frame = CGRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height + underlap)
+        CATransaction.commit()
+        if layer.mask !== overflowMask { layer.mask = overflowMask }
     }
 
     private func updateTerminalEffectsEligibility() {
@@ -542,6 +1071,7 @@ final class SplitTreeHostingView: UIView {
         for terminal in tree.terminalLeaves {
             terminal.terminalEffectsEnabled = terminalEffectsEnabled
             terminal.reservesBottomSafeArea = reservesTerminalBottomSafeArea
+            terminal.topSafeEdge = terminalTopSafeEdge
         }
     }
 
@@ -553,12 +1083,15 @@ final class SplitTreeHostingView: UIView {
     /// dismantle runs before the new host adopts them, and a pane checked out for
     /// full screen lives under the takeover container.
     func detachAllPanes() {
+        if let slidingPane { keyboardSlideChanged(in: slidingPane, depth: 0) }
+        cursorTransition.cancel()
         dismissPaneZoomPicker(restoreFocus: false)
         hasCompletedHerdrLayout = false
         herdrMetricsRefresh.cancel()
         needsFocusRestoration = false
         focusRestorationGeneration &+= 1
         paneRearrangement.detach()
+        paneSwipe.finish()
         for (_, container) in attachedContainers where container.superview === self {
             (container as? Ghostty.TerminalScrollView)?
                 .setProgressBarPresentationSuppressed(false)
@@ -568,6 +1101,7 @@ final class SplitTreeHostingView: UIView {
         }
         attachedContainers.removeAll()
         borderEligibility.removeAll()
+        detachFloatingLayers()
         tree = nil
         focusedPane = nil
     }
@@ -588,8 +1122,30 @@ final class SplitTreeHostingView: UIView {
         }
     }
 
+    /// Lay out the local branches outside the server subtree, leaving
+    /// the latter one rectangular viewport even while it is zoomed.
+    private func layoutLocalSplits(in tree: SplitTree<SplitPaneView>, used: inout Set<ObjectIdentifier>) -> CGRect? {
+        guard let server = nestedServerRoot, let root = tree.root,
+              let path = root.path(to: server), !(tree.zoomed?.leftmostLeaf() is any ConnectionPane) else { return nil }
+        var viewport = bounds
+        var node = root
+        for side in path.path {
+            guard case .split(let split) = node else { return nil }
+            let (left, right, divider) = frames(for: viewport, ratio: CGFloat(split.ratio), direction: split.direction)
+            let localBounds = side == .left ? right : left
+            layout(node: side == .left ? split.right : split.left, in: localBounds, layoutBounds: localBounds,
+                   isRoot: false, projection: nil, usedTerminals: &used)
+            addDivider(for: node, direction: split.direction, visibleFrame: divider, parentBounds: viewport, displayRatio: nil)
+            node = side == .left ? split.left : split.right
+            viewport = side == .left ? left : right
+        }
+        return viewport
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
+        // Dividers and floating cards promote themselves during layout.
+        defer { cursorTransition.layout(in: self) }
         hasCompletedHerdrLayout = false
         dividerReuseIndex = 0
 
@@ -597,13 +1153,20 @@ final class SplitTreeHostingView: UIView {
             cleanupTerminalViews(keeping: [])
             hideUnusedDividers(from: dividerReuseIndex)
             updateDeadMarginOverlay(contentRect: nil)
+            layoutFloatingLayers()
             return
         }
 
-        guard let rootNode = tree.zoomed ?? tree.root else {
+        var usedTerminals = Set<ObjectIdentifier>()
+        serverFrame = layoutLocalSplits(in: tree, used: &usedTerminals)
+        guard let rootNode = layoutRoot else {
             cleanupTerminalViews(keeping: [])
             hideUnusedDividers(from: dividerReuseIndex)
             updateDeadMarginOverlay(contentRect: nil)
+            layoutFloatingLayers()
+            restoreFocusAfterLayoutIfNeeded()
+            // A tmux window whose every pane floats still has a size.
+            pushTmuxClientSizeIfNeeded()
             return
         }
 
@@ -622,15 +1185,27 @@ final class SplitTreeHostingView: UIView {
         // Keep herdr's divider positions on the negotiated grid. Outer pane
         // drawables extend through the remainder to our full bounds below.
         let projection = herdrViewingLayout(for: rootNode)
-        let layoutRect = projection.map { CGRect(origin: bounds.origin, size: $0.size) }
-            ?? (renderingSplit ? (contentRect ?? herdrSnapRect()) : nil) ?? bounds
+        let layoutRect = projection.map { CGRect(origin: serverBounds.origin, size: $0.size) }
+            ?? (renderingSplit ? (contentRect ?? herdrSnapRect()) : nil) ?? serverBounds
 
-        var usedTerminals = Set<ObjectIdentifier>()
         layout(node: rootNode, in: layoutRect, layoutBounds: layoutRect,
                isRoot: rootNode == tree.root, projection: projection, usedTerminals: &usedTerminals)
         cleanupTerminalViews(keeping: usedTerminals)
         hideUnusedDividers(from: dividerReuseIndex)
+        layoutFloatingLayers()
+        applyKeyboardUnderlap()
+        if visibleUnderlap > 0 {
+            if let slidingPane, slidingPane.bottomUnderlap == 0 || slidingPane.superview !== self {
+                keyboardSlideChanged(in: slidingPane, depth: 0)
+            }
+            updateExtendedBorder()
+            updateDividerExtensions()
+        }
         updateCardBackdrop()
+        updateCardDepth()
+        pushPaneUnderlay()
+        pushIntegratedTabSurface()
+        pushPaneCardGaps()
         hasCompletedHerdrLayout = true
         // Push from full `bounds` (inside this call), unaffected by `layoutRect`,
         // so tmux reclaims our full size when the foreign client detaches.
@@ -641,6 +1216,7 @@ final class SplitTreeHostingView: UIView {
         // Overlay chrome follows actual pane frames, including tmux's dead margin.
         paneRearrangement.update(tree: tree, enabled: isActiveTab && allowsPaneRearrangement && onMove != nil)
         paneRearrangement.layout()
+        paneSwipe.layout()
         layoutPaneZoomPicker()
         restoreFocusAfterLayoutIfNeeded()
     }
@@ -684,14 +1260,13 @@ final class SplitTreeHostingView: UIView {
     /// Guarded to the active tab; the controller dedups so this can fire on every
     /// layout pass without a command storm.
     private func pushTmuxClientSizeIfNeeded() {
-        // Interpolated bounds during a keyboard show/hide are not real sizes:
+        // Bounds while a keyboard show/hide settles are not real sizes:
         // pushing them sends several stale refresh-client -C sizes per bounce,
         // each of which SIGWINCH-storms the window's apps mid-output. Mirrors
-        // TerminalView.sizeDidChange's gate; keyboardAnimationTask re-pushes
-        // the steady-state size once the animation ends. Gated here (not at
-        // the layoutSubviews call site) so every caller is covered while the
-        // dead-margin overlay update keeps running during the animation.
-        guard !KeyboardTracker.shared.isKeyboardAnimating else { return }
+        // TerminalView.sizeDidChange's gate; the settle observer re-pushes
+        // the final size. Gated here (not at the layoutSubviews call site) so
+        // every caller is covered while the dead-margin overlay keeps updating.
+        guard !KeyboardTracker.shared.isHoldingResizesForKeyboard else { return }
         // Same rationale as TerminalSurfaceController's overlay gate: the
         // container safe-area shuffle during an overlay round trip wobbles
         // bounds by the home-indicator inset. Window-scoped so another
@@ -699,7 +1274,8 @@ final class SplitTreeHostingView: UIView {
         // re-pushes the settled size (deduped by the controller).
         guard !KeyboardTracker.shared.isPreservingKeyboardForOverlay(in: window) else { return }
         guard isActiveTab, let tree else { return }
-        guard tree.count >= 2,
+        // A sole tiled pane sizes its window itself, panes floating over it or not.
+        guard (nestedServerRoot ?? tree.root)?.leaves().count != 1,
               let pane = tree.terminalLeaves.first(where: { $0.isTmuxPane }),
               let binding = pane.tmuxPaneBinding,
               let controller = TmuxController.controller(forOwnerSurface: binding.parentSurface),
@@ -742,11 +1318,11 @@ final class SplitTreeHostingView: UIView {
               let cells = tmuxWindowCells() else { return nil }
         var geometry = HerdrTabGeometryState.Size(cols: Int(cells.cols), rows: Int(cells.rows),
                      cellWidth: Int(size.cell_width_px), cellHeight: Int(size.cell_height_px))
-        if pane.supportsHerdrPaneGeometry, let root = tree.zoomed ?? tree.root {
+        if pane.supportsHerdrPaneGeometry, let root = layoutRoot {
             for terminal in tree.terminalLeaves where hasLaidOutHerdrPane(terminal) {
                 guard let binding = terminal.herdrPaneBinding,
                       let metrics = terminal.surfaceSize,
-                      let slot = slotFrame(for: terminal, node: root, in: bounds, layoutBounds: bounds, usePaneGrid: false)
+                      let slot = slotFrame(for: terminal, node: root, in: serverBounds, layoutBounds: serverBounds, usePaneGrid: false)
                 else { continue }
                 let scale = terminal.contentScaleFactor > 0 ? terminal.contentScaleFactor : terminal.traitCollection.displayScale
                 geometry.panes[binding.paneId] = HerdrGeometry.paneGrid(
@@ -788,7 +1364,7 @@ final class SplitTreeHostingView: UIView {
     /// see the window grow. Background tabs prepare here too, with their
     /// renderers still occluded. The controller dedupes repeated sizes.
     private func pushHerdrTabSizeIfNeeded() {
-        guard !KeyboardTracker.shared.isKeyboardAnimating else { return }
+        guard !KeyboardTracker.shared.isHoldingResizesForKeyboard else { return }
         guard !KeyboardTracker.shared.isPreservingKeyboardForOverlay(in: window) else { return }
         guard let tree,
               let pane = tree.terminalLeaves.first(where: { $0.isHerdrPane && hasLaidOutHerdrPane($0) }) else { return }
@@ -796,8 +1372,10 @@ final class SplitTreeHostingView: UIView {
     }
 
     private func tmuxWindowCells() -> (cols: UInt16, rows: UInt16)? {
+        let bounds = serverBounds
         guard let tree,
-              let rootNode = tree.zoomed ?? tree.root,
+              // A window whose every pane floats is budgeted as one bare pane.
+              let rootNode = layoutRoot ?? tree.floating.first?.node,
               let pane = multiplexerMetricPane(in: tree),
               let size = pane.surfaceSize,
               size.cell_width_px > 0, size.cell_height_px > 0,
@@ -874,11 +1452,12 @@ final class SplitTreeHostingView: UIView {
     /// Whole-cell bounds for herdr's split ratios and dividers. This is not
     /// the drawable boundary: outer panes retain the viewport's remainder.
     private func herdrSnapRect() -> CGRect? {
-        if let root = tree?.zoomed ?? tree?.root, let projection = herdrViewingLayout(for: root) {
+        let bounds = serverBounds
+        if let root = layoutRoot, let projection = herdrViewingLayout(for: root) {
             return CGRect(origin: bounds.origin, size: projection.size)
         }
         guard let tree,
-              let rootNode = tree.zoomed ?? tree.root,
+              let rootNode = layoutRoot,
               let pane = multiplexerMetricPane(in: tree), pane.isHerdrPane,
               let size = pane.surfaceSize,
               size.cell_width_px > 0, size.cell_height_px > 0
@@ -914,7 +1493,8 @@ final class SplitTreeHostingView: UIView {
     /// Frost the margin outside a tab another herdr client sized at least a
     /// cell smaller than this container, as the tmux dead margin does.
     private func herdrForeignMargin() -> CGRect? {
-        if let root = tree?.zoomed ?? tree?.root, let projection = herdrViewingLayout(for: root) {
+        let bounds = serverBounds
+        if let root = layoutRoot, let projection = herdrViewingLayout(for: root) {
             return CGRect(origin: bounds.origin, size: projection.size).intersection(bounds)
         }
         guard let tree, let pane = multiplexerMetricPane(in: tree), pane.isHerdrPane,
@@ -952,7 +1532,7 @@ final class SplitTreeHostingView: UIView {
                     let chrome = terminal.herdrLayoutChrome
                     return (h: chrome.width, v: chrome.height)
                 }
-                return (h: padX * 2, v: padY * 2)
+                return (h: padX * 2, v: padY * 2 + (view.asTerminal?.topInsetPoints ?? 0))
             case .split(let split):
                 let left = walk(split.left)
                 let right = walk(split.right)
@@ -986,11 +1566,11 @@ final class SplitTreeHostingView: UIView {
     /// there is a dead margin to frost. nil when content fills the container.
     /// Used both to constrain a multi-pane layout and to mask the glass overlay.
     private func tmuxDeadMargin() -> CGRect? {
+        let bounds = serverBounds
         guard let (pane, windowId, controller) = tmuxPaneAndController(),
               controller.isWindowForeignConstrained(windowId: windowId),
               let reported = controller.reportedWindowCells(windowId: windowId),
-              let tree,
-              let rootNode = tree.zoomed ?? tree.root,
+              let rootNode = layoutRoot,
               let size = pane.surfaceSize,
               size.cell_width_px > 0, size.cell_height_px > 0,
               bounds.width > 1, bounds.height > 1
@@ -1035,6 +1615,7 @@ final class SplitTreeHostingView: UIView {
     /// fades in on first appearance, and fades out + removes when the constraint
     /// lifts (tmux reclaimed our full size, `contentRect == nil`).
     private func updateDeadMarginOverlay(contentRect: CGRect?) {
+        let bounds = serverBounds
         guard let contentRect else {
             if let overlay = deadMarginOverlay {
                 deadMarginOverlay = nil
@@ -1103,6 +1684,17 @@ final class SplitTreeHostingView: UIView {
         parentBounds: CGRect? = nil
     ) {
         guard case .split(let split) = node else { return }
+        // A local pane divider has no corresponding server boundary.
+        guard !(split.left.rightmostLeaf() is any ConnectionPane || split.right.leftmostLeaf() is any ConnectionPane) else { return }
+        // A Rex window: the native tree mirrors the server's, so this split's
+        // ratio is the server split's ratio.
+        if let before = split.left.rightmostLeaf().asTerminal, before.isRexPane {
+            if let after = split.right.leftmostLeaf().asTerminal {
+                RexController.controller(for: before)?.requestResize(
+                    before: before, after: after, horizontal: split.direction == .horizontal, ratio: ratio)
+            }
+            return
+        }
         // herdr control mode: the server owns the layout; send the whole
         // drag as cells moved and let its `tab.layout` record reflow the
         // panes. herdr addresses a divider through a pane bordering it, so
@@ -1198,7 +1790,7 @@ final class SplitTreeHostingView: UIView {
                    isRoot: false, projection: children.1, usedTerminals: &usedTerminals)
             var dividerBounds = bounds
             if split.left.leftmostLeaf().asTerminal?.isHerdrPane == true {
-                let expanded = HerdrGeometry.extendingTrailingEdges(bounds, layout: layoutBounds, viewport: self.bounds)
+                let expanded = HerdrGeometry.extendingTrailingEdges(bounds, layout: layoutBounds, viewport: serverBounds)
                 // Extend the divider's length with its adjacent drawables, but
                 // keep its resize axis tied to the negotiated split geometry.
                 switch split.direction {
@@ -1217,11 +1809,46 @@ final class SplitTreeHostingView: UIView {
         }
     }
 
+    /// A Rex block that another client sizes is drawn at that client's grid:
+    /// the pane keeps its slot's origin and gives up the cells past the
+    /// grid. A grid larger than the slot is shown with smaller text, which
+    /// the pane sees to; until its cells have shrunk it keeps its slot.
+    func rexPaneFrame(_ slot: CGRect, for terminal: Ghostty.TerminalView) -> CGRect {
+        guard let grid = terminal.herdrTargetGrid else {
+            terminal.fitRexFont(grid: nil, required: .zero, slot: slot.size)
+            return slot
+        }
+        guard let size = terminal.surfaceSize, size.cell_width_px > 0, size.cell_height_px > 0 else { return slot }
+        let scale = terminal.contentScaleFactor > 0 ? terminal.contentScaleFactor : terminal.traitCollection.displayScale
+        guard scale > 0 else { return slot }
+        let chrome = terminal.herdrLayoutChrome
+        // A snapshot can pin a new pane before its first real layout.
+        // Report the full slot even if the clamped frame never changes.
+        let own = terminal.rexPinnedMetrics.resize(
+            slot: slot.size, chrome: chrome,
+            cellPixels: CGSize(width: CGFloat(size.cell_width_px), height: CGFloat(size.cell_height_px)),
+            scale: scale, fittingFont: terminal.rexFitFontSize != nil || terminal.rexFitInFlight != nil)
+        if let own, let session = terminal.session as? RexPaneSession, !terminal.suppressPTYSizeUpdates {
+            session.controller?.reportOwnGrid(for: session, size: own)
+        }
+        var frame = slot
+        let width = HerdrGeometry.requiredExtent(
+            cells: grid.cols, cellPixels: size.cell_width_px, chrome: chrome.width, scale: scale)
+        let height = HerdrGeometry.requiredExtent(
+            cells: grid.rows, cellPixels: size.cell_height_px, chrome: chrome.height, scale: scale)
+        terminal.fitRexFont(grid: grid, required: CGSize(width: width, height: height), slot: slot.size)
+        if width > 0, width < slot.width { frame.size.width = width }
+        if height > 0, height < slot.height { frame.size.height = height }
+        return frame
+    }
+
     /// Preserve partial cells inside Ghostty's drawable without growing the
     /// server's grid. Use only the framebuffer resize: changing an inset as
     /// well would queue a separate resize at the old framebuffer dimensions
     /// and could transiently shrink the parser even when the final grid agrees.
     private func herdrPaneFrame(_ slot: CGRect, layoutBounds: CGRect, for pane: SplitPaneView) -> CGRect {
+        let bounds = serverBounds
+        if let terminal = pane.asTerminal, terminal.isRexPane { return rexPaneFrame(slot, for: terminal) }
         guard let terminal = pane.asTerminal, terminal.isHerdrPane else { return slot }
         let frame = HerdrGeometry.extendingTrailingEdges(slot, layout: layoutBounds, viewport: bounds)
         guard let grid = terminal.herdrTargetGrid,
@@ -1239,7 +1866,7 @@ final class SplitTreeHostingView: UIView {
             frame.height, cells: grid.rows, cellPixels: size.cell_height_px, chrome: chrome.height, scale: scale,
             preserveGrid: preserveGrid)
         if preserveGrid, clamped.maxX > bounds.maxX || clamped.maxY > bounds.maxY {
-            clipsToBounds = true
+            clipsPaneOverflow = true
         }
         if terminal.herdrForeignAreaCells != nil {
             // Another client's grid may exceed this slot on either axis: that
@@ -1249,8 +1876,8 @@ final class SplitTreeHostingView: UIView {
                 cells: grid.cols, cellPixels: size.cell_width_px, chrome: chrome.width, scale: scale)
             let neededH = HerdrGeometry.requiredExtent(
                 cells: grid.rows, cellPixels: size.cell_height_px, chrome: chrome.height, scale: scale)
-            if neededW > frame.width + 1 { clipsToBounds = true; clamped.size.width = neededW }
-            if neededH > frame.height + 1 { clipsToBounds = true; clamped.size.height = neededH }
+            if neededW > frame.width + 1 { clipsPaneOverflow = true; clamped.size.width = neededW }
+            if neededH > frame.height + 1 { clipsPaneOverflow = true; clamped.size.height = neededH }
         }
         return clamped
     }
@@ -1261,7 +1888,10 @@ final class SplitTreeHostingView: UIView {
     /// mid-flight. nil when the pane isn't in the rendered tree (e.g.
     /// another pane is zoomed).
     func slotFrame(for pane: SplitPaneView) -> CGRect? {
-        guard let tree, let rootNode = tree.zoomed ?? tree.root else { return nil }
+        guard let tree, let rootNode = layoutRoot else { return nil }
+        if pane is any ConnectionPane, serverFrame != nil, let root = tree.root {
+            return slotFrame(for: pane, node: root, in: bounds, layoutBounds: bounds)
+        }
         let contentRect = tmuxDeadMargin()
         let renderingSplit: Bool = {
             if case .split = rootNode { return tree.zoomed == nil }
@@ -1269,8 +1899,8 @@ final class SplitTreeHostingView: UIView {
         }()
         // Match the drawable expansion used by layout(node:in:...).
         let projection = herdrViewingLayout(for: rootNode)
-        let layoutRect = projection.map { CGRect(origin: bounds.origin, size: $0.size) }
-            ?? (renderingSplit ? (contentRect ?? herdrSnapRect()) : nil) ?? bounds
+        let layoutRect = projection.map { CGRect(origin: serverBounds.origin, size: $0.size) }
+            ?? (renderingSplit ? (contentRect ?? herdrSnapRect()) : nil) ?? serverBounds
         return slotFrame(for: pane, node: rootNode, in: layoutRect, layoutBounds: layoutRect, projection: projection)
     }
 
@@ -1324,6 +1954,11 @@ final class SplitTreeHostingView: UIView {
         // Attach the container (for terminals, it contains the terminal view)
         let newlyAttached = container.superview !== self
         if newlyAttached {
+            if let previous = container.superview as? SplitTreeHostingView,
+               let wrapper = container as? Ghostty.TerminalScrollView {
+                previous.keyboardSlideChanged(in: wrapper, depth: 0)
+                wrapper.followSiblingKeyboard(0)
+            }
             container.removeFromSuperview()
 
             // A non-terminal pane may carry a live child view controller. Give
@@ -1360,7 +1995,7 @@ final class SplitTreeHostingView: UIView {
         }
     }
 
-    private func nearestViewController() -> UIViewController? {
+    func nearestViewController() -> UIViewController? {
         var responder: UIResponder? = next
         while let current = responder {
             if let viewController = current as? UIViewController {
@@ -1383,10 +2018,11 @@ final class SplitTreeHostingView: UIView {
         let suppressesLocalBar = routesFocusedProgressToIntegratedEdge
             && isActiveTab
             && focusedID == identifier
+        scrollView.progressBarPosition = progressBarPosition
         scrollView.setProgressBarPresentationSuppressed(suppressesLocalBar)
     }
 
-    private func frames(
+    func frames(
         for bounds: CGRect,
         ratio: CGFloat,
         direction: SplitTree<SplitPaneView>.Direction
@@ -1542,9 +2178,12 @@ final class SplitTreeHostingView: UIView {
                     continue
                 }
                 Ghostty.logger.debug("SplitTreeHostingView: Removing container for unused pane")
-                (container as? Ghostty.TerminalScrollView)?
-                    .setProgressBarPresentationSuppressed(false)
-                container.removeFromSuperview()
+                // A pane that went to float lives in its group's chrome now.
+                if container.superview === self {
+                    (container as? Ghostty.TerminalScrollView)?
+                        .setProgressBarPresentationSuppressed(false)
+                    container.removeFromSuperview()
+                }
                 borderEligibility.removeValue(forKey: identifier)
                 containersToRemove.append(identifier)
             }
@@ -1581,12 +2220,21 @@ final class SplitTreeHostingView: UIView {
         borderEligibility = newEligibility
     }
 
+    static let inactiveTerminalOpacity = 0.7
+
     private func applyFocusAppearance(to pane: SplitPaneView, showBorder: Bool) {
         let identifier = ObjectIdentifier(pane)
         let isFocused = pane === focusedPane
 
         // Apply border to the attached container instead of the pane directly
         guard let container = attachedContainers[identifier] else { return }
+
+        // Fade the terminal inside its wrapper so the card and focus chrome
+        // stay opaque. A zoomed leaf can still be eligible for a border.
+        if let terminal = pane.asTerminal, container.superview === self {
+            terminal.isDimmedInSplit = showBorder && tree?.zoomed == nil && focusedPane != nil && !isFocused
+                && !pane.isDetachedForFullScreen && SettingsStore.shared.value(Settings.Window.dimInactivePanes)
+        }
 
         // Checked out for full screen: never paint a focus border around the
         // window-level takeover (for non-terminal panes the container IS the
@@ -1601,32 +2249,42 @@ final class SplitTreeHostingView: UIView {
 
         let style = SettingsStore.shared.value(Settings.Window.splitFocusBorderStyle)
 
-        if showBorder && isFocused && style != .none {
-            container.layer.borderWidth = style.borderWidth
-            container.layer.borderColor = resolvedBorderColor().withAlphaComponent(style.opacity).cgColor
+        let border: UIView
+        if let extendedBorder, extendedBorder.superview === container {
+            border = extendedBorder
         } else {
-            container.layer.borderWidth = 0
-            container.layer.borderColor = UIColor.clear.cgColor
+            border = container
+        }
+        if showBorder && isFocused && style != .none && !focusBorderIsSliding {
+            border.layer.borderWidth = style.borderWidth
+            border.layer.borderColor = resolvedBorderColor().withAlphaComponent(style.opacity).cgColor
+        } else {
+            border.layer.borderWidth = 0
+            border.layer.borderColor = UIColor.clear.cgColor
         }
     }
 
     private func applyCardShape(to container: UIView, rounded: Bool) {
-        container.layer.cornerRadius = rounded ? PaneCardStyle.cornerRadius : 0
-        container.layer.cornerCurve = .continuous
+        container.applyPaneCorners(rounded: rounded)
         #if targetEnvironment(macCatalyst)
         // TerminalScrollView always clips on Catalyst.
         container.clipsToBounds = rounded || container is Ghostty.TerminalScrollView
         #else
-        container.clipsToBounds = rounded
+        if let scrollView = container as? Ghostty.TerminalScrollView {
+            scrollView.clipsToCard = rounded
+        } else {
+            container.clipsToBounds = rounded
+        }
         // A rubber-band pull moves the surface inside the pane; fill the
         // uncovered strip with the terminal background, square panes included,
         // so the backdrop never shows through. A translucent terminal fills just
         // that strip, at its own opacity, so the fill never stacks beneath it.
+        // With Text Above Effect the pane underlay paints both instead.
         if let scrollView = container as? Ghostty.TerminalScrollView {
-            let opacity = TransparencyManager.shared.effectiveBackgroundOpacity
+            let opacity = TransparencyManager.shared.terminalSurfaceOpacity
             let surface = cardSurfaceColor(for: scrollView.terminalView)
             scrollView.backgroundColor = opacity >= 1 ? surface : .clear
-            scrollView.overscrollFillColor = opacity < 1 ? surface.withAlphaComponent(opacity) : nil
+            scrollView.overscrollFillColor = opacity > 0 && opacity < 1 ? surface.withAlphaComponent(opacity) : nil
         }
         #endif
     }
@@ -1638,35 +2296,27 @@ final class SplitTreeHostingView: UIView {
             _ = ThemeOverrideManager.shared.windowOverrides
             _ = ThemeOverrideManager.shared.tabOverrides
             _ = TransparencyManager.shared.effectiveBackgroundOpacity
+            _ = TransparencyManager.shared.terminalSurfaceOpacity
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 // Square panes still need the overscroll fill refreshed.
                 self.updateFocusAppearance()
+                self.updateCardBackdrop()
+                self.pushPaneUnderlay()
+                self.pushIntegratedTabSurface()
                 self.armCardThemeObservation()
             }
         }
     }
 
     private func cardSurfaceColor(for terminal: Ghostty.TerminalView) -> UIColor {
-        let (themeName, _) = ThemeOverrideManager.shared.resolveTheme(
-            tabId: terminal.containingTabID, windowId: terminal.windowId)
-        let hex = ThemeManager.shared.themeInfo(for: themeName)?.colors.background
-            ?? ThemeManager.shared.currentThemeInfo?.colors.background
-        guard let base = hex.flatMap({ UIColor(hex: $0) }) else { return .clear }
-        // Match the surface's Tint by Host background.
-        guard let fingerprint = HostFingerprintRegistry.shared.tintFingerprint(for: terminal.connectionConfig)
-        else { return base }
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        base.getRed(&r, green: &g, blue: &b, alpha: &a)
-        let channel = { (value: CGFloat) in UInt8((min(max(value, 0), 1) * 255).rounded()) }
-        let tinted = HostTint.tintedBackground(
-            red: channel(r), green: channel(g), blue: channel(b), fingerprint: fingerprint)
-        return UIColor(hex: tinted) ?? base
+        terminal.paneBackgroundColor ?? .clear
     }
 
     private func updateCardBackdrop() {
-        guard roundsPanes, let color = cardBackdropColor else {
+        // The pane underlay draws the gaps beneath the effect instead.
+        guard roundsPanes, let color = cardBackdropColor, !drawsPaneUnderlay else {
             cardBackdropView?.isHidden = true
             return
         }
@@ -1679,17 +2329,97 @@ final class SplitTreeHostingView: UIView {
             addSubview(backdrop)
         }
         backdrop.isHidden = false
-        backdrop.frame = bounds
+        backdrop.frame = decoratedBounds
         sendSubviewToBack(backdrop)
-        let path = UIBezierPath(rect: backdrop.bounds)
-        for container in attachedContainers.values where container.superview === self {
-            path.append(UIBezierPath(roundedRect: container.frame, cornerRadius: PaneCardStyle.cornerRadius))
-        }
-        backdrop.shapeLayer.path = path.cgPath
+        backdrop.shapeLayer.path = cardGapPath()
         backdrop.shapeLayer.fillColor = color.cgColor
     }
 
-    private func resolvedBorderColor() -> UIColor {
+    /// The hosting bounds minus the pane cards, for an even-odd fill.
+    private func cardGapPath() -> CGPath {
+        let path = UIBezierPath(rect: CGRect(origin: .zero, size: decoratedBounds.size))
+        for container in attachedContainers.values where container.superview === self {
+            path.append(UIBezierPath(roundedRect: decoratedFrame(container), cornerRadius: PaneCardStyle.cornerRadius))
+        }
+        return path.cgPath
+    }
+
+    private var drawsPaneUnderlay: Bool {
+        paneUnderlay != nil && EffectManager.shared.isTextAboveEffectActive
+    }
+
+    /// Terminal pane backgrounds, which ghostty no longer draws.
+    private func pushPaneUnderlay() {
+        guard let paneUnderlay, drawsPaneUnderlay, let tree else { return }
+        let opacity = CGFloat(TransparencyManager.shared.effectiveBackgroundOpacity)
+        var panes: [PaneUnderlayModel.Pane] = []
+        for pane in tree where !pane.isDetachedForFullScreen {
+            guard let container = attachedContainers[ObjectIdentifier(pane)] as? Ghostty.TerminalScrollView,
+                  container.superview === self, !container.isHidden else { continue }
+            panes.append(.init(
+                // Not the layer's radius, which doesn't report a corner configuration.
+                frame: decoratedFrame(container), cornerRadius: roundsPanes ? PaneCardStyle.cornerRadius : 0,
+                color: cardSurfaceColor(for: container.terminalView).withAlphaComponent(opacity)))
+        }
+        let gaps = roundsPanes ? cardBackdropColor.map { PaneUnderlayModel.Gaps(path: cardGapPath(), color: $0) } : nil
+        paneUnderlay.update(panes: panes, gaps: gaps)
+    }
+
+    /// Top- and bottom-row pane backgrounds and where this tab sits on screen,
+    /// for the selected Integrated tab to paint what lies beside it.
+    private func pushIntegratedTabSurface() {
+        guard let integratedTabSurface, let surfaceTabID else { return }
+        guard let window, let tree else {
+            integratedTabSurface.update(nil, for: surfaceTabID, from: self)
+            return
+        }
+        var panes: [(frame: CGRect, color: UIColor)] = []
+        for pane in tree where !pane.isDetachedForFullScreen {
+            guard let container = attachedContainers[ObjectIdentifier(pane)] as? Ghostty.TerminalScrollView,
+                  container.superview === self, !container.isHidden else { continue }
+            panes.append((container.frame, cardSurfaceColor(for: container.terminalView)))
+        }
+        func segments(where isEdgeRow: ((frame: CGRect, color: UIColor)) -> Bool) -> [IntegratedTabSurface.Segment] {
+            panes.filter(isEdgeRow)
+                .sorted { $0.frame.minX < $1.frame.minX }
+                .map { IntegratedTabSurface.Segment(minX: $0.frame.minX, maxX: $0.frame.maxX, color: $0.color) }
+        }
+        let top = panes.map(\.frame.minY).min() ?? 0
+        let bottom = panes.map(\.frame.maxY).max() ?? 0
+        let topSegments = segments { $0.frame.minY <= top + 1 }
+        let bottomSegments = segments { $0.frame.maxY >= bottom - 1 }
+        // A swipe animates this view, so read where it is on screen.
+        let originX = tracksSwipe
+            ? (layer.presentation() ?? layer).convert(CGPoint.zero, to: window.layer.presentation() ?? window.layer).x
+            : convert(CGPoint.zero, to: nil).x
+        integratedTabSurface.update(
+            topSegments.isEmpty ? nil : .init(originX: originX, segments: topSegments, bottomSegments: bottomSegments),
+            for: surfaceTabID, from: self)
+    }
+
+    /// The gaps between this tab's cards and where it sits on screen, so the
+    /// window-wide effect leaves them to whatever lies behind the cards.
+    private func pushPaneCardGaps() {
+        guard let paneCardGaps, let surfaceTabID else { return }
+        let cards = roundsPanes ? cardDepthCards().map { decoratedFrame($0.container) } : []
+        guard cards.count > 1, let window else {
+            paneCardGaps.update(nil, for: surfaceTabID, from: self)
+            return
+        }
+        let panes = CGMutablePath()
+        for card in cards {
+            panes.addPath(UIBezierPath(roundedRect: card, cornerRadius: PaneCardStyle.cornerRadius).cgPath)
+        }
+        // A swipe animates this view, so read where it is on screen.
+        let origin = tracksSwipe
+            ? (layer.presentation() ?? layer).convert(CGPoint.zero, to: window.layer.presentation() ?? window.layer)
+            : convert(CGPoint.zero, to: nil)
+        var transform = CGAffineTransform(translationX: origin.x, y: origin.y)
+        let gaps = CGPath(rect: decoratedBounds, transform: nil).subtracting(panes)
+        paneCardGaps.update(gaps.copy(using: &transform), for: surfaceTabID, from: self)
+    }
+
+    func resolvedBorderColor() -> UIColor {
         let store = SettingsStore.shared
         switch store.value(Settings.Window.splitFocusBorderColor) {
         case .accent:
@@ -1713,6 +2443,189 @@ final class SplitTreeHostingView: UIView {
             let showBorder = borderEligibility[identifier] ?? false
             applyFocusAppearance(to: view, showBorder: showBorder)
         }
+        // Rims step aside for the focus border.
+        updateCardDepth()
+        refreshFloatingCards()
+        // Corner radii and host tints were just applied.
+        pushPaneUnderlay()
+        pushIntegratedTabSurface()
+    }
+
+    // MARK: - Card Depth
+
+    func integratedTabJoinDidChange() {
+        updateCardDepth()
+    }
+
+    @objc private func swipeFrame() {
+        updateCardDepth()
+        pushIntegratedTabSurface()
+        pushPaneCardGaps()
+    }
+
+    /// Attached cards and whether each draws a rim (a focus border already
+    /// outlines its card).
+    private func cardDepthCards() -> [(container: UIView, showsRim: Bool)] {
+        guard let tree else { return [] }
+        let borderStyle = SettingsStore.shared.value(Settings.Window.splitFocusBorderStyle)
+        var cards: [(container: UIView, showsRim: Bool)] = []
+        for pane in tree where !pane.isDetachedForFullScreen {
+            let identifier = ObjectIdentifier(pane)
+            guard let container = attachedContainers[identifier],
+                  container.superview === self, !container.isHidden else { continue }
+            let bordered = pane === focusedPane && borderStyle != .none && !focusBorderIsSliding
+                && (borderEligibility[identifier] ?? false)
+            cards.append((container, !bordered))
+        }
+        return cards
+    }
+
+    private func updateCardDepth() {
+        let cards = roundsPanes ? cardDepthCards() : []
+        guard !cards.isEmpty else {
+            cardRimView?.isHidden = true
+            return
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+
+        let rim: CardRimView
+        if let existing = cardRimView {
+            rim = existing
+        } else {
+            rim = CardRimView()
+            cardRimView = rim
+        }
+        rim.isHidden = false
+        rim.frame = decoratedBounds
+        let containers = Set(attachedContainers.values.map { ObjectIdentifier($0) })
+        if let topCard = subviews.last(where: { containers.contains(ObjectIdentifier($0)) }) {
+            insertSubview(rim, aboveSubview: topCard)
+        } else if rim.superview !== self {
+            addSubview(rim)
+        }
+
+        let opening: ClosedRange<CGFloat>? = integratedTabJoin?.rect.flatMap { tabRect in
+            guard let window else { return nil }
+            // A swipe animates the card, so map through what is on screen.
+            let rect = tracksSwipe
+                ? (layer.presentation() ?? layer).convert(tabRect, from: window.layer.presentation() ?? window.layer)
+                : convert(tabRect, from: nil)
+            return rect.minX...rect.maxX
+        }
+        let keyline = UIColor(cardRimPalette.keyline(increasedContrast: cardRimIncreasedContrast))
+            .resolvedColor(with: traitCollection)
+        let position = integratedTabJoin?.position ?? .top
+        rim.update(
+            cards: cards.filter(\.showsRim).map { decoratedFrame($0.container) },
+            color: keyline,
+            lineWidth: 1 / max(1, traitCollection.displayScale),
+            opening: opening,
+            openingEdgeY: position == .bottom ? bounds.maxY : bounds.minY,
+            openingPosition: position)
+    }
+
+    // MARK: - Mirror Chrome
+
+    struct MirroredDockedChrome {
+        let containerFrame: CGRect
+        let borderWidth: CGFloat
+        let borderColor: CGColor?
+        let cornerRadius: CGFloat
+        let showsCardRim: Bool
+    }
+
+    struct MirroredFloatingGroup {
+        let id: String
+        let contentFrame: CGRect
+        let fillColor: CGColor
+        let borderWidth: CGFloat
+        let borderColor: CGColor?
+        let cornerRadius: CGFloat
+        let fillsWindow: Bool
+    }
+
+    struct MirroredDivider {
+        let frame: CGRect
+        let color: CGColor
+    }
+
+    /// Visual chrome and stationary container frame for a docked pane.
+    func mirroredDockedChrome(for pane: SplitPaneView) -> MirroredDockedChrome {
+        let identifier = ObjectIdentifier(pane)
+        guard let container = attachedContainers[identifier], !pane.isDetachedForFullScreen else {
+            return MirroredDockedChrome(
+                containerFrame: pane.convert(pane.bounds, to: self),
+                borderWidth: 0, borderColor: nil, cornerRadius: 0, showsCardRim: false)
+        }
+        let width = container.layer.borderWidth
+        let color = width > 0 ? container.layer.borderColor : nil
+        let radius: CGFloat = roundsPanes ? PaneCardStyle.cornerRadius : 0
+        return MirroredDockedChrome(
+            containerFrame: container.convert(container.bounds, to: self),
+            borderWidth: width,
+            borderColor: color,
+            cornerRadius: radius,
+            showsCardRim: roundsPanes && width == 0)
+    }
+
+    /// Stationary container frame for a floating pane inside its card, in host coordinates.
+    func mirroredFloatingPaneFrame(for pane: SplitPaneView) -> CGRect {
+        let container = floatingContainers[ObjectIdentifier(pane)] ?? pane
+        return container.convert(container.bounds, to: self)
+    }
+
+    /// Visual chrome for a floating group card, drawn once around the group's content area.
+    func mirroredFloatingGroup(id: String) -> MirroredFloatingGroup? {
+        guard let card = floatingLayerViews[id] else { return nil }
+        let contentFrame = card.contentView.convert(card.contentView.bounds, to: self)
+        let fillColor = (card.surface ?? card.look.stripColor).resolvedColor(with: traitCollection).cgColor
+        if card.fillsWindow {
+            return MirroredFloatingGroup(
+                id: id, contentFrame: contentFrame, fillColor: fillColor,
+                borderWidth: 0, borderColor: nil, cornerRadius: 0, fillsWindow: true)
+        }
+        let radius: CGFloat = card.rounded ? PaneCardStyle.cornerRadius : 0
+        if let focusBorder = card.focusBorder {
+            let color = focusBorder.color.resolvedColor(with: traitCollection).cgColor
+            return MirroredFloatingGroup(
+                id: id, contentFrame: contentFrame, fillColor: fillColor,
+                borderWidth: focusBorder.width, borderColor: color,
+                cornerRadius: radius, fillsWindow: false)
+        }
+        let rimColor = card.look.keyline.resolvedColor(with: traitCollection).cgColor
+        return MirroredFloatingGroup(
+            id: id, contentFrame: contentFrame, fillColor: fillColor,
+            borderWidth: 0, borderColor: rimColor, cornerRadius: radius, fillsWindow: false)
+    }
+
+    /// Active split dividers in host coordinates when dividers are visible.
+    func mirroredDividers() -> [MirroredDivider] {
+        guard !roundsPanes else { return [] }
+        let resolved = dividerColor.resolvedColor(with: traitCollection)
+        guard resolved.cgColor.alpha > 0 else { return [] }
+        let cgColor = resolved.cgColor
+        var result: [MirroredDivider] = []
+        for divider in dividerViews where !divider.isHidden {
+            let rect = divider.visibleLineRect(in: self)
+            if !rect.isEmpty {
+                result.append(MirroredDivider(frame: rect, color: cgColor))
+            }
+        }
+        return result
+    }
+
+    /// Hairline rim color for rounded pane cards, resolved against this host's traits.
+    var mirroredCardRimColor: UIColor {
+        UIColor(cardRimPalette.keyline(increasedContrast: cardRimIncreasedContrast))
+            .resolvedColor(with: traitCollection)
+    }
+
+    /// Backdrop color visible in the gaps around rounded pane cards.
+    var mirroredCardBackdropColor: UIColor? {
+        guard roundsPanes else { return nil }
+        return (cardBackdropColor ?? floatingTheme.stripColor).resolvedColor(with: traitCollection)
     }
 }
 
@@ -1732,9 +2645,94 @@ private final class CardBackdropView: UIView {
     }
 }
 
+/// Top-lit hairline rims over the pane cards. A joined Integrated tab opens
+/// the straight edge beside it; its own outline carries the rim on.
+final class CardRimView: UIView {
+    private final class Rim {
+        let host = CALayer()
+        let gradient = CAGradientLayer()
+        let stroke = CAShapeLayer()
+        /// Even-odd: the card minus the tab's opening.
+        let opening = CAShapeLayer()
+
+        init() {
+            stroke.fillColor = nil
+            stroke.strokeColor = UIColor.black.cgColor
+            gradient.mask = stroke
+            host.addSublayer(gradient)
+            opening.fillRule = .evenOdd
+            host.mask = opening
+        }
+    }
+
+    private var rims: [Rim] = []
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isUserInteractionEnabled = false
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    /// `openingEdgeY` is the cards' top edge for a top bar, their bottom edge
+    /// for a bottom bar.
+    func update(cards: [CGRect], color: UIColor, lineWidth: CGFloat,
+                opening: ClosedRange<CGFloat>?, openingEdgeY: CGFloat,
+                openingPosition: TabBarPosition = .top, cornerRadius: CGFloat = PaneCardStyle.cornerRadius) {
+        while rims.count < cards.count {
+            let rim = Rim()
+            layer.addSublayer(rim.host)
+            rims.append(rim)
+        }
+        let topColor = color.cgColor
+        let bottomColor = color.withAlphaComponent(color.cgColor.alpha * PaneCardStyle.rimBottomFraction).cgColor
+        let radius = cornerRadius
+        for (index, rim) in rims.enumerated() {
+            guard index < cards.count else {
+                rim.host.isHidden = true
+                continue
+            }
+            let card = cards[index]
+            let bounds = CGRect(origin: .zero, size: card.size)
+            rim.host.isHidden = false
+            rim.host.frame = card
+            rim.gradient.frame = bounds
+            rim.gradient.colors = [topColor, bottomColor]
+            rim.stroke.frame = bounds
+            rim.stroke.lineWidth = lineWidth
+            let inset = lineWidth / 2
+            rim.stroke.path = UIBezierPath(
+                roundedRect: bounds.insetBy(dx: inset, dy: inset),
+                cornerRadius: max(0, radius - inset)).cgPath
+
+            // Only the straight edge of an edge-row card opens. Off-card,
+            // the opening collapses toward the tab.
+            let atBottom = openingPosition == .bottom
+            var openingX = radius, openingWidth: CGFloat = 0
+            if let opening, abs((atBottom ? card.maxY : card.minY) - openingEdgeY) < 0.5 {
+                let lower = max(opening.lowerBound - card.minX, radius)
+                let upper = min(opening.upperBound - card.minX, card.width - radius)
+                if upper > lower {
+                    openingX = lower
+                    openingWidth = upper - lower
+                } else if opening.lowerBound - card.minX >= card.width - radius {
+                    openingX = card.width - radius
+                }
+            }
+            let path = UIBezierPath(rect: bounds)
+            let openingY = atBottom ? bounds.maxY - lineWidth * 2 : 0
+            path.append(UIBezierPath(rect: CGRect(x: openingX, y: openingY, width: openingWidth, height: lineWidth * 2)))
+            rim.opening.frame = bounds
+            rim.opening.path = path.cgPath
+        }
+    }
+}
+
 // MARK: - Divider Handle
 
-private final class SplitDividerHandleView: UIView {
+private final class SplitDividerHandleView: UIView, UIGestureRecognizerDelegate {
     var onTouchTap: (() -> Void)?
     var onResize: ((SplitTree<SplitPaneView>.Node, Double) -> Void)?
     /// Fired once when the drag finishes (commit point), so a tmux split can push
@@ -1764,6 +2762,7 @@ private final class SplitDividerHandleView: UIView {
 
         let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delegate = self
         addGestureRecognizer(doubleTap)
 
         pan.require(toFail: doubleTap)
@@ -1823,6 +2822,11 @@ private final class SplitDividerHandleView: UIView {
         isHidden = false
     }
 
+    func extendLine(by distance: CGFloat) {
+        guard direction == .horizontal else { return }
+        visibleLine.frame.size.height = bounds.height + distance
+    }
+
     private func updateVisibleLine(color: UIColor) {
         visibleLine.transform = .identity
         visibleLine.backgroundColor = color
@@ -1853,6 +2857,10 @@ private final class SplitDividerHandleView: UIView {
             : CGAffineTransform(translationX: 0, y: offset)
     }
 
+    func visibleLineRect(in view: UIView) -> CGRect {
+        visibleLine.convert(visibleLine.bounds, to: view)
+    }
+
     @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
         guard let node else { return }
         guard let superview = superview else { return }
@@ -1869,6 +2877,11 @@ private final class SplitDividerHandleView: UIView {
         default:
             break
         }
+    }
+
+    /// Only the double-tap asks. Off, it takes no touches, so taps and drags don't wait for it.
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        SettingsStore.shared.value(Settings.Gestures.equalizeFromDivider)
     }
 
     @objc private func handleDoubleTap(_ recognizer: UITapGestureRecognizer) {
@@ -1924,6 +2937,7 @@ extension Notification.Name {
     static let toggleSplitZoom = Notification.Name("com.rootshell.toggleSplitZoom")
     static let equalizeSplits = Notification.Name("com.rootshell.equalizeSplits")
     static let choosePaneToZoom = Notification.Name("com.rootshell.choosePaneToZoom")
+    static let togglePaneZoom = Notification.Name("com.rootshell.togglePaneZoom")
     static let choosePaneToSwap = Notification.Name("com.rootshell.choosePaneToSwap")
     static let focusSplit = Notification.Name("com.rootshell.focusSplit")
     static let resizeSplit = Notification.Name("com.rootshell.resizeSplit")
@@ -1951,8 +2965,7 @@ extension Notification.Name {
     static let ghosttySessionDidChange = Notification.Name("com.rootshell.sessionDidChange")
     static let ghosttyEmbeddedMoshSessionDidChange = Notification.Name("com.rootshell.embeddedMoshSessionDidChange")
     static let ghosttyEmbeddedTrzszSessionDidChange = Notification.Name("com.rootshell.embeddedTrzszSessionDidChange")
-    static let ghosttyAttachmentUploadStateChanged = Notification.Name("com.rootshell.attachmentUploadStateChanged")
-    static let ghosttySearchStateChanged = Notification.Name("com.rootshell.searchStateChanged")
+    nonisolated static let ghosttyAttachmentUploadStateChanged = Notification.Name("com.rootshell.attachmentUploadStateChanged")
     static let bellTriggered = Notification.Name("com.rootshell.bellTriggered")
     static let toggleAIAgent = Notification.Name("com.rootshell.toggleAIAgent")
     static let toggleVoiceAgent = Notification.Name("com.rootshell.toggleVoiceAgent")
@@ -1965,8 +2978,15 @@ extension Notification.Name {
     static let toggleQuickSettings = Notification.Name("com.rootshell.toggleQuickSettings")
     static let openInFolder = Notification.Name("com.rootshell.openInFolder")
     static let toggleFileManager = Notification.Name("com.rootshell.toggleFileManager")
+    /// Posted by a terminal with a detected path under `revealInFileManagerPathKey`.
+    static let revealInFileManager = Notification.Name("com.rootshell.revealInFileManager")
+    static let revealInFileManagerPathKey = "path"
     static let toggleIPLookup = Notification.Name("com.rootshell.toggleIPLookup")
     static let toggleHTTPCapture = Notification.Name("com.rootshell.toggleHTTPCapture")
+    static let toggleAgentInbox = Notification.Name("com.rootshell.toggleAgentInbox")
+    static let toggleGitDiff = Notification.Name("com.rootshell.toggleGitDiff")
+    static let toggleImageGallery = Notification.Name("com.rootshell.toggleImageGallery")
+    static let reopenClosedTab = Notification.Name("com.rootshell.reopenClosedTab")
     static let toggleThemePicker = Notification.Name("com.rootshell.toggleThemePicker")
     static let toggleClipboardManager = Notification.Name("com.rootshell.toggleClipboardManager")
     static let toggleBackgroundEffect = Notification.Name("com.rootshell.toggleBackgroundEffect")
@@ -1980,14 +3000,19 @@ extension Notification.Name {
     static let previousGroup = Notification.Name("com.rootshell.previousGroup")
     static let nextGroup = Notification.Name("com.rootshell.nextGroup")
     static let tabSwitcherVisibilityChanged = Notification.Name("com.rootshell.tabSwitcherVisibilityChanged")
-    static let ghosttyComposeStateChanged = Notification.Name("com.rootshell.composeStateChanged")
     static let toggleFullScreen = Notification.Name("com.rootshell.toggleFullScreen")
     static let showTmuxSessions = Notification.Name("com.rootshell.showTmuxSessions")
     static let discoverSessions = Notification.Name("com.rootshell.discoverSessions")
     static let detachSession = Notification.Name("com.rootshell.detachSession")
     static let detachOtherClients = Notification.Name("com.rootshell.detachOtherClients")
     static let muxSessionDidDetach = Notification.Name("com.rootshell.muxSessionDidDetach")
+    static let muxAutoStartDidFallback = Notification.Name("com.rootshell.muxAutoStartDidFallback")
     static let showToolbarSettings = Notification.Name("com.rootshell.showToolbarSettings")
     static let forceASCIIKeyboardChanged = Notification.Name("com.rootshell.forceASCIIKeyboardChanged")
-    static let ghosttySessionDiscoveryChanged = Notification.Name("com.rootshell.sessionDiscoveryChanged")
+}
+
+/// `ghosttyDidUpdateScrollbar` userInfo keys.
+nonisolated enum ScrollbarUpdateKey {
+    /// True when the update follows a user or action scroll.
+    static let revealsIndicator = "revealsIndicator"
 }

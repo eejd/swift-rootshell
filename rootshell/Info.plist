@@ -58,6 +58,21 @@
 			</array>
 		</dict>
 	</array>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoadsInWebContent</key>
+		<true/>
+		<key>NSExceptionDomains</key>
+		<dict>
+			<key>ts.net</key>
+			<dict>
+				<key>NSExceptionAllowsInsecureHTTPLoads</key>
+				<true/>
+				<key>NSIncludesSubdomains</key>
+				<true/>
+			</dict>
+		</dict>
+	</dict>
 	<key>NSAppleScriptEnabled</key>
 	<true/>
 	<key>NSBonjourServices</key>
@@ -95,10 +110,10 @@
 	<string>$(ROOTSHELL_LINODE_OAUTH_CLIENT_SECRET)</string>
 	<key>RootshellPushServer</key>
 	<string>$(ROOTSHELL_PUSH_SERVER)</string>
-	<key>SUAllowsAutomaticUpdates</key>
-	<true/>
 	<key>SUAutomaticallyUpdate</key>
 	<false/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
 	<key>SUFeedURL</key>
 	<string>$(ROOTSHELL_SPARKLE_FEED_URL)</string>
 	<key>SUPublicEDKey</key>
@@ -109,6 +124,7 @@
 	<true/>
 	<key>UIBackgroundModes</key>
 	<array>
+		<string>audio</string>
 		<string>location</string>
 		<string>remote-notification</string>
 	</array>

@@ -12,16 +12,11 @@
 import SwiftUI
 import UIKit
 
-/// Which tab surface a hover came from; each mounts its own anchor per tab.
-enum TabHoverPreviewSource: Hashable {
-    case topBar
-    case sidebar
-}
-
 @MainActor
 final class TabHoverPreviewAnchorRegistry {
     private struct Key: Hashable {
-        let tabID: UUID
+        /// The add button accepts pane drops but has no tab to preview.
+        let tabID: UUID?
         let source: TabHoverPreviewSource
     }
 
@@ -29,9 +24,9 @@ final class TabHoverPreviewAnchorRegistry {
         weak var view: TabHoverPreviewAnchorView?
     }
 
-    /// Several anchors can share a key: the floating tab sidebar stays
-    /// mounted off screen while closed, so a pinned column and the hidden
-    /// floating copy both register every row. Lookup picks the visible one.
+    /// Several anchors can briefly share a key while a floating tab sidebar is
+    /// open or animating closed alongside a pinned column. Lookup picks the
+    /// visible one.
     private var anchors: [Key: [Weak]] = [:]
 
     func register(_ view: TabHoverPreviewAnchorView) {
@@ -45,6 +40,30 @@ final class TabHoverPreviewAnchorRegistry {
         let key = Key(tabID: view.tabID, source: view.source)
         let list = anchors[key]?.filter { $0.view != nil && $0.view !== view } ?? []
         anchors[key] = list.isEmpty ? nil : list
+    }
+
+    /// Use the same live anchors for pointer and touch drops, including a
+    /// bottom tab bar. A scrolled-off button cannot receive a drop through
+    /// the fixed controls at the ends of its scroll view.
+    func dropTarget(at point: CGPoint, in window: UIWindow) -> (destination: PaneTabMove.Destination, source: TabHoverPreviewSource, frame: CGRect)? {
+        for (key, entries) in anchors where key.source.acceptsPaneDrops {
+            for entry in entries {
+                guard let view = entry.view, view.window === window, !view.bounds.isEmpty else { continue }
+                var rect = view.convert(view.bounds, to: window)
+                guard rect.contains(point), view.isVisibleInHierarchy else { continue }
+                var ancestor = view.superview
+                while let parent = ancestor, parent !== window {
+                    if parent.clipsToBounds {
+                        rect = rect.intersection(parent.convert(parent.bounds, to: window))
+                    }
+                    ancestor = parent.superview
+                }
+                if rect.contains(point) {
+                    return (key.tabID.map(PaneTabMove.Destination.tab) ?? .newTab, key.source, rect)
+                }
+            }
+        }
+        return nil
     }
 
     /// The window and window-coordinate frame of an on-screen anchor for the
@@ -78,11 +97,11 @@ private extension UIView {
 /// Inert; never hit-tested so it can't steal the SwiftUI tab's hover or taps.
 @MainActor
 final class TabHoverPreviewAnchorView: UIView {
-    var tabID: UUID
+    var tabID: UUID?
     var source: TabHoverPreviewSource
     weak var registry: TabHoverPreviewAnchorRegistry?
 
-    init(tabID: UUID, source: TabHoverPreviewSource, registry: TabHoverPreviewAnchorRegistry) {
+    init(tabID: UUID?, source: TabHoverPreviewSource, registry: TabHoverPreviewAnchorRegistry) {
         self.tabID = tabID
         self.source = source
         self.registry = registry
@@ -98,7 +117,7 @@ final class TabHoverPreviewAnchorView: UIView {
 
 /// Mount as `.background` of a tab button or sidebar row.
 struct TabHoverPreviewAnchor: UIViewRepresentable {
-    let tabID: UUID
+    let tabID: UUID?
     let source: TabHoverPreviewSource
     let registry: TabHoverPreviewAnchorRegistry
 

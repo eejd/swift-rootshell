@@ -196,9 +196,8 @@ extension LocalShellSession {
                 guard let self else { return 127 }
                 return self.executeRCExternalCommand(command)
             },
-            captureExternal: { [weak self] command -> (Int32, String) in
-                guard let self else { return (127, "") }
-                return self.captureCommandOutput(command)
+            captureExternal: { [weak self] command, sink in
+                self?.captureCommandOutput(command, outputSink: sink) ?? 127
             },
             canStreamExternalCommand: { [weak self] command -> Bool in
                 guard let self else { return false }
@@ -301,6 +300,7 @@ extension LocalShellSession {
         value = Self.stripQuotes(value)
 
         guard !varName.isEmpty else { return }
+        ios_switchSession(IOSSystemSessionKey.key(for: sessionID))
         ios_setenv(varName, value, 1)
     }
 
@@ -311,12 +311,14 @@ extension LocalShellSession {
         let varName = String(components[1])
         let value = components.count >= 3 ? Self.stripQuotes(String(components[2])) : ""
 
+        ios_switchSession(IOSSystemSessionKey.key(for: sessionID))
         ios_setenv(varName, value, 1)
     }
 
     private static func stripQuotes(_ s: String) -> String {
         var result = s
-        if (result.hasPrefix("\"") && result.hasSuffix("\"")) ||
+        if result.count >= 2,
+           (result.hasPrefix("\"") && result.hasSuffix("\"")) ||
            (result.hasPrefix("'") && result.hasSuffix("'")) {
             result.removeFirst()
             result.removeLast()
@@ -329,10 +331,11 @@ extension LocalShellSession {
     private func executeRCCommand(_ command: String, lineNumber: Int, filePath: String) {
         // Streams while the command runs (no 64KB pipe-buffer deadlock);
         // stderr reaches the terminal via streamExternalCommand's sink.
-        let (exitCode, output) = captureCommandOutput(command)
-
-        if !output.isEmpty {
-            onOutput?(normalizeLineEndings(output))
+        let batcher = outputBatcher
+        let normalizer = LFNormalizer()
+        let exitCode = captureCommandOutput(command) { data in
+            batcher.enqueue(normalizer.normalize(data))
+            return true
         }
 
         if exitCode != 0 {
@@ -398,7 +401,7 @@ extension LocalShellSession {
 
         // Use $EDITOR if set, fall back to vim
         let editor: String
-        if let envEditor = ios_getenv("EDITOR"), let editorStr = String(validatingCString: envEditor), !editorStr.isEmpty {
+        if let editorStr = sharedShellEnvironment.getExportedEnvValue("EDITOR"), !editorStr.isEmpty {
             editor = editorStr
         } else {
             editor = "vim"
@@ -445,7 +448,7 @@ extension LocalShellSession {
 
         // Use $EDITOR if set, fall back to vim
         let editor: String
-        if let envEditor = ios_getenv("EDITOR"), let editorStr = String(validatingCString: envEditor), !editorStr.isEmpty {
+        if let editorStr = sharedShellEnvironment.getExportedEnvValue("EDITOR"), !editorStr.isEmpty {
             editor = editorStr
         } else {
             editor = "vim"

@@ -10,7 +10,12 @@
 #if !CHINA_BUILD
 
 import Foundation
+import os
+#if CHINA_BUILD || targetEnvironment(macCatalyst)
 @preconcurrency import TrzszSSH
+#else
+@preconcurrency import TsshKit
+#endif
 
 nonisolated enum TailnetGo {
     struct GoError: LocalizedError {
@@ -18,12 +23,6 @@ nonisolated enum TailnetGo {
         var errorDescription: String? { message }
         /// A socket reset never finished; the engine needs a restart.
         var isResetStuck: Bool { message == IosbridgeTailnetResetStuck }
-    }
-
-    struct ProxyInfo: Decodable, Sendable, Equatable {
-        let port: Int
-        let user: String
-        let pass: String
     }
 
     struct PingResult: Decodable, Sendable {
@@ -50,7 +49,7 @@ nonisolated enum TailnetGo {
         attributes: .concurrent
     )
 
-    private static func run<T: Sendable>(_ work: @Sendable @escaping () throws -> T) async throws -> T {
+    private static func run<T: Sendable>(on queue: DispatchQueue = Self.queue, _ work: @Sendable @escaping () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async { continuation.resume(with: Result { try work() }) }
         }
@@ -129,6 +128,16 @@ nonisolated enum TailnetGo {
         }
     }
 
+    /// A stream pinned to one exit node, without changing the app's preferences.
+    static func dialExitTCP(nodeID: String, host: String, port: Int, timeout: Duration) async throws -> Int32 {
+        try await run {
+            var fd = -1
+            var error: NSError?
+            try check(IosbridgeTailnetDialExitTCP(nodeID, host, port, timeout.milliseconds, &fd, &error), error)
+            return Int32(fd)
+        }
+    }
+
     /// A connected datagram socket for a UDP flow to host:remotePort. A
     /// non-zero localPort binds that port on this node.
     static func dialUDP(host: String, remotePort: Int, localPort: Int = 0, timeout: Duration = .seconds(10)) async throws -> Int32 {
@@ -140,24 +149,104 @@ nonisolated enum TailnetGo {
         }
     }
 
-    static func ping(host: String, timeout: Duration) async -> PingResult {
-        let json = (try? await run { IosbridgeTailnetPing(host, timeout.milliseconds) }) ?? ""
-        return (try? JSONDecoder().decode(PingResult.self, from: Data(json.utf8)))
-            ?? PingResult(error: "Tailscale ping failed")
+    #if !targetEnvironment(macCatalyst)
+    enum PingEvent: Sendable {
+        case started
+        case completed(PingResult, at: TimeInterval)
     }
 
-    static func startProxy() async throws -> ProxyInfo {
-        let json: String = try await run {
+    static func ping(host: String, waitTime: TimeInterval, deadline: ICMPDeadline) -> AsyncStream<PingEvent> {
+        AsyncStream { events in
+            // Only a probe still waiting for the queue can be ended by this timer.
+            // Once admitted, Go enforces the budget and its return time decides -t.
+            let pending = OSAllocatedUnfairLock(initialState: true)
+            @Sendable func claimPending() -> Bool {
+                pending.withLock { pending in
+                    defer { pending = false }
+                    return pending
+                }
+            }
+            let timer = deadline.onExpiry {
+                if claimPending() { events.finish() }
+            }
+            events.onTermination = { _ in timer?.cancel() }
+            queue.async {
+                defer { events.finish() }
+                guard claimPending() else { return }
+                timer?.cancel()
+                guard let timeoutMs = deadline.bridgeTimeoutMilliseconds(waitTime: waitTime, now: ICMPProbe.continuousNow),
+                      case .enqueued = events.yield(.started) else { return }
+                let json = IosbridgeTailnetPing(host, timeoutMs)
+                let completedAt = ICMPProbe.continuousNow
+                let result = (try? JSONDecoder().decode(PingResult.self, from: Data(json.utf8)))
+                    ?? PingResult(error: "Tailscale ping failed")
+                events.yield(.completed(result, at: completedAt))
+            }
+        }
+    }
+    #endif
+
+    // Serialize the entire check/rebind/publish sequence across shell workers,
+    // foreground recovery and Rex, including when Go returns a cached port.
+    private static let proxyQueue = DispatchQueue(label: "com.rootshell.tailnet.proxy", qos: .userInitiated)
+
+    private static func checkedProxy() throws -> TailnetProxyListener {
+        // A failed Rex check must also leave the next command due for a retry.
+        TailnetRouting.shared.update { $0.shellProxy.invalidate() }
+        let generation = TailnetRouting.shared.state.shellProxy.generation
+        let listener = try TailnetProxyListener.ensureRunning {
             var error: NSError?
             let json = IosbridgeTailnetProxyStart(&error)
             if let error { throw GoError(message: error.localizedDescription) }
-            return json
+            return try JSONDecoder().decode(TailnetProxyListener.self, from: Data(json.utf8))
+        } stop: {
+            TailnetInAppEngine.debugLog("loopback proxy unreachable, replacing listener")
+            IosbridgeTailnetProxyStop()
         }
-        return try JSONDecoder().decode(ProxyInfo.self, from: Data(json.utf8))
+        // Rex and the shell share one listener, including after a rebind.
+        TailnetRouting.shared.update { $0.shellProxy.publish(listener, generation: generation) }
+        return listener
     }
 
-    static func stopProxy() async {
-        _ = try? await run { IosbridgeTailnetProxyStop() }
+    static func startProxy() async throws -> TailnetProxyListener {
+        try await run(on: proxyQueue) { try checkedProxy() }
+    }
+
+    static func updateShellProxy() async {
+        await withCheckedContinuation { continuation in
+            proxyQueue.async {
+                let proxy = TailnetRouting.shared.state.shellProxy
+                if proxy.enabled && isSupported {
+                    if proxy.needsCheck() { refreshShellProxy() }
+                } else {
+                    IosbridgeTailnetProxyStop()
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    /// Called on the command worker before ios_system reads the environment.
+    /// A fresh shell can be the first user of the listener after suspension.
+    static func prepareShellProxy() {
+        guard TailnetRouting.shared.state.shellProxy.enabled else { return }
+        proxyQueue.sync {
+            guard TailnetRouting.shared.state.shellProxy.needsCheck(), isSupported else { return }
+            refreshShellProxy()
+        }
+    }
+
+    private static let proxyLogger = Logger(subsystem: "com.rootshell", category: "TailnetInApp")
+
+    private static func refreshShellProxy() {
+        do {
+            _ = try checkedProxy()
+        } catch {
+            // Retain the previous proxy on transient failure instead of silently
+            // sending traffic directly. The next command retries the check.
+            proxyLogger.error("Tailscale shell proxy failed: \(error.localizedDescription, privacy: .public)")
+            TailnetInAppEngine.debugLog("shell proxy failed: \(error.localizedDescription)")
+        }
     }
 
     /// The physical interface carrying the network, "" when offline. Cheap.
@@ -171,11 +260,12 @@ nonisolated enum TailnetGo {
     }
 
     /// Replaces the engine's UDP sockets, which iOS may reclaim while the app
-    /// is suspended. Open tailnet connections survive.
-    static func resetSockets() async throws {
+    /// is suspended, and renews what expired in the time away. Open tailnet
+    /// connections survive.
+    static func resetSockets(away: Duration) async throws {
         try await run {
             var error: NSError?
-            try check(IosbridgeTailnetResetSockets(&error), error)
+            try check(IosbridgeTailnetResetSockets(Int64(away.milliseconds), &error), error)
         }
     }
 }

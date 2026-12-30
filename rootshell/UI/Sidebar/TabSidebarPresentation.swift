@@ -3,7 +3,7 @@
 //  rootshell
 //
 //  Presents the vertical tab sidebar:
-//  - iPhone: standard .sheet() (full screen, terminal not visible behind)
+//  - iPhone: bottom-up UIKit overlay, leaving the Duo side rail exposed
 //  - iPad/Catalyst: LEFT-side UIKit overlay, mirroring the connection
 //    sidebar's pattern (ConnectionSidebarModifier). Deliberately NOT a
 //    fullScreenCover: covers share UIKit's one-presentation slot with the
@@ -45,6 +45,8 @@ extension Notification.Name {
 
 struct TabSidebarModifier<SidebarContent: View>: ViewModifier {
     @Binding var showSidebar: Bool
+    /// The Duo side rail carries the sidebar's actions, so it stays live beside the panel.
+    var leavesSideRailLive = false
 
     let themeColors: SheetThemeColors?
     let accentColor: Color?
@@ -70,6 +72,7 @@ struct TabSidebarModifier<SidebarContent: View>: ViewModifier {
             .overlay {
                 TabSidebarUIKitOverlay(
                     showSidebar: $showSidebar,
+                    leavesSideRailLive: leavesSideRailLive,
                     themeColors: themeColors,
                     accentColor: accentColor,
                     colorScheme: colorScheme,
@@ -88,6 +91,7 @@ struct TabSidebarModifier<SidebarContent: View>: ViewModifier {
 
 private struct TabSidebarUIKitOverlay<SidebarContent: View>: UIViewControllerRepresentable {
     @Binding var showSidebar: Bool
+    let leavesSideRailLive: Bool
     let themeColors: SheetThemeColors?
     let accentColor: Color?
     let colorScheme: ColorScheme?
@@ -113,6 +117,7 @@ private struct TabSidebarUIKitOverlay<SidebarContent: View>: UIViewControllerRep
         overlayController.allowPhoneBottom = true
         overlayController.clearsWindowControls = true
         overlayController.resignFirstResponderOnDismiss = true
+        overlayController.unmountsContentWhenHidden = true
         // NOTE: do NOT set escapeDismisses here. The tab sidebar's search field
         // (SidebarSearchField) auto-focuses on open and owns first responder so
         // it can drive Up/Down tab navigation (pressesBegan) and two-stage
@@ -128,6 +133,7 @@ private struct TabSidebarUIKitOverlay<SidebarContent: View>: UIViewControllerRep
         let onClose = makeOnCloseAction()
         let controller = installer.overlayController
         controller.onClose = onClose
+        controller.uncoversFarSafeArea = leavesSideRailLive
 
         controller.update(
             isPresented: showSidebar,
@@ -141,7 +147,7 @@ private struct TabSidebarUIKitOverlay<SidebarContent: View>: UIViewControllerRep
                 colorScheme: colorScheme,
                 onClose: onClose,
                 sidebarContent: sidebarContent
-            ))
+            ).environment(\.duoLayout, context.environment.duoLayout))
         )
         installer.installIfNeeded()
     }
@@ -193,6 +199,8 @@ private final class TabSidebarOverlayInstallerViewController: UIViewController {
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         overlayController.updateWindowControlsClearance()
+        // The panel's width clears this view's safe area too (Duo rail).
+        overlayController.view.setNeedsLayout()
     }
 
     func installIfNeeded() {
@@ -399,6 +407,7 @@ private final class TabSidebarOverlayViewController: SidePanelOverlayViewControl
         } completion: { _ in
             if !self.currentPresented {
                 self.view.isUserInteractionEnabled = false
+                self.clearHostedContentIfUnmounting()
             }
         }
     }
@@ -483,6 +492,7 @@ private final class TabSidebarOverlayViewController: SidePanelOverlayViewControl
 // MARK: - Panel View
 
 private struct TabSidebarPanelView<SidebarContent: View>: View {
+    @Environment(\.duoLayout) private var duoLayout
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     let themeColors: SheetThemeColors?
     let accentColor: Color?
@@ -506,14 +516,14 @@ private struct TabSidebarPanelView<SidebarContent: View>: View {
 
     @Setting(Settings.Window.hideTitleBar) private var hideWindowTitleBar
 
-    /// With the title bar hidden the OS may still report a top safe-area
-    /// inset for chrome that isn't there, leaving a gap above the panel;
-    /// extend to the top edge like the main content does.
-    private var hiddenTitlebarTopEdges: Edge.Set {
+    private var ignoredTopEdges: Edge.Set {
         #if targetEnvironment(macCatalyst)
+        // The OS may still reserve space for a hidden title bar.
         hideWindowTitleBar ? .top : []
         #else
-        []
+        // On the closed Duo the panel ends before the side rail, which
+        // already contains the camera and status items.
+        usesCompactLayout && duoLayout.extendsTerminalToVerticalEdges ? .top : []
         #endif
     }
 
@@ -591,9 +601,9 @@ private struct TabSidebarPanelView<SidebarContent: View>: View {
         }
         .optionalColorSchemeEnvironment(colorScheme)
         .shadow(color: .black.opacity(0.3), radius: 20, x: usesCompactLayout ? 0 : 5, y: usesCompactLayout ? -5 : 0)
-        .tint(accentColor)
+        .themeTint(accentColor)
         .ignoresSafeArea(.keyboard)
-        .ignoresSafeArea(.container, edges: hiddenTitlebarTopEdges)
+        .ignoresSafeArea(.container, edges: ignoredTopEdges)
         .onKeyPress(.escape) {
             onClose()
             return .handled

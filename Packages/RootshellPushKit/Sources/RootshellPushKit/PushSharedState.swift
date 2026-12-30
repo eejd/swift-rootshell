@@ -8,6 +8,26 @@
 //
 
 import Foundation
+import UserNotifications
+
+/// Sound to play when presenting a push notification.
+public enum PushNotificationSound: Codable, Sendable, Equatable {
+    case systemDefault
+    case none
+    /// Filename of a sound bundled in the host app (e.g. `"notif_cascade.wav"`).
+    case named(String)
+
+    public var unNotificationSound: UNNotificationSound? {
+        switch self {
+        case .systemDefault:
+            return .default
+        case .none:
+            return nil
+        case .named(let name):
+            return UNNotificationSound(named: UNNotificationSoundName(name))
+        }
+    }
+}
 
 public struct PushEventRecord: Codable, Sendable, Equatable {
     public var eid: String
@@ -34,12 +54,19 @@ public struct PushAcceptancePolicy: Codable, Sendable, Equatable {
     public var revokedSenderIDs: Set<String>
     /// Whether hook notifications may include the bundled Claude/Codex artwork.
     public var showsAgentLogos: Bool
+    /// Sound to play for accepted push notifications (mirrors the app's Notification Sound preset).
+    public var notificationSound: PushNotificationSound
 
-    public init(enabled: Bool = true, deviceID: String?, revokedSenderIDs: Set<String> = [], showsAgentLogos: Bool = true) {
+    public init(enabled: Bool = true,
+                deviceID: String?,
+                revokedSenderIDs: Set<String> = [],
+                showsAgentLogos: Bool = true,
+                notificationSound: PushNotificationSound = .systemDefault) {
         self.enabled = enabled
         self.deviceID = deviceID
         self.revokedSenderIDs = revokedSenderIDs
         self.showsAgentLogos = showsAgentLogos
+        self.notificationSound = notificationSound
     }
 
     // Older policy files lack the newer keys; missing fields must not turn
@@ -50,6 +77,7 @@ public struct PushAcceptancePolicy: Codable, Sendable, Equatable {
         deviceID = try c.decodeIfPresent(String.self, forKey: .deviceID)
         revokedSenderIDs = try c.decodeIfPresent(Set<String>.self, forKey: .revokedSenderIDs) ?? []
         showsAgentLogos = try c.decodeIfPresent(Bool.self, forKey: .showsAgentLogos) ?? true
+        notificationSound = try c.decodeIfPresent(PushNotificationSound.self, forKey: .notificationSound) ?? .systemDefault
     }
 
     /// The extension cannot drop a notification, only blank it, so this is
@@ -115,8 +143,9 @@ public struct PushSharedState: Sendable {
     /// Undoes a claim whose notification could not be scheduled, so a retry
     /// of the same event is not mistaken for a replay.
     public func release(eid: String) {
-        guard let eventsURL, let claimsURL else { return }
-        try? FileManager.default.removeItem(at: claimsURL.appendingPathComponent(eid))
+        guard let eventsURL, let claimsURL, PushProtocol.isValidEventID(eid) else { return }
+        // Claim markers are files. Never recursively remove a directory.
+        unlink(claimsURL.appendingPathComponent(eid).path)
         let records = load().filter { $0.eid != eid }
         if let data = try? JSONEncoder().encode(records) {
             try? data.write(to: eventsURL, options: .atomic)
@@ -130,7 +159,7 @@ public struct PushSharedState: Sendable {
         let cutoff = Date().addingTimeInterval(-Self.retention)
         for url in entries {
             let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
-            if modified < cutoff { try? FileManager.default.removeItem(at: url) }
+            if modified < cutoff { unlink(url.path) }
         }
     }
 

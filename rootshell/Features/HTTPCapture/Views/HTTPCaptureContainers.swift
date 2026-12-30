@@ -16,6 +16,8 @@ struct HTTPCaptureSidebarView: View {
     @Binding var isDragging: Bool
     let totalWidth: CGFloat
     let theme: ResolvedSheetTheme
+    /// The window's side rail carries the header actions.
+    var actionsInRail = false
     let onClose: () -> Void
     let onSwitchPresentation: (PanelPresentation) -> Void
 
@@ -42,11 +44,14 @@ struct HTTPCaptureSidebarView: View {
                 backgroundColor: roundedPanes ? .clear : background,
                 onCommit: { SettingsStore.shared.set(Settings.HTTPCapture.sidebarWidth, Double($0)) }
             )
-            HTTPCaptureView(model: model, style: .sidebar, onClose: onClose, onSwitchPresentation: onSwitchPresentation)
+            HTTPCaptureView(model: model, style: .sidebar, onClose: onClose, onSwitchPresentation: onSwitchPresentation,
+                            actionsInRail: actionsInRail)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(background)
                 .clipShape(PaneCardStyle.trailingColumnShape(rounded: roundedPanes))
                 .shadow(color: .black.opacity(roundedPanes ? 0 : 0.15), radius: 8, x: -2, y: 0)
+                .paneCardDepth(roundedPanes, shape: PaneCardStyle.trailingColumnShape(rounded: true),
+                               palette: IntegratedTabEdgePalette(cardSurface: background))
         }
         .background((roundedPanes ? .clear : background).ignoresSafeArea(.container, edges: .bottom))
         .fileManagerTheme(theme)
@@ -60,6 +65,13 @@ struct HTTPCaptureHUD: View {
     let theme: ResolvedSheetTheme
     let onClose: () -> Void
     let onSwitchPresentation: (PanelPresentation) -> Void
+    /// Set while Integrated tabs join the terminal card this panel covers.
+    let integratedTabJoin: IntegratedTabJoin?
+    /// The window's side rail carries the header actions.
+    var actionsInRail = false
+
+    @Setting(Settings.Window.roundedPanes) private var roundedPanes
+    @Environment(\.paneCardBackdrop) private var paneCardBackdrop
 
     var body: some View {
         DraggableHUDContainer(
@@ -69,12 +81,15 @@ struct HTTPCaptureHUD: View {
             forwardsHTTPCaptureToggle: true,
             onDismiss: onClose
         ) {
-            HTTPCaptureView(model: model, style: fills ? .full : .overlay, onClose: onClose, onSwitchPresentation: onSwitchPresentation)
+            HTTPCaptureView(model: model, style: fills ? .full : .overlay, onClose: onClose, onSwitchPresentation: onSwitchPresentation,
+                            actionsInRail: actionsInRail)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .panelHUDBackground(fills: fills, theme: theme)
+                .panelHUDBackground(fills: fills, theme: theme, rounded: roundedPanes, cardBackdrop: paneCardBackdrop,
+                                    integratedTabJoin: integratedTabJoin)
                 .fileManagerTheme(theme)
         }
-        .ignoresSafeArea(.container, edges: fills ? .bottom : [])
+        // Rounded cards already end in the home-indicator strip, a gap above the edge.
+        .ignoresSafeArea(.container, edges: fills && !roundedPanes ? .bottom : [])
     }
 }
 

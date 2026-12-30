@@ -9,6 +9,7 @@ import Combine
 import Foundation
 import OSLog
 import UIKit
+import Citadel
 
 /// Mosh terminal session
 ///
@@ -80,7 +81,8 @@ final class MoshSession: TerminalSession {
             hostKeyAlgorithm: bootstrapHostKey,
             cipherAlgorithm: bootstrapCipher,
             macAlgorithm: bootstrapMac,
-            agentForwardingEnabled: false
+            agentForwardingEnabled: false,
+            extraJumpHops: (sshConfig.extraJumpHosts ?? []).map { "\($0.host):\($0.port)" }
         ))
     }
 
@@ -164,6 +166,21 @@ final class MoshSession: TerminalSession {
 
     /// Server spawner
     private var spawner: MoshServerSpawner?
+
+    /// SSH connection kept alive after spawn for out-of-band scans and
+    /// loopback forwards. Mosh itself has no exec or forwarding channel.
+    private var controlConnection: MoshControlConnection?
+
+    /// Mosh forwards through the retained SSH control connection.
+    func adHocForwarding(create: Bool) -> AdHocForwarding? {
+        controlConnection?.forwarding(create: create)
+    }
+
+    /// The SSH client a remote-port probe may use, when the control
+    /// connection is still alive.
+    var controlClient: SSHClient? {
+        controlConnection?.client
+    }
 
     /// Transport layer
     private var transport: MoshTransport?
@@ -570,7 +587,13 @@ final class MoshSession: TerminalSession {
             // 2. Send resize to correct size (another SIGWINCH, shell redraws at correct size)
             //
             // This ensures the shell sends complete screen content, not just diffs.
-            let currentSize = pendingResize ?? pty.windowSize
+            let requestedSize = pendingResize ?? pty.windowSize
+            // Jiggle and wait on the size sendResize actually sends, or an oversized grid
+            // times out both acks and can collapse the jiggle into the final size.
+            let clamped = HostMessage.clampedResize(width: UInt32(requestedSize.cols), height: UInt32(requestedSize.rows))
+            var currentSize = requestedSize
+            currentSize.cols = UInt16(clamped.width)
+            currentSize.rows = UInt16(clamped.height)
             do {
                 // Send resize jiggle to trigger SIGWINCH on the server.
                 // Use requestRepaint: false to avoid premature repaints with garbage state.
@@ -623,7 +646,7 @@ final class MoshSession: TerminalSession {
                     Self.logger.warning("Resume final resize ack timed out (\(currentSize.cols)x\(currentSize.rows))")
                 }
 
-                lastSentResize = currentSize
+                lastSentResize = requestedSize
                 self.pendingResize = nil
                 Self.logger.info("Sent final resize after resume: \(currentSize.cols)x\(currentSize.rows)")
 
@@ -825,6 +848,13 @@ final class MoshSession: TerminalSession {
 
             let spawnResult = try await spawner.spawn(resolvedHost: connectionHost)
             self.currentSpawnResult = spawnResult
+            // Adopt the connection the spawner now keeps alive. It hosts the
+            // remote-port scan and forwards for this mosh session. A re-spawn
+            // uses a new spawner, so the previous connection is closed here.
+            if let previous = self.controlConnection, previous !== spawner.controlConnection {
+                Task { await previous.close() }
+            }
+            self.controlConnection = spawner.controlConnection
 
             // Capture bootstrap SSH algorithms from spawn
             self.bootstrapKeyExchange = spawnResult.sshKeyExchange
@@ -951,8 +981,8 @@ final class MoshSession: TerminalSession {
             Self.logger.error("Mosh session failed: \(error.localizedDescription)")
             onError?(error)
             throw error
-        } catch let error as OpenPubkeyError {
-            // A cancelled/failed inline opkssh sign-in during the mosh-server SSH
+        } catch let error as ManagedCertificateError {
+            // A cancelled/failed inline certificate sign-in during the mosh-server SSH
             // bootstrap. Preserve the typed error (don't flatten it into an opaque
             // sshConnectionFailed) so the retry layer classifies it as permanent.
             state = .failed
@@ -1453,7 +1483,7 @@ final class MoshSession: TerminalSession {
             // Check if cancelled (sleep swallows CancellationError with try?)
             guard !Task.isCancelled else { return }
             guard self.isRunning else { return }
-            guard self.stateSync?.isNetworkBannerVisible() == true else { return }
+            guard self.stateSync?.isContactLost() == true else { return }
 
             // Force reconnect even if transport thinks it's connected.
             transport.requestImmediateReconnect(reason: "foreground_banner", force: true)
@@ -1497,8 +1527,8 @@ final class MoshSession: TerminalSession {
             return false
         }
 
-        if let stateSync = stateSync, !stateSync.isNetworkBannerVisible() {
-            Self.logger.debug("Roam banner not visible - skipping STUN refresh")
+        if let stateSync = stateSync, !stateSync.isContactLost() {
+            Self.logger.debug("Contact not lost - skipping STUN refresh")
             return false
         }
 
@@ -1579,7 +1609,7 @@ final class MoshSession: TerminalSession {
                 }
 
                 if let stateSync = strongSelf.stateSync {
-                    if !stateSync.isNetworkBannerVisible() {
+                    if !stateSync.isContactLost() {
                         continue
                     }
                 } else {
@@ -1774,6 +1804,13 @@ extension MoshSession: MoshStateSync.Delegate {
         stateSync = nil
         transport?.disconnect()
         transport = nil
+        // The retained spawn connection hosts any status-bar forwards; close
+        // it with the session so no loopback listener survives.
+        let control = controlConnection
+        controlConnection = nil
+        if let control {
+            Task { await control.close() }
+        }
         isRunning = false
         if roamBannerState != nil { roamBannerState = nil }  // Clear banner on session end
 
@@ -1809,8 +1846,8 @@ extension MoshSession: MoshStateSync.Delegate {
         // Defense-in-depth: MoshStateSync already gates this call on banner visibility,
         // but we check again here to guard against future refactoring that might
         // call this method from other code paths.
-        guard sync.isNetworkBannerVisible() else {
-            Self.logger.info("Roam banner not visible - skipping hole-punch")
+        guard sync.isContactLost() else {
+            Self.logger.info("Contact not lost - skipping hole-punch")
             return false
         }
 
@@ -2030,7 +2067,7 @@ extension MoshSession: UDPHolePuncher.Delegate {
 
     func holePuncherShouldRefresh(_ puncher: UDPHolePuncher) -> Bool {
         // Only refresh when the roam banner is visible (connection has issues)
-        guard let stateSync = stateSync, stateSync.isNetworkBannerVisible() else {
+        guard let stateSync = stateSync, stateSync.isContactLost() else {
             return false
         }
         return true
@@ -2150,3 +2187,11 @@ extension MoshSession {
 // MARK: - Auth banner card
 
 extension MoshSession: SSHAuthBannerCardProviding {}
+
+// MARK: - AdHocForwardingProviding
+
+extension MoshSession: AdHocForwardingProviding {
+    func tunnelDial() -> SOCKS5ProxyServer.Dial? {
+        controlClient.map { SOCKS5ProxyServer.directTCPIPDial(client: $0) }
+    }
+}

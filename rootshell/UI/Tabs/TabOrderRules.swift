@@ -8,6 +8,11 @@
 //
 
 nonisolated enum TabOrderRules {
+    /// Only the first nine tabs in the active navigation order have a shortcut.
+    static func shortcutIndicator(at index: Int) -> String? {
+        (0..<9).contains(index) ? "⌘\(index + 1)" : nil
+    }
+
     /// Retains live IDs in their remembered order, drops stale/duplicate IDs,
     /// then appends newly-discovered IDs in their current stable order.
     static func applyingPreferredOrder<ID: Hashable>(
@@ -37,6 +42,18 @@ nonisolated enum TabOrderRules {
         let moved = result.remove(at: from)
         result.insert(moved, at: to)
         return result
+    }
+
+    /// Sidebar families appear at their first member even when their raw
+    /// slots are scattered. Move the entire family, preserving sibling order.
+    static func movingFamily<ID, Key: Hashable>(
+        _ source: Key, to target: Key, in order: [ID], family: (ID) -> Key
+    ) -> [ID]? {
+        var seen = Set<Key>()
+        let keys = order.map(family).filter { seen.insert($0).inserted }
+        guard let moved = moving(source, to: target, in: keys) else { return nil }
+        let members = Dictionary(grouping: order, by: family)
+        return moved.flatMap { members[$0] ?? [] }
     }
 
     /// Replaces only the slots occupied by `orderedIDs`, preserving every

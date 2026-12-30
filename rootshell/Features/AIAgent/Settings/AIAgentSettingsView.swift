@@ -54,6 +54,7 @@ struct AIAgentSettingsView: View {
         Section("Providers") {
             NavigationLink {
                 OpenAIProviderDetailView()
+                    .settingsCloseItem()
             } label: {
                 AIProviderRow(
                     name: "OpenAI",
@@ -68,6 +69,7 @@ struct AIAgentSettingsView: View {
 
             NavigationLink {
                 AnthropicProviderDetailView()
+                    .settingsCloseItem()
             } label: {
                 AIProviderRow(
                     name: "Anthropic",
@@ -80,6 +82,7 @@ struct AIAgentSettingsView: View {
 
             NavigationLink {
                 BedrockProviderDetailView()
+                    .settingsCloseItem()
             } label: {
                 AIProviderRow(
                     name: "AWS Bedrock",
@@ -92,6 +95,7 @@ struct AIAgentSettingsView: View {
 
             NavigationLink {
                 GeminiProviderDetailView()
+                    .settingsCloseItem()
             } label: {
                 AIProviderRow(
                     name: "Google",
@@ -104,6 +108,7 @@ struct AIAgentSettingsView: View {
 
             NavigationLink {
                 OpenRouterProviderDetailView()
+                    .settingsCloseItem()
             } label: {
                 AIProviderRow(
                     name: "OpenRouter",
@@ -126,6 +131,7 @@ struct AIAgentSettingsView: View {
                 ForEach(credentialsManager.customProviders) { provider in
                     NavigationLink {
                         CustomProviderDetailView(providerId: provider.id)
+                            .settingsCloseItem()
                     } label: {
                         AIProviderRow(
                             name: provider.name,
@@ -143,7 +149,7 @@ struct AIAgentSettingsView: View {
         } header: {
             Text("Custom Providers")
         } footer: {
-            Text("Connect to OpenAI-compatible endpoints (Ollama, vLLM, LMStudio, etc.)")
+            Text("Connect to OpenAI- or Anthropic-compatible endpoints (Ollama, vLLM, LM Studio, etc.)")
         }
     }
 
@@ -284,7 +290,14 @@ struct AIAgentSettingsView: View {
         } header: {
             Text("File Access")
         } footer: {
-            Text("The agent's file tools can read and edit files only in the terminal's current directory, the folders above and a temporary scratch folder. Your home folder, ~/.ssh, ~/.gnupg, ~/.aws and Keychains are never available. Anything else asks you first, even in YOLO mode.")
+            Text(
+                "The agent's file tools can read and edit files only in the terminal's current directory, "
+                    + "the folders above and a temporary scratch folder. Credential and private-data stores "
+                    + "(~/.ssh, ~/.gnupg, ~/.aws, ~/.docker, ~/.kube, cloud CLI and git credentials, shell history, "
+                    + "Keychains, Mail, Messages, Safari and Cookies) are never available. Your home folder and broad "
+                    + "folders such as ~/Library or ~/.config can't be granted; choose a specific project folder. "
+                    + "Anything else asks you first, even in YOLO mode."
+            )
         }
         .fileImporter(isPresented: $showFolderPicker, allowedContentTypes: [.folder]) { result in
             guard case .success(let url) = result else { return }
@@ -329,7 +342,7 @@ struct AIAgentSettingsView: View {
 
             VStack(alignment: .leading, spacing: 8) {
                 Label("Command Approval", systemImage: "checkmark.shield")
-                Text("All commands require your approval before execution")
+                Text("Commands ask for your approval by default. You can change this from the AI Agent panel.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }

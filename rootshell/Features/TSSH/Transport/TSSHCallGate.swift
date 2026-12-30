@@ -60,7 +60,11 @@
 import Foundation
 import os
 import OSLog
+#if CHINA_BUILD || targetEnvironment(macCatalyst)
 @preconcurrency import TrzszSSH
+#else
+@preconcurrency import TsshKit
+#endif
 
 // MARK: - Sendable handles
 
@@ -85,6 +89,7 @@ enum TSSHCallGateError: LocalizedError {
     case configCreationFailed
     case forwarderCreationFailed(String)
     case connectFailed(String)
+    case tailnetNotReady
 
     var errorDescription: String? {
         switch self {
@@ -100,6 +105,8 @@ enum TSSHCallGateError: LocalizedError {
             return "Failed to create port forwarder: \(msg)"
         case .connectFailed(let msg):
             return "TSSH connect failed: \(msg)"
+        case .tailnetNotReady:
+            return "Tailscale is not ready yet"
         }
     }
 }
@@ -110,6 +117,7 @@ struct TSSHTransportParams: Sendable {
     let host: String
     let port: Int
     let serverVersion: String
+    let protoVersion: Int      // 0 = server predates ProtoVer
     let mode: String           // "KCP" or "QUIC"
     let clientID: Int64
     let serverID: Int64
@@ -235,14 +243,31 @@ actor TSSHCallGate {
         IosbridgeSetDebugLogger(bridge)
     }
 
+    /// Registers (or clears) the global Go-side reconnect pauser. Pass nil to disable.
+    func setReconnectPauser(_ pauser: (any IosbridgeReconnectPauserProtocol)?) {
+        IosbridgeSetReconnectPauser(pauser)
+    }
+
     // MARK: - Transport lifecycle
 
     func connect(_ params: TSSHTransportParams, via proxyRef: TSSHTransportRef? = nil) async throws -> TSSHTransportRef {
         #if !CHINA_BUILD
         // A resumed session skips the resolvers that start in-app Tailscale on
-        // demand; bring it up before Go picks the UDP path.
+        // demand; bring it up before Go picks the UDP path. If a host that
+        // requires the in-app engine (tailnet target or exit-node route) has no
+        // tailnet route — whether Tailscale isn't running or the exit node is
+        // unavailable — fail fast instead of falling back to an OS UDP dial.
         if proxyRef == nil {
-            _ = await TailnetDialer.route(params.host)
+            let tailnetIP = await TailnetDialer.route(params.host)
+            if tailnetIP == nil,
+               await TailnetDialer.blocksDirectFallback(for: params.host) {
+                if !TailnetGo.isRunning {
+                    throw TSSHCallGateError.tailnetNotReady
+                }
+                throw TSSHCallGateError.connectFailed(
+                    "Tailscale has no route to \(params.host) (check exit node or tailnet status)"
+                )
+            }
         }
         #endif
         guard let config = IosbridgeNewTransportConfig() else {
@@ -254,6 +279,7 @@ actor TSSHCallGate {
             : params.host
         config.port = params.port
         config.serverVersion = params.serverVersion
+        config.protoVer = params.protoVersion
         config.mode = params.mode
         config.clientID = params.clientID
         config.serverID = params.serverID
@@ -351,6 +377,25 @@ actor TSSHCallGate {
         guard let transport else { return 0 }
         // getLastActiveTime() is a fast atomic-stamp read on Go side.
         return transport.getLastActiveTime()
+    }
+
+    /// The last activity, and whether Go is reconnecting: it can be long before
+    /// the timestamp is old enough to say so.
+    func health(_ ref: TSSHTransportRef) -> (lastActiveMs: Int64, isLost: Bool) {
+        guard let transport = registry.withLock({ $0.transports[ref] }) else { return (0, false) }
+        return (transport.getLastActiveTime(), transport.isConnectionLost())
+    }
+
+    /// Has every transport check its path now, headless ones and relays
+    /// included. Never waits: a return to the app must not depend on Go.
+    nonisolated func wakeTransports(pathChanged: Bool, onTailnetOnly: Bool = false) {
+        let transports = registry.withLock { Array($0.transports.values) }
+        for transport in transports {
+            nonisolated(unsafe) let t = transport
+            workerQueue.async {
+                if !onTailnetOnly || t.usesTailnet() { t.wake(pathChanged) }
+            }
+        }
     }
 
     /// Snapshot of live transport statistics, or nil when the transport is
@@ -491,6 +536,24 @@ actor TSSHCallGate {
         return try await runOnWorker {
             var channelRef: Int64 = 0
             try t.dialTCP(host, port: port, ret0_: &channelRef)
+            return channelRef
+        }
+    }
+
+    /// Open a stream-local channel to a Unix socket on the remote host.
+    /// The handle is used like a TCP dial's.
+    func dialUnix(
+        on ref: TSSHTransportRef,
+        remotePath: String
+    ) async throws -> Int64 {
+        let transport = registry.withLock { $0.transports[ref] }
+        guard let transport else {
+            throw TSSHCallGateError.unknownTransport
+        }
+        nonisolated(unsafe) let t = transport
+        return try await runOnWorker {
+            var channelRef: Int64 = 0
+            try t.dialUnix(remotePath, ret0_: &channelRef)
             return channelRef
         }
     }
@@ -842,6 +905,17 @@ actor TSSHCallGate {
         try await runOnWorker { try s.write(data) }
     }
 
+    /// Synchronous session write for per-transport serial send queues,
+    /// avoiding actor and continuation hops on every keystroke while keeping
+    /// `Iosbridge*` handles encapsulated inside the gate.
+    nonisolated func writeBlocking(_ sessionRef: TSSHSessionRef, _ data: Data) throws {
+        let session = registry.withLock { $0.sessions[sessionRef] }
+        guard let session else {
+            throw TSSHCallGateError.unknownSession
+        }
+        try session.write(data)
+    }
+
     func resize(_ sessionRef: TSSHSessionRef, rows: Int, cols: Int) async throws {
         let session = registry.withLock { $0.sessions[sessionRef] }
         guard let session else {
@@ -917,6 +991,14 @@ actor TSSHCallGate {
             goConfig.recoverRemoteListener = params.recoverRemoteListener
             try f.startForward(goConfig)
         }
+    }
+
+    /// Stops one forward. Go waits up to 5 s for its connections to drain.
+    func stopForward(on forwarderRef: TSSHForwarderRef, forwardID: String) async {
+        let forwarder = registry.withLock { $0.forwarders[forwarderRef] }
+        guard let forwarder else { return }
+        nonisolated(unsafe) let f = forwarder
+        await runOnWorker { f.stopForward(forwardID) }
     }
 
     func close(_ forwarderRef: TSSHForwarderRef) async {

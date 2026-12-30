@@ -13,7 +13,7 @@ import UIKit
 // MARK: - KeyID
 
 /// Identifies a built-in toolbar key. Raw values are stable — never rename or remove a shipped case.
-enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
+nonisolated enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
     // Modifiers (5)
     case esc
     case ctrl
@@ -74,15 +74,27 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
     case newConnection
     case appSettings
     case toggleMouseCapture
+    case trackpadCursor
     case aiAgent
     case brightnessBoost
+    case pictureInPicture
+    case remoteDisplays
+    case typePassword
     case clipboardManager
     case fileManager
     case httpCapture
     case dictation
+    case choosePaneToZoom
+    case togglePaneZoom
+    case equalizePanes
+    case gitDiff
+    case imageGallery
 
     // Toggles (1)
     case drawerToggle
+
+    /// What the Type Password key sends when held: the password, then Return.
+    static let typePasswordReturnKeyValue = "__typePasswordReturn__"
 
     // MARK: - Display Properties
 
@@ -139,12 +151,21 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
         case .newConnection: return String(localized: "New Connection")
         case .appSettings: return String(localized: "App Settings")
         case .toggleMouseCapture: return String(localized: "Toggle Mouse Capture")
+        case .trackpadCursor: return String(localized: "Trackpad Cursor")
         case .aiAgent: return String(localized: "AI Agent")
         case .brightnessBoost: return String(localized: "Brightness Boost")
+        case .remoteDisplays: return String(localized: "Displays")
+        case .pictureInPicture: return String(localized: "Picture in Picture")
+        case .typePassword: return String(localized: "Type Password")
         case .clipboardManager: return String(localized: "Clipboard Manager")
         case .fileManager: return String(localized: "File Manager")
         case .httpCapture: return String(localized: "HTTP Capture")
         case .dictation: return String(localized: "Dictation")
+        case .choosePaneToZoom: return String(localized: "Choose Pane to Zoom")
+        case .togglePaneZoom: return String(localized: "Toggle Pane Zoom")
+        case .equalizePanes: return String(localized: "Equalize Panes")
+        case .gitDiff: return String(localized: "Git Diff")
+        case .imageGallery: return String(localized: "Images", comment: "Toolbar key: show the pane's image gallery")
         case .drawerToggle: return String(localized: "Drawer Toggle")
         }
     }
@@ -175,12 +196,21 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
         case .newConnection: return "plus"
         case .appSettings: return "slider.horizontal.3"
         case .toggleMouseCapture: return "computermouse"
+        case .trackpadCursor: return "cursorarrow.motionlines"
         case .aiAgent: return "sparkles"
         case .brightnessBoost: return "sun.max"
+        case .remoteDisplays: return "display.2"
+        case .pictureInPicture: return "pip.enter"
+        case .typePassword: return "key.fill"
         case .clipboardManager: return "list.clipboard"
         case .fileManager: return "folder.badge.gearshape"
         case .httpCapture: return "network.badge.shield.half.filled"
         case .dictation: return "mic"
+        case .choosePaneToZoom: return "number.square"
+        case .togglePaneZoom: return "arrow.up.left.and.down.right.magnifyingglass"
+        case .equalizePanes: return "rectangle.split.2x2"
+        case .gitDiff: return GitDiffView.systemImage
+        case .imageGallery: return "photo.on.rectangle"
         case .drawerToggle: return "ellipsis"
         default: return nil
         }
@@ -240,12 +270,21 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
         case .newConnection: return "__newConnection__"
         case .appSettings: return "__appSettings__"
         case .toggleMouseCapture: return "__toggleMouseCapture__"
+        case .trackpadCursor: return "__trackpadCursor__"
         case .aiAgent: return "__aiAgent__"
         case .brightnessBoost: return "__brightnessBoost__"
+        case .remoteDisplays: return "__remoteDisplays__"
+        case .pictureInPicture: return "__pictureInPicture__"
+        case .typePassword: return "__typePassword__"
         case .clipboardManager: return "__clipboardManager__"
         case .fileManager: return "__fileManager__"
         case .httpCapture: return "__httpCapture__"
         case .dictation: return "__dictation__"
+        case .choosePaneToZoom: return "__choosePaneToZoom__"
+        case .togglePaneZoom: return "__togglePaneZoom__"
+        case .equalizePanes: return "__equalizePanes__"
+        case .gitDiff: return "__gitDiff__"
+        case .imageGallery: return "__imageGallery__"
         case .drawerToggle: return "__extraDrawer__"
         }
     }
@@ -290,9 +329,24 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
     }
 
     /// False for keys whose feature this build or device lacks; they stay in the layout but don't render.
-    var isAvailable: Bool {
+    func isAvailable(in context: ToolbarContext) -> Bool {
         switch self {
+        case .remoteDisplays:
+            #if os(iOS)
+            return context == .screenSharing
+            #else
+            return false
+            #endif
+        case .imageGallery: return context == .terminal
+        case .pictureInPicture: return context == .screenSharing && VNCPictureInPicture.isSupported
         case .dictation: return DictationSupport.isEnabled
+        case .trackpadCursor:
+            // A Mac always has a real pointer.
+            #if targetEnvironment(macCatalyst)
+            return false
+            #else
+            return true
+            #endif
         case .httpCapture:
             #if !CHINA_BUILD && (!targetEnvironment(macCatalyst) || STANDALONE)
             return true
@@ -319,7 +373,8 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
         case .arrowDrawerToggle, .arrowUp, .arrowDown, .arrowLeft, .arrowRight: return .navigation
         case .dismiss, .tabSwitcher, .compose, .writingAssistance, .toolbarSettings, .paste, .voiceAgent,
              .toggleFullScreen, .toggleTabBar, .newConnection, .appSettings,
-             .toggleMouseCapture, .aiAgent, .brightnessBoost, .clipboardManager, .fileManager, .httpCapture, .dictation: return .action
+             .toggleMouseCapture, .trackpadCursor, .aiAgent, .brightnessBoost, .typePassword, .clipboardManager, .fileManager, .httpCapture, .dictation,
+             .pictureInPicture, .remoteDisplays, .choosePaneToZoom, .togglePaneZoom, .equalizePanes, .gitDiff, .imageGallery: return .action
         case .drawerToggle: return .toggle
         default: return .symbol
         }
@@ -333,7 +388,7 @@ enum KeyID: String, Codable, CaseIterable, Hashable, Sendable {
 // MARK: - KeySlot
 
 /// A slot in the toolbar layout — either a built-in key or a reference to a custom key.
-enum KeySlot: Codable, Hashable, Sendable {
+nonisolated enum KeySlot: Codable, Hashable, Sendable {
     case builtIn(KeyID)
     case custom(UUID)
 
@@ -347,6 +402,15 @@ enum KeySlot: Codable, Hashable, Sendable {
         return nil
     }
 
+    var glyphKind: ToolbarGlyphKind {
+        guard let keyID else { return .custom }
+        switch keyID.category {
+        case .modifier: return .modifier
+        case .special, .navigation: return .navigation
+        case .symbol: return .symbol
+        case .action, .toggle: return .action
+        }
+    }
 }
 
 // MARK: - DrawerToggleMode
@@ -366,6 +430,221 @@ enum DrawerToggleMode: String, Codable, CaseIterable, Sendable {
     }
 }
 
+// MARK: - ToolbarContext
+
+/// The kind of session a toolbar layout serves. Raw values are persisted.
+nonisolated enum ToolbarContext: String, CaseIterable, Hashable, Sendable {
+    case terminal
+    case screenSharing
+    case kvm
+
+    var displayName: String {
+        switch self {
+        case .terminal: return String(localized: "Terminal")
+        case .screenSharing: return String(localized: "Screen Sharing")
+        case .kvm: return String(localized: "KVM")
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .terminal: return "apple.terminal"
+        case .screenSharing: return "display.2"
+        case .kvm: return "cable.connector"
+        }
+    }
+
+    /// Screen Sharing and KVM draw their toolbar inside the remote screen's glass bar.
+    var usesGlassBar: Bool { self != .terminal }
+}
+
+// MARK: - KeyboardToolbarStyle
+
+/// How the system keyboard's toolbar is drawn. All sit on the keyboard's own
+/// backdrop; glass adds a capsule around the keys, and the glass bar a clear one
+/// the terminal's scrollback slides under. Raw values are persisted.
+nonisolated enum KeyboardToolbarStyle: String, CaseIterable, Sendable {
+    case flat
+    case glass
+    case glassBar = "glass-bar"
+
+    var displayName: String {
+        switch self {
+        case .flat: return String(localized: "Flat")
+        case .glass: return String(localized: "Glass")
+        case .glassBar: return String(localized: "Glass Bar")
+        }
+    }
+
+    /// Glass Bar on iOS 26, where it draws real glass. Before 26 it falls back to a
+    /// blur, and Catalyst and visionOS resolve it to glass, so those stay flat.
+    static var defaultStyle: KeyboardToolbarStyle {
+        #if os(visionOS) || targetEnvironment(macCatalyst)
+        return .flat
+        #else
+        if #available(iOS 26.0, *) { return .glassBar }
+        return .flat
+        #endif
+    }
+
+    /// The glass bar needs the iPhone and iPad keyboard; elsewhere it reads as glass.
+    static var selectableCases: [KeyboardToolbarStyle] {
+        #if os(visionOS) || targetEnvironment(macCatalyst)
+        return [.flat, .glass]
+        #else
+        return allCases
+        #endif
+    }
+
+    var resolved: KeyboardToolbarStyle {
+        #if os(visionOS) || targetEnvironment(macCatalyst)
+        return self == .glassBar ? .glass : self
+        #else
+        return self
+        #endif
+    }
+}
+
+// MARK: - Glyph Colors
+
+/// How toolbar keys color their symbols and labels, on every surface a
+/// toolbar is drawn. Raw values are persisted.
+enum KeyboardToolbarGlyphColoring: String, CaseIterable, Sendable {
+    /// Each surface's own ink with accents for select built-in keys.
+    case standard
+    case single
+    case byKind
+
+    var displayName: String {
+        switch self {
+        case .standard: return String(localized: "Standard")
+        case .single: return String(localized: "One Color")
+        case .byKind: return String(localized: "By Key Type")
+        }
+    }
+}
+
+/// The kinds of key that By Key Type colors apart.
+nonisolated enum ToolbarGlyphKind: CaseIterable, Hashable, Sendable {
+    case modifier
+    case navigation
+    case symbol
+    case action
+    case custom
+
+    var displayName: String {
+        switch self {
+        case .modifier: return String(localized: "Modifiers")
+        case .navigation: return String(localized: "Tab and Arrows")
+        case .symbol: return String(localized: "Symbols")
+        case .action: return String(localized: "Actions")
+        case .custom: return String(localized: "Custom Keys")
+        }
+    }
+
+    var colorKey: SettingKey<String> {
+        switch self {
+        case .modifier: Settings.KeyboardToolbar.glyphColorModifiers
+        case .navigation: Settings.KeyboardToolbar.glyphColorNavigation
+        case .symbol: Settings.KeyboardToolbar.glyphColorSymbols
+        case .action: Settings.KeyboardToolbar.glyphColorActions
+        case .custom: Settings.KeyboardToolbar.glyphColorCustomKeys
+        }
+    }
+}
+
+// MARK: - KeyboardToolbarSize
+
+/// How large a toolbar's keys are, chosen per kind of display. Raw values are persisted.
+enum KeyboardToolbarSize: String, CaseIterable, Sendable {
+    /// The system keyboard's toolbar at its usual size; the terminal
+    /// keyboard's toolbar row sized with the keyboard.
+    case automatic
+    case small
+    case medium
+    case large
+    case extraLarge
+
+    var displayName: String {
+        switch self {
+        case .automatic: return String(localized: "Automatic")
+        case .small: return String(localized: "Small")
+        case .medium: return String(localized: "Medium")
+        case .large: return String(localized: "Large")
+        case .extraLarge: return String(localized: "Extra Large")
+        }
+    }
+
+    /// Applied to the system keyboard toolbar's usual key sizes.
+    var scale: CGFloat {
+        switch self {
+        case .automatic, .medium: return 1
+        case .small: return 0.86
+        case .large: return 1.16
+        case .extraLarge: return 1.34
+        }
+    }
+
+    /// The terminal keyboard's toolbar and drawer row heights; nil sizes them with the keyboard.
+    var terminalKeyboardRows: (toolbar: CGFloat, drawer: CGFloat)? {
+        switch self {
+        case .automatic: return nil
+        case .small: return (38, 36)
+        case .medium: return (42, 40)
+        case .large: return (48, 44)
+        case .extraLarge: return (56, 52)
+        }
+    }
+
+    /// The setting for the display the app is on: a Duo's two displays each
+    /// have their own, as do iPhone and iPad.
+    static var currentKey: SettingKey<KeyboardToolbarSize> {
+        if DuoHingeEvents.hasHinge {
+            return DuoHingeEvents.isFrontDisplay ? Settings.KeyboardToolbar.sizeDuoFront : Settings.KeyboardToolbar.sizeDuoInner
+        }
+        return UIDevice.current.userInterfaceIdiom == .pad ? Settings.KeyboardToolbar.sizePad : Settings.KeyboardToolbar.sizePhone
+    }
+
+    /// visionOS draws the toolbar as a fixed-size ornament, so it has no size to choose.
+    static var current: KeyboardToolbarSize {
+        #if os(visionOS)
+        .automatic
+        #else
+        SettingsStore.shared.value(currentKey)
+        #endif
+    }
+
+    /// The narrowest a main-row key may get on the display the app is on, in
+    /// points. Keys fill the row and narrow as more are added, so a wider
+    /// floor scrolls or overflows the row sooner. Set per display like the size.
+    static var currentMinimumKeyWidthKey: SettingKey<Double> {
+        if DuoHingeEvents.hasHinge {
+            return DuoHingeEvents.isFrontDisplay
+                ? Settings.KeyboardToolbar.minKeyWidthDuoFront : Settings.KeyboardToolbar.minKeyWidthDuoInner
+        }
+        return UIDevice.current.userInterfaceIdiom == .pad
+            ? Settings.KeyboardToolbar.minKeyWidthPad : Settings.KeyboardToolbar.minKeyWidthPhone
+    }
+
+    /// 0 leaves the width to the toolbar.
+    static var currentMinimumKeyWidth: Double {
+        #if os(visionOS)
+        0
+        #else
+        normalizedMinimumKeyWidth(SettingsStore.shared.value(currentMinimumKeyWidthKey))
+        #endif
+    }
+
+    /// What the minimum key width can be set to; its low end means automatic.
+    static let minimumKeyWidthRange: ClosedRange<Double> = 40...140
+
+    /// Clamps into the range, or 0 for automatic. Stored values predating the
+    /// key's range may be huge or non-finite and would trap `Int(_:)`.
+    static func normalizedMinimumKeyWidth(_ width: Double) -> Double {
+        width > minimumKeyWidthRange.lowerBound ? min(width, minimumKeyWidthRange.upperBound) : 0
+    }
+}
+
 // MARK: - ToolbarLayoutConfig
 
 /// Persisted toolbar layout configuration.
@@ -375,10 +654,38 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
     /// One or more drawer rows. Invariant: never empty — always at least one row (possibly `[]`).
     var drawerRows: [[KeySlot]]
     var hiddenKeys: Set<KeyID>
+    /// Optional groups at the ends of the main row, which keep their place when
+    /// the row overflows. nil while a group is off.
+    var pinnedLeading: [KeySlot]? = nil
+    var pinnedTrailing: [KeySlot]? = nil
+    /// Drawer keys take the main row's key width, so every row shares its
+    /// columns. The terminal keyboard's own toolbar always does.
+    var drawerMatchesMainRow = false
+    /// A main row too long for its width scrolls between the pinned sections
+    /// rather than spilling into the drawer.
+    var mainRowScrolls = false
+    /// Lets a drag cross neighboring modifiers in the scrolling keys, as it
+    /// does on a fixed row. Off, every drag there scrolls.
+    var scrollingModifierSwipes = false
+
+    /// Every placed slot, in display order.
+    var placedSlots: [KeySlot] {
+        (pinnedLeading ?? []) + mainRow + (pinnedTrailing ?? []) + drawerRows.flatMap { $0 }
+    }
+
+    /// Takes a slot out of whichever row holds it.
+    mutating func remove(_ slot: KeySlot) {
+        pinnedLeading?.removeAll { $0 == slot }
+        mainRow.removeAll { $0 == slot }
+        pinnedTrailing?.removeAll { $0 == slot }
+        for index in drawerRows.indices {
+            drawerRows[index].removeAll { $0 == slot }
+        }
+    }
 
     // MARK: - Defaults
 
-    static let currentVersion = 17
+    static let currentVersion = 25
 
     static func defaultConfig(for idiom: UIUserInterfaceIdiom) -> ToolbarLayoutConfig {
         switch idiom {
@@ -396,7 +703,7 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
             .builtIn(.tabSwitcher),
             .builtIn(.esc),
             .builtIn(.ctrl),
-            .builtIn(.writingAssistance),
+            .builtIn(.gitDiff),
             .builtIn(.shift),
             .builtIn(.tab),
             .builtIn(.arrowDrawerToggle),
@@ -440,34 +747,41 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
             .builtIn(.dictation),
             .builtIn(.toggleFullScreen),
             .builtIn(.toggleTabBar),
+            .builtIn(.choosePaneToZoom),
+            .builtIn(.togglePaneZoom),
+            .builtIn(.equalizePanes),
             .builtIn(.newConnection),
             .builtIn(.toggleMouseCapture),
+            .builtIn(.trackpadCursor),
             .builtIn(.aiAgent),
             .builtIn(.brightnessBoost),
             .builtIn(.clipboardManager),
             .builtIn(.fileManager),
+            .builtIn(.imageGallery),
+            .builtIn(.writingAssistance),
             .builtIn(.httpCapture),
             .builtIn(.appSettings),
         ]],
-        hiddenKeys: []
+        hiddenKeys: [.typePassword]
     )
+
+    // Through v22 these keys followed Toolbar Settings on the iPad main row.
+    private static let iPadMainRowExtras: [KeySlot] = [
+        .builtIn(.alt),
+        .builtIn(.cmd),
+        .builtIn(.backtick),
+        .builtIn(.dash),
+        .builtIn(.slash),
+        .builtIn(.singleQuote),
+        .builtIn(.semicolon),
+        .builtIn(.leftBracket),
+        .builtIn(.rightBracket),
+    ]
 
     static let iPadDefault = ToolbarLayoutConfig(
         version: currentVersion,
-        // Keep the initial keys in the same order on both devices, including
-        // narrow iPad windows where the remaining keys overflow into the drawer.
-        mainRow: iPhoneDefault.mainRow + [
-            .builtIn(.alt),
-            .builtIn(.cmd),
-            .builtIn(.backtick),
-            .builtIn(.dash),
-            .builtIn(.slash),
-            .builtIn(.singleQuote),
-            .builtIn(.semicolon),
-            .builtIn(.leftBracket),
-            .builtIn(.rightBracket),
-        ],
-        drawerRows: [[
+        mainRow: iPhoneDefault.mainRow,
+        drawerRows: [iPadMainRowExtras + [
             .builtIn(.tilde),
             .builtIn(.caret),
             .builtIn(.underscore),
@@ -495,16 +809,22 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
             .builtIn(.dictation),
             .builtIn(.toggleFullScreen),
             .builtIn(.toggleTabBar),
+            .builtIn(.choosePaneToZoom),
+            .builtIn(.togglePaneZoom),
+            .builtIn(.equalizePanes),
             .builtIn(.newConnection),
             .builtIn(.toggleMouseCapture),
+            .builtIn(.trackpadCursor),
             .builtIn(.aiAgent),
             .builtIn(.brightnessBoost),
             .builtIn(.clipboardManager),
             .builtIn(.fileManager),
+            .builtIn(.imageGallery),
+            .builtIn(.writingAssistance),
             .builtIn(.httpCapture),
             .builtIn(.appSettings),
         ]],
-        hiddenKeys: []
+        hiddenKeys: [.typePassword]
     )
 
     // MARK: - Migration
@@ -523,7 +843,26 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
         // placement. Compare the complete layout so custom placements stay intact.
         var previousDefaults = defaults
         previousDefaults.version = saved.version
-        if idiom == .pad {
+        for row in previousDefaults.drawerRows.indices {
+            previousDefaults.drawerRows[row].removeAll {
+                $0 == .builtIn(.equalizePanes) || (saved.version <= 23 && $0 == .builtIn(.imageGallery))
+            }
+        }
+        if idiom == .pad && saved.version <= 22 {
+            previousDefaults.mainRow += iPadMainRowExtras
+            previousDefaults.drawerRows[0].removeFirst(iPadMainRowExtras.count)
+        }
+        if saved.version <= 21 {
+            // Through v21, Writing Assistance occupied Git Diff's main-row slot.
+            previousDefaults.mainRow = previousDefaults.mainRow.map {
+                $0 == .builtIn(.gitDiff) ? .builtIn(.writingAssistance) : $0
+            }
+            previousDefaults.drawerRows = previousDefaults.drawerRows.map { row in
+                row.map { $0 == .builtIn(.writingAssistance) ? .builtIn(.gitDiff) : $0 }
+            }
+        }
+        if saved.version < 18 { previousDefaults.hiddenKeys.remove(.typePassword) }
+        if idiom == .pad && saved.version <= 13 {
             // Reconstruct the iPad order shipped through v13 before comparing
             // saved defaults. Do not reorder user-customized layouts.
             previousDefaults.mainRow.removeAll { $0 == .builtIn(.alt) || $0 == .builtIn(.cmd) }
@@ -543,7 +882,7 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
                 previousDefaults.mainRow.insert(.builtIn(.writingAssistance), at: composeIndex + 1)
             }
         }
-        if (11...13).contains(saved.version), saved == previousDefaults {
+        if saved.version >= 11, saved == previousDefaults {
             return defaults
         }
 
@@ -563,10 +902,11 @@ struct ToolbarLayoutConfig: Equatable, Sendable {
             }
         }
 
+        // v17 → v18: Type Password is opt-in and starts hidden.
+        if saved.version < 18 { migrated.hiddenKeys.insert(.typePassword) }
+
         // Collect all KeyIDs currently in the saved config
-        let savedKeyIDs = Set(
-            (migrated.mainRow + migrated.drawerRows.flatMap { $0 }).compactMap(\.keyID)
-        )
+        let savedKeyIDs = Set(migrated.placedSlots.compactMap(\.keyID))
 
         // Find new keys in defaults that aren't in saved and aren't hidden
         let defaultMainKeyIDs = defaults.mainRow.compactMap(\.keyID)
@@ -615,12 +955,30 @@ extension ToolbarLayoutConfig: Codable {
         case drawerRows
         case drawerRow  // legacy (v ≤ 10)
         case hiddenKeys
+        case pinnedLeading
+        case pinnedTrailing
+        case drawerMatchesMainRow
+        case mainRowScrolls
+        case scrollingModifierSwipes
     }
 
+    // `mainRow` is stored with the pinned groups folded in, so a build that
+    // predates them shows the same row. Its edits win: a pinned key it moved
+    // or hid is no longer pinned here.
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         version = try container.decode(Int.self, forKey: .version)
-        mainRow = try container.decode([KeySlot].self, forKey: .mainRow)
+        let storedMainRow = try container.decode([KeySlot].self, forKey: .mainRow)
+        let leading = try container.decodeIfPresent([KeySlot].self, forKey: .pinnedLeading)?
+            .filter { storedMainRow.contains($0) }
+        let trailing = try container.decodeIfPresent([KeySlot].self, forKey: .pinnedTrailing)?
+            .filter { storedMainRow.contains($0) && leading?.contains($0) != true }
+        pinnedLeading = leading
+        pinnedTrailing = trailing
+        mainRow = storedMainRow.filter { leading?.contains($0) != true && trailing?.contains($0) != true }
+        drawerMatchesMainRow = try container.decodeIfPresent(Bool.self, forKey: .drawerMatchesMainRow) ?? false
+        mainRowScrolls = try container.decodeIfPresent(Bool.self, forKey: .mainRowScrolls) ?? false
+        scrollingModifierSwipes = try container.decodeIfPresent(Bool.self, forKey: .scrollingModifierSwipes) ?? false
         hiddenKeys = try container.decode(Set<KeyID>.self, forKey: .hiddenKeys)
         if let rows = try container.decodeIfPresent([[KeySlot]].self, forKey: .drawerRows) {
             drawerRows = rows.isEmpty ? [[]] : rows
@@ -632,11 +990,32 @@ extension ToolbarLayoutConfig: Codable {
     func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(version, forKey: .version)
-        try container.encode(mainRow, forKey: .mainRow)
+        try container.encode((pinnedLeading ?? []) + mainRow + (pinnedTrailing ?? []), forKey: .mainRow)
         try container.encode(drawerRows, forKey: .drawerRows)
         try container.encode(drawerRows[0], forKey: .drawerRow)
         try container.encode(hiddenKeys, forKey: .hiddenKeys)
+        try container.encodeIfPresent(pinnedLeading, forKey: .pinnedLeading)
+        try container.encodeIfPresent(pinnedTrailing, forKey: .pinnedTrailing)
+        if drawerMatchesMainRow { try container.encode(true, forKey: .drawerMatchesMainRow) }
+        if mainRowScrolls { try container.encode(true, forKey: .mainRowScrolls) }
+        if scrollingModifierSwipes { try container.encode(true, forKey: .scrollingModifierSwipes) }
     }
+}
+
+// MARK: - SavedToolbarLayout
+
+/// A named copy of one toolbar's layout, to return to after experimenting.
+struct SavedToolbarLayout: Identifiable, Codable, Equatable, Sendable {
+    var id = UUID()
+    var name: String
+    /// Raw `ToolbarContext` it was saved from; a newer build's reads as the terminal.
+    var sourceName: String
+    var date: Date
+    var layout: ToolbarLayoutConfig
+    /// The custom keys the layout places, so restoring brings back any deleted since.
+    var customKeys: [CustomKey]
+
+    var source: ToolbarContext { ToolbarContext(rawValue: sourceName) ?? .terminal }
 }
 
 // MARK: - CustomKey
@@ -647,12 +1026,39 @@ struct CustomKey: Identifiable, Codable, Hashable, Sendable {
     var label: String
     var iconName: String?
     var sequence: [SequenceStep]
+    /// Hex RGB. Wins over the toolbar's key colors.
+    var colorHex: String?
+    /// While the keyboard is hidden, sends the sequence, then shows the
+    /// keyboard until one more input is sent.
+    var showsKeyboardOnce: Bool
 
-    init(id: UUID = UUID(), label: String, iconName: String? = nil, sequence: [SequenceStep] = []) {
+    init(id: UUID = UUID(), label: String, iconName: String? = nil, sequence: [SequenceStep] = [],
+         colorHex: String? = nil, showsKeyboardOnce: Bool = false) {
         self.id = id
         self.label = label
         self.iconName = iconName
         self.sequence = sequence
+        self.colorHex = colorHex
+        self.showsKeyboardOnce = showsKeyboardOnce
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, label, iconName, sequence, colorHex, showsKeyboardOnce
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        label = try container.decode(String.self, forKey: .label)
+        iconName = try container.decodeIfPresent(String.self, forKey: .iconName)
+        sequence = try container.decode([SequenceStep].self, forKey: .sequence)
+        colorHex = try container.decodeIfPresent(String.self, forKey: .colorHex)
+        showsKeyboardOnce = try container.decodeIfPresent(Bool.self, forKey: .showsKeyboardOnce) ?? false
+    }
+
+    /// The icon, unless this OS lacks the symbol: a key synced from a newer one shows its label.
+    var availableIconName: String? {
+        iconName.flatMap { UIImage(systemName: $0) == nil ? nil : $0 }
     }
 
     /// Concatenate all steps into a single Data payload for writing to the terminal.
@@ -666,7 +1072,18 @@ struct CustomKey: Identifiable, Codable, Hashable, Sendable {
 
     /// Human-readable summary of the sequence (e.g. "Ctrl+B -> Return")
     var sequenceSummary: String {
-        sequence.map(\.displayText).joined(separator: " \u{2192} ")
+        Self.summary(of: sequence, showsKeyboardOnce: showsKeyboardOnce)
+    }
+
+    static func summary(of steps: [SequenceStep], showsKeyboardOnce: Bool) -> String {
+        var parts = steps.map(\.displayText)
+        #if !os(visionOS) && !targetEnvironment(macCatalyst)
+        if showsKeyboardOnce {
+            parts.append(String(localized: "Show Keyboard",
+                                comment: "Custom key summary step: the keyboard opens for one key"))
+        }
+        #endif
+        return parts.joined(separator: " \u{2192} ")
     }
 }
 
@@ -719,6 +1136,14 @@ enum SequenceStep: Codable, Hashable, Sendable {
             case .digit(let c): return String(c)
             case .symbol(let c): return String(c)
             case .special(let key): return key.displayName
+            }
+        }
+
+        /// The key as the toolbar's own keys name it.
+        var input: String {
+            switch self {
+            case .letter(let c), .digit(let c), .symbol(let c): return String(c)
+            case .special(let key): return String(decoding: key.baseData, as: UTF8.self)
             }
         }
 
@@ -909,6 +1334,14 @@ extension CustomKey {
             }
         }
     }
+
+    /// Base sequence of a lone special key with no baked-in modifiers, so
+    /// toolbar modifiers can be applied to it (e.g. Ctrl+Page Up).
+    var plainSpecialKeyInput: String? {
+        guard sequence.count == 1, case .keyCombo(let combo) = sequence[0],
+              combo.modifiers.isEmpty, case .special(let key) = combo.key else { return nil }
+        return String(decoding: key.baseData, as: UTF8.self)
+    }
 }
 
 extension SequenceStep.KeyCombo {
@@ -942,7 +1375,17 @@ extension SequenceStep.KeyCombo {
 
     private func letterData(_ char: Character, ctrl: Bool, alt: Bool, shift: Bool) -> Data {
         let lower = char.lowercased().first ?? char
-        var byte = lower.asciiValue ?? 0
+        // Host-parsed or synced keys can carry non-ASCII letters (C-é): no legacy byte, so
+        // Ctrl goes out as CSI u like characterData, otherwise as UTF-8. NFC so decomposed é
+        // matches precomposed é; a letter with no single code point drops Ctrl.
+        guard var byte = lower.asciiValue, (0x61...0x7A).contains(byte) else {
+            let text = (shift ? char.uppercased() : String(char)).precomposedStringWithCanonicalMapping
+            if ctrl, text.unicodeScalars.count == 1, let scalar = text.unicodeScalars.first {
+                let modParam = 1 + (alt ? 2 : 0) + 4
+                return Data("\u{1B}[\(scalar.value);\(modParam)u".utf8)
+            }
+            return (alt ? Data([0x1B]) : Data()) + Data(text.utf8)
+        }
 
         if ctrl {
             // Ctrl+letter = letter - 0x60 (e.g. Ctrl+A = 0x01)
@@ -968,11 +1411,18 @@ extension SequenceStep.KeyCombo {
         var result = byte
 
         if ctrl {
-            // Ctrl+symbol: for some symbols this maps to control codes
-            // e.g. Ctrl+[ = ESC (0x1B), Ctrl+\\ = 0x1C, Ctrl+] = 0x1D
-            if byte >= 0x40 && byte <= 0x7F {
-                result = byte & 0x1F
+            // Like Ghostty's legacy encoder: Shift is consumed into the US-shifted character
+            // (Ctrl+Shift+- = Ctrl+_ = 0x1F); no control byte means CSI u
+            // (Ctrl+Shift+[ = Ctrl+{ = ESC[123;5u).
+            let effective = shift ? Self.usShiftedCharacters[char] ?? char : char
+            // Fixterms exception: shifted @ is CSI u, not NUL.
+            guard !(shift && effective == "@"), let control = Self.legacyControlByte(effective) else {
+                let modParam = 1 + (alt ? 2 : 0) + 4
+                return Data("\u{1B}[\(effective.asciiValue ?? byte);\(modParam)u".utf8)
             }
+            result = control
+        } else if shift, let shifted = Self.usShiftedCharacters[char] {
+            result = shifted.asciiValue ?? byte
         }
 
         if alt {
@@ -981,6 +1431,28 @@ extension SequenceStep.KeyCombo {
 
         return Data([result])
     }
+
+    /// Ctrl byte for a non-letter, matching Ghostty's `ctrlSeq` table plus Ctrl+[ = ESC.
+    private static func legacyControlByte(_ char: Character) -> UInt8? {
+        switch char {
+        case "0", "1", "9": return char.asciiValue
+        case "2", "@": return 0x00
+        case "3", "[": return 0x1B
+        case "4", "\\": return 0x1C
+        case "5", "]": return 0x1D
+        case "6", "^", "~": return 0x1E
+        case "7", "/", "_": return 0x1F
+        case "8", "?": return 0x7F
+        default: return nil
+        }
+    }
+
+    /// US-layout Shift mapping for digits and unshifted punctuation.
+    private static let usShiftedCharacters: [Character: Character] = [
+        "`": "~", "1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^",
+        "7": "&", "8": "*", "9": "(", "0": ")", "-": "_", "=": "+",
+        "[": "{", "]": "}", "\\": "|", ";": ":", "'": "\"", ",": "<", ".": ">", "/": "?",
+    ]
 
     private func specialKeyData(_ key: SequenceStep.SpecialKey, ctrl: Bool, alt: Bool, shift: Bool) -> Data {
         let hasModifiers = ctrl || alt || shift

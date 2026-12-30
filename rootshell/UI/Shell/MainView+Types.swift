@@ -29,15 +29,6 @@ extension MainView {
         case trzsz
     }
 
-    // MARK: - Validation Data
-
-    /// Data for SSH host key validation alerts
-    struct ValidationData {
-        let alertTitle: String
-        let message: String // Pre-formatted message to avoid Text concatenation
-        let isKeyChanged: Bool
-    }
-
     struct AppTabSwipeState: Equatable {
         let sourceTabID: UUID
         let targetTabID: UUID
@@ -50,16 +41,21 @@ extension MainView {
         let reservedBottomToolbarHeight: CGFloat
         var translationX: CGFloat
         var width: CGFloat
-        var isSettling: Bool = false
+        var phase: TabSwipePhase = .tracking
+        var isSettling: Bool { phase != .tracking }
+        /// A committed swipe whose selection handoff waits for its slide to land.
+        var awaitsLandingHandoff: Bool = false
         /// `CACurrentMediaTime()` of the last began/changed/ended event that
         /// touched this state. Staleness signal for the wedge heals: a state
         /// that stops receiving events without ever settling is an abandoned
         /// swipe (its Ended notification was lost) and must be force-cleared,
         /// or every tab except its source renders at opacity 0 forever.
         var lastEventAt: TimeInterval = 0
+        /// Space between the sliding tabs: the Rounded Panes card gap, else 0.
+        var gap: CGFloat = 0
 
         var clampedTranslationX: CGFloat {
-            let limit = max(width, 1)
+            let limit = max(width, 1) + gap
             switch direction {
             case .left:
                 return min(0, max(-limit, translationX))
@@ -68,8 +64,12 @@ extension MainView {
             }
         }
 
-        var targetEntryOffset: CGFloat {
-            direction == .left ? width : -width
+        func offsetX(for tabID: UUID, width: CGFloat) -> CGFloat? {
+            let offsets = phase.offsets(translation: translationX, left: direction == .left,
+                                        containerWidth: width, gap: gap)
+            if tabID == sourceTabID { return offsets.source }
+            if tabID == targetTabID { return offsets.target }
+            return nil
         }
 
         /// Returns the shared toolbar reservation for either tab participating
@@ -132,6 +132,7 @@ extension MainView {
                let draggedTab = tabsModel.tabs.first(where: { $0.id == draggingID }) {
                 TmuxController.syncWindowOrderAfterUserMove(of: draggedTab, in: tabsModel.tabs)
                 HerdrController.syncTabOrderAfterUserMove(of: draggedTab, in: tabsModel)
+                RexController.controller(forTab: draggedTab)?.syncWindowOrderAfterUserMove(of: draggedTab)
             }
             tabsModel.draggingTabID = nil
             TabTransferCoordinator.shared.clearDrag()

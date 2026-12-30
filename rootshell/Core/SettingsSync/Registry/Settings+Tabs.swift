@@ -7,13 +7,7 @@
 
 import Foundation
 
-enum TabHoverPreviewActivation: String, CaseIterable, Sendable {
-    case always
-    case shift
-    case command
-    case option
-    case control
-
+extension TabHoverPreviewActivation {
     var displayName: String {
         switch self {
         case .always: return String(localized: "Always", comment: "Tab hover preview activation")
@@ -25,9 +19,93 @@ enum TabHoverPreviewActivation: String, CaseIterable, Sendable {
     }
 }
 
+/// Type size of the top bar's collapsed group menu pill.
+enum TabScopeMenuSize: String, CaseIterable, Sendable {
+    case small
+    case medium
+    case large
+    case extraLarge
+
+    var displayName: String {
+        switch self {
+        case .small: return String(localized: "Small", comment: "Group menu size")
+        case .medium: return String(localized: "Medium", comment: "Group menu size")
+        case .large: return String(localized: "Large", comment: "Group menu size")
+        case .extraLarge: return String(localized: "Extra Large", comment: "Group menu size")
+        }
+    }
+
+    /// Menu and picker label; marks the default size.
+    var choiceName: String {
+        guard self == Settings.Tabs.scopeMenuSize.defaultValue else { return displayName }
+        return String(localized: "\(displayName) (Default)", comment: "Group menu size choice that is the default")
+    }
+}
+
+/// Where the horizontal tab bar sits relative to the terminal.
+nonisolated enum TabBarPosition: String, CaseIterable, Sendable {
+    case top
+    case bottom
+
+    var displayName: String {
+        switch self {
+        case .top: String(localized: "Top", comment: "Tab bar position")
+        case .bottom: String(localized: "Bottom", comment: "Tab bar position")
+        }
+    }
+}
+
+/// Anchors for the tab sidebar's text size, in points.
+nonisolated enum SidebarTextSize {
+    static let range: ClosedRange<Double> = 10...20
+    /// The former compact and large control presets.
+    static let standard = 14.0
+    static let large = 17.0
+}
+
+/// Preferred size of a top-row button in points.
+nonisolated enum SidebarButtonSize {
+    static let range: ClosedRange<Double> = 16...44
+    static let standard = 28.0
+}
+
+/// Vertical padding of the tab sidebar's rows.
+nonisolated enum SidebarDensity: String, CaseIterable, Sendable {
+    case dense
+    case compact
+    case comfortable
+
+    var displayName: String {
+        switch self {
+        case .dense: String(localized: "Dense", comment: "Sidebar row density")
+        case .compact: String(localized: "Compact", comment: "Sidebar row density")
+        case .comfortable: String(localized: "Comfortable", comment: "Sidebar row density")
+        }
+    }
+}
+
+/// How many lines a coding agent's row takes in the tab sidebar.
+nonisolated enum SidebarAgentRowStyle: String, CaseIterable, Sendable {
+    case oneLine
+    case twoLines
+    case card
+
+    var displayName: String {
+        switch self {
+        case .oneLine: String(localized: "One Line", comment: "Sidebar agent row style")
+        case .twoLines: String(localized: "Two Lines", comment: "Sidebar agent row style")
+        case .card: String(localized: "Card", comment: "Sidebar agent row style")
+        }
+    }
+}
+
 extension DuoFrontDisplayMode: SettingValue {}
 extension NewTabAction: SettingValue {}
+extension TabBarPosition: SettingValue {}
+extension SidebarDensity: SettingValue {}
+extension SidebarAgentRowStyle: SettingValue {}
 extension TabHoverPreviewActivation: SettingValue {}
+extension TabScopeMenuSize: SettingValue {}
 extension TopTabStyle: SettingValue {}
 extension SplitFocusBorderStyle: SettingValue {}
 extension SplitFocusBorderColor: SettingValue {}
@@ -45,31 +123,56 @@ nonisolated extension Settings {
         static let barHidden = SettingKey(
             "tabBarHidden", default: false, group: .tabs, configKey: "tab-bar-hidden",
             title: String(localized: "Show Top Tab Bar", comment: "Setting title"))
+        static let barPosition = SettingKey(
+            "tabBarPosition", default: TabBarPosition.top, group: .tabs, policy: .localByDefault,
+            configKey: "tab-bar-position",
+            title: String(localized: "Tab Bar Position", comment: "Setting title"))
         static let barAnimationsDisabled = SettingKey(
             "tabBarAnimationsDisabled", default: false, group: .tabs, configKey: "tab-bar-animations-disabled",
             title: String(localized: "Disable Tab Animations", comment: "Setting title"))
         static let topTabStyle = SettingKey(
-            "topTabStyle", default: TopTabStyle.pills, group: .tabs, configKey: "top-tab-style",
+            "topTabStyle", default: SettingsPlatform.isPhone ? TopTabStyle.pills : .integrated,
+            group: .tabs, configKey: "top-tab-style",
             title: String(localized: "Tab Style", comment: "Setting title"))
         // These choices describe this device's physical display, so never sync them.
         static let duoFrontDisplayMode = SettingKey(
             "duoFrontDisplayMode", default: DuoFrontDisplayMode.sideRail, group: .tabs, policy: .deviceOnly,
             title: String(localized: "Duo Front Display", comment: "Setting title"))
+        static let duoTerminalWideView = SettingKey(
+            "duoTerminalWideView", default: false, group: .tabs, policy: .deviceOnly,
+            title: String(localized: "Duo Terminal Wide View", comment: "Setting title"))
         static let duoBehindCameraShowsTabs = SettingKey(
             "duoBehindCameraShowsTabs", default: true, group: .tabs, policy: .deviceOnly,
             title: String(localized: "Show Top Tabs Behind Camera", comment: "Setting title"))
+        static let duoInnerTabsInRail = SettingKey(
+            "duoInnerTabsInRail", default: false, group: .tabs, policy: .deviceOnly,
+            title: String(localized: "Duo Tabs in Side Rail", comment: "Setting title"))
+        static let duoFullScreenOnRailOverflow = SettingKey(
+            "duoFullScreenOnRailOverflow", default: true, group: .tabs, policy: .deviceOnly,
+            title: String(localized: "Full Screen on Duo Side Rail Overflow", comment: "Setting title"))
+        static let duoInnerHidesRailInFullScreen = SettingKey(
+            "duoInnerHidesRailInFullScreen", default: false, group: .tabs, policy: .deviceOnly,
+            title: String(localized: "Hide Duo Side Rail in Full Screen", comment: "Setting title"))
         static let compactPillSpacing = SettingKey(
             "compactPillTabSpacing", default: false, group: .tabs, configKey: "compact-pill-tab-spacing",
             title: String(localized: "Compact Tab Spacing", comment: "Setting title"))
         static let showScopeMenu = SettingKey(
             "showTabScopeMenu", default: true, group: .tabs, configKey: "show-tab-scope-menu",
             title: String(localized: "Show Group Menu", comment: "Setting title"))
+        static let scopeMenuSize = SettingKey(
+            "tabScopeMenuSize", default: TabScopeMenuSize.small, group: .tabs, policy: .localByDefault,
+            configKey: "tab-scope-menu-size",
+            title: String(localized: "Group Menu Size", comment: "Setting title"))
         static let showShortcutIndicators = SettingKey(
             "showTabShortcutIndicators", default: false, group: .tabs, configKey: "show-tab-shortcut-indicators",
             title: String(localized: "Show Tab Shortcuts", comment: "Setting title"))
         static let exposeShowsCaptions = SettingKey(
             "tabExposeShowsCaptions", default: true, group: .tabs, configKey: "tab-expose-shows-captions",
             title: String(localized: "Tab Exposé Captions", comment: "Setting title"))
+        /// Shell and program logos on tabs and sidebar rows, and their Running cards.
+        static let programIcons = SettingKey(
+            "tabProgramIconsEnabled", default: true, group: .tabs, configKey: "tab-program-icons",
+            title: String(localized: "Show Program Icons", comment: "Setting title"))
         /// Preview thumbnail scale set by pinching in the exposé; 1 = auto-fit.
         static let exposeZoom = SettingKey(
             "tabExposeZoom", default: 1.0, group: .tabs, policy: .localByDefault, configKey: "tab-expose-zoom", range: 0.1...10,
@@ -105,9 +208,10 @@ nonisolated extension Settings {
             title: String(localized: "Open in Folder Height", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
-            newTabAction.erased, barHidden.erased, barAnimationsDisabled.erased, topTabStyle.erased, compactPillSpacing.erased,
-            duoFrontDisplayMode.erased, duoBehindCameraShowsTabs.erased,
-            showScopeMenu.erased, showShortcutIndicators.erased, exposeShowsCaptions.erased, exposeZoom.erased,
+            newTabAction.erased, barHidden.erased, barPosition.erased, barAnimationsDisabled.erased, topTabStyle.erased, compactPillSpacing.erased,
+            duoFrontDisplayMode.erased, duoTerminalWideView.erased, duoBehindCameraShowsTabs.erased,
+            duoFullScreenOnRailOverflow.erased, duoInnerTabsInRail.erased, duoInnerHidesRailInFullScreen.erased,
+            showScopeMenu.erased, scopeMenuSize.erased, showShortcutIndicators.erased, exposeShowsCaptions.erased, programIcons.erased, exposeZoom.erased,
             hoverPreviews.erased, hoverPreviewActivation.erased, hoverPreviewZoom.erased,
             openInFolderRecents.erased, openInFolderPlacement.erased,
             openInFolderHUDWidth.erased, openInFolderHUDHeight.erased,
@@ -121,10 +225,25 @@ nonisolated extension Settings {
         static let rowLines = SettingKey(
             "tabSidebarRowLines", default: 1, group: .sidebar, configKey: "tab-sidebar-row-lines", range: 1...10,
             title: String(localized: "Sidebar Title Lines", comment: "Setting title"))
-        static let largeControls = SettingKey(
-            "tabSidebarLargeControls", default: SettingsPlatform.isPhone, group: .sidebar, policy: .localByDefault,
-            configKey: "tab-sidebar-large-controls",
-            title: String(localized: "Large Sidebar Controls", comment: "Setting title"))
+        /// Title size in points, also used to scale the list and search field.
+        static let textSize = SettingKey(
+            "tabSidebarTextSize", default: SettingsPlatform.isPhone ? SidebarTextSize.large : SidebarTextSize.standard,
+            group: .sidebar, policy: .localByDefault,
+            configKey: "tab-sidebar-text-size", range: SidebarTextSize.range,
+            title: String(localized: "Sidebar Text Size", comment: "Setting title"))
+        static let buttonSize = SettingKey(
+            "tabSidebarButtonSize", default: SettingsPlatform.isPhone ? SidebarButtonSize.range.upperBound : SidebarButtonSize.standard,
+            group: .sidebar, policy: .localByDefault,
+            configKey: "tab-sidebar-button-size", range: SidebarButtonSize.range,
+            title: String(localized: "Sidebar Button Size", comment: "Setting title"))
+        static let density = SettingKey(
+            "tabSidebarDensity", default: SidebarDensity.comfortable, group: .sidebar, policy: .localByDefault,
+            configKey: "tab-sidebar-density",
+            title: String(localized: "Sidebar Row Density", comment: "Setting title"))
+        static let agentRowStyle = SettingKey(
+            "tabSidebarAgentRowStyle", default: SidebarAgentRowStyle.card, group: .sidebar, policy: .localByDefault,
+            configKey: "tab-sidebar-agent-rows",
+            title: String(localized: "Sidebar Agent Rows", comment: "Setting title"))
         static let pinned = SettingKey(
             "tabSidebarPinned", default: false, group: .sidebar, policy: .localByDefault,
             configKey: "tab-sidebar-pinned",
@@ -144,7 +263,8 @@ nonisolated extension Settings {
             title: String(localized: "Collapsed Tab Groups", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
-            autoHideOnSelect.erased, rowLines.erased, largeControls.erased, pinned.erased, translucent.erased,
+            autoHideOnSelect.erased, rowLines.erased, textSize.erased, buttonSize.erased, density.erased, agentRowStyle.erased,
+            pinned.erased, translucent.erased,
             dockedWidth.erased, collapsedGateways.erased, collapsedGroups.erased,
         ]
     }
@@ -169,8 +289,12 @@ nonisolated extension Settings {
             "extendUnderHomeIndicator", default: false, group: .window, policy: .localByDefault,
             configKey: "extend-under-home-indicator",
             title: String(localized: "Extend Under Home Indicator", comment: "Setting title"))
+        static let dimInactivePanes = SettingKey(
+            "dimInactivePanes", default: true, group: .window,
+            configKey: "dim-inactive-panes",
+            title: String(localized: "Dim Inactive Panes", comment: "Setting title"))
         static let splitFocusBorderStyle = SettingKey(
-            "splitFocusBorderStyle", default: SplitFocusBorderStyle.standard, group: .window,
+            "splitFocusBorderStyle", default: SplitFocusBorderStyle.subtle, group: .window,
             configKey: "split-focus-border-style",
             title: String(localized: "Split Focus Border", comment: "Setting title"))
         static let splitFocusBorderColor = SettingKey(
@@ -182,9 +306,17 @@ nonisolated extension Settings {
             configKey: "split-focus-border-custom-color",
             title: String(localized: "Split Border Custom Color", comment: "Setting title"))
         static let roundedPanes = SettingKey(
-            "roundedPanes", default: false, group: .window, policy: .localByDefault,
+            "roundedPanes", default: !SettingsPlatform.isPhone, group: .window, policy: .localByDefault,
             configKey: "rounded-panes",
             title: String(localized: "Rounded Panes", comment: "Setting title"))
+        /// The globe at the bottom-right of the terminal that lists the host's
+        /// listening TCP ports. Off by default: while it is on, each visible
+        /// pane polls the host every few seconds, which is a standing cost the
+        /// user should opt into rather than inherit.
+        static let showRemotePorts = SettingKey(
+            "showRemotePorts", default: false, group: .window, policy: .localByDefault,
+            configKey: "show-remote-ports",
+            title: String(localized: "Show Remote Ports", comment: "Setting title"))
         static let confirmBeforeClosingPane = SettingKey(
             "confirmBeforeClosingPane", default: false, group: .window,
             configKey: "confirm-before-closing-pane",
@@ -217,15 +349,29 @@ nonisolated extension Settings {
         static let quickSettingsHUDHeight = SettingKey(
             "quickSettings.hud.height", default: 560.0, group: .window, policy: .deviceOnly,
             title: String(localized: "Quick Settings Overlay Height", comment: "Setting title"))
+        static let themePickerHUDWidth = SettingKey(
+            "themePicker.hud.width", default: 380.0, group: .window, policy: .deviceOnly,
+            title: String(localized: "Theme Picker Overlay Width", comment: "Setting title"))
+        static let themePickerHUDHeight = SettingKey(
+            "themePicker.hud.height", default: 620.0, group: .window, policy: .deviceOnly,
+            title: String(localized: "Theme Picker Overlay Height", comment: "Setting title"))
+        /// Off leaves connected displays and AirPlay to the system mirror.
+        static let externalDisplayEnabled = SettingKey(
+            "externalDisplayEnabled", default: true, group: .window, policy: .localByDefault,
+            configKey: "external-display",
+            title: String(localized: "Use External Display", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
             hideTitleBar.erased, tabsInTitlebar.erased, fullScreenMode.erased,
             fullScreenLaunchNoticeDismissed.erased, extendUnderHomeIndicator.erased,
-            splitFocusBorderStyle.erased, splitFocusBorderColor.erased, splitFocusBorderCustomColor.erased,
+            dimInactivePanes.erased, splitFocusBorderStyle.erased, splitFocusBorderColor.erased, splitFocusBorderCustomColor.erased,
             roundedPanes.erased,
+            showRemotePorts.erased,
             confirmBeforeClosingPane.erased, confirmBeforeClosingTab.erased,
             lastWidth.erased, lastHeight.erased, lastOriginX.erased, lastOriginY.erased, lastHasOrigin.erased,
             titlebarLeadingInset.erased, quickSettingsHUDWidth.erased, quickSettingsHUDHeight.erased,
+            themePickerHUDWidth.erased, themePickerHUDHeight.erased,
+            externalDisplayEnabled.erased,
         ]
     }
 

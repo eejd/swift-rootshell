@@ -15,6 +15,8 @@ struct CustomKeyEditorView: View {
     let existingKey: CustomKey?
     let onSave: (CustomKey) -> Void
     let onDelete: (() -> Void)?
+    /// Only a terminal toolbar on iPhone and iPad shows keys for one input.
+    private let offersKeyboardOnce: Bool
 
     enum ActionType: String, CaseIterable {
         case text = "Text"
@@ -50,6 +52,7 @@ struct CustomKeyEditorView: View {
 
     @State private var label: String
     @State private var iconName: String?
+    @State private var colorHex: String?
     @State private var actionType: ActionType
     @State private var quickText: String
     @State private var quickTextReturn: Bool
@@ -57,14 +60,25 @@ struct CustomKeyEditorView: View {
     @State private var sequence: [SequenceStep]
     @State private var activeSheet: ActiveSheet?
     @State private var showingDeleteConfirmation = false
+    @State private var showsKeyboardOnce: Bool
 
-    init(existingKey: CustomKey? = nil, onSave: @escaping (CustomKey) -> Void, onDelete: (() -> Void)? = nil) {
+    /// `context` is the toolbar whose settings opened the editor.
+    init(existingKey: CustomKey? = nil, context: ToolbarContext, onSave: @escaping (CustomKey) -> Void,
+         onDelete: (() -> Void)? = nil) {
         self.existingKey = existingKey
         self.onSave = onSave
         self.onDelete = onDelete
+        #if !os(visionOS) && !targetEnvironment(macCatalyst)
+        // Keys are shared by every toolbar; keep an existing flag editable anywhere.
+        offersKeyboardOnce = context == .terminal || existingKey?.showsKeyboardOnce == true
+        #else
+        offersKeyboardOnce = false
+        #endif
         _label = State(initialValue: existingKey?.label ?? "")
         _iconName = State(initialValue: existingKey?.iconName)
+        _colorHex = State(initialValue: existingKey?.colorHex)
         _sequence = State(initialValue: existingKey?.sequence ?? [])
+        _showsKeyboardOnce = State(initialValue: existingKey?.showsKeyboardOnce ?? false)
 
         // Detect action type from existing key's sequence
         if let existing = existingKey {
@@ -114,6 +128,8 @@ struct CustomKeyEditorView: View {
 
     private var canSave: Bool {
         let hasLabel = !label.trimmingCharacters(in: .whitespaces).isEmpty
+        // A one-shot key may send nothing before showing the keyboard.
+        if offersKeyboardOnce && showsKeyboardOnce { return hasLabel }
         switch actionType {
         case .text:
             return hasLabel && !quickText.isEmpty
@@ -160,7 +176,11 @@ struct CustomKeyEditorView: View {
                 addStepSection
             }
 
+            if offersKeyboardOnce {
+                keyboardSection
+            }
             iconSection
+            colorSection
             previewSection
 
             if onDelete != nil {
@@ -172,7 +192,7 @@ struct CustomKeyEditorView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .confirmationAction) {
-                Button("Save") {
+                PanelBarButton.confirm("Save") {
                     save()
                 }
                 .disabled(!canSave)
@@ -329,6 +349,29 @@ struct CustomKeyEditorView: View {
         }
     }
 
+    private var colorSection: some View {
+        Section {
+            Toggle("Own Color", isOn: Binding(
+                get: { colorHex != nil },
+                // Starts from the color custom keys take by key type.
+                set: { colorHex = $0 ? SettingsStore.shared.value(Settings.KeyboardToolbar.glyphColorCustomKeys) : nil }
+            ))
+            .themedRow()
+
+            if let colorHex {
+                ColorPicker("Color", selection: Binding(
+                    get: { Color(hex: colorHex) ?? .accentColor },
+                    set: { self.colorHex = UIColor($0).hexString }
+                ), supportsOpacity: false)
+                .themedRow()
+            }
+        } header: {
+            Text("Color (Optional)")
+        } footer: {
+            Text("Colors this key's icon or label on every toolbar, in place of the toolbar's key colors.")
+        }
+    }
+
     private var sequenceSection: some View {
         Section {
             if sequence.isEmpty {
@@ -364,6 +407,7 @@ struct CustomKeyEditorView: View {
                         Spacer()
 
                         Button {
+                            guard sequence.indices.contains(index) else { return }
                             sequence.remove(at: index)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
@@ -436,16 +480,25 @@ struct CustomKeyEditorView: View {
         }
     }
 
+    private var keyboardSection: some View {
+        Section {
+            Toggle("Show Keyboard for One Key", isOn: $showsKeyboardOnce)
+                .themedRow()
+        } footer: {
+            Text("On the Terminal toolbar with the keyboard hidden, tapping this key sends its action, then shows the keyboard until you type one key.")
+        }
+    }
+
     private var previewSection: some View {
         Section {
-            let steps = effectiveSequence
-            if steps.isEmpty {
+            let summary = CustomKey.summary(of: effectiveSequence, showsKeyboardOnce: showsKeyboardOnce)
+            if summary.isEmpty {
                 Text("Empty sequence")
                     .foregroundStyle(.secondary)
                     .font(.subheadline)
                     .themedRow()
             } else {
-                Text(steps.map(\.displayText).joined(separator: " \u{2192} "))
+                Text(summary)
                     .font(.system(.body, design: .monospaced))
                     .themedRow()
             }
@@ -532,7 +585,9 @@ struct CustomKeyEditorView: View {
             id: existingKey?.id ?? UUID(),
             label: label.trimmingCharacters(in: .whitespaces),
             iconName: iconName,
-            sequence: effectiveSequence
+            sequence: effectiveSequence,
+            colorHex: colorHex,
+            showsKeyboardOnce: showsKeyboardOnce
         )
         onSave(key)
         dismiss()
@@ -548,63 +603,66 @@ private struct SFSymbolPickerSheet: View {
     @Binding var selectedIcon: String?
     @State private var searchText = ""
 
-    private static let allSymbols: [String] = [
-        "terminal.fill", "command", "network", "server.rack",
-        "key.fill", "lock.fill", "bolt.fill", "gearshape",
-        "arrow.triangle.branch", "doc.text", "folder", "cloud",
-        "hammer", "wrench", "ant", "ladybug",
-        "play.fill", "pause.fill", "stop.fill",
-        "chevron.left.forwardslash.chevron.right",
-        "arrow.right", "arrow.left", "arrow.up", "arrow.down",
-        "star.fill", "heart.fill", "flag.fill", "bookmark.fill",
-        "cube", "cylinder", "shippingbox",
-    ]
-
-    private var filteredSymbols: [String] {
-        if searchText.isEmpty { return Self.allSymbols }
-        return Self.allSymbols.filter { $0.localizedCaseInsensitiveContains(searchText) }
+    private var trimmedSearch: String {
+        searchText.trimmingCharacters(in: .whitespaces)
     }
 
     var body: some View {
         NavigationStack {
-            symbolList
-                .searchable(text: $searchText, prompt: "Search symbols")
-                .navigationTitle("Choose Icon")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("Cancel") { dismiss() }
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    if trimmedSearch.isEmpty {
+                        ForEach(ToolbarSymbolCatalog.categories) { category in
+                            Text(category.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 8)
+                            symbolGrid(category.entries)
+                        }
+                    } else {
+                        searchResults
                     }
                 }
-        }
-    }
-
-    private var symbolList: some View {
-        List {
-            ForEach(filteredSymbols, id: \.self) { symbol in
-                symbolRow(symbol)
-                    .themedRow()
+                .padding()
             }
-        }
-        .themedList()
-    }
-
-    private func symbolRow(_ symbol: String) -> some View {
-        Button {
-            selectedIcon = symbol
-            dismiss()
-        } label: {
-            HStack {
-                Image(systemName: symbol)
-                    .frame(width: 30)
-                Text(symbol)
-                    .foregroundStyle(.primary)
-                Spacer()
-                if selectedIcon == symbol {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(Color.accentColor)
+            .background {
+                if let sheetThemeColors {
+                    sheetThemeColors.background.ignoresSafeArea()
                 }
             }
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search symbols")
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .navigationTitle("Choose Icon")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    PanelBarButton.close("Cancel") { dismiss() }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var searchResults: some View {
+        let results = ToolbarSymbolCatalog.search(trimmedSearch)
+        if results.isEmpty {
+            ContentUnavailableView {
+                Label("No Symbols Found", systemImage: "magnifyingglass")
+            } description: {
+                Text("To use any other SF Symbol, enter its full name.")
+            }
+            .padding(.top, 40)
+        } else {
+            symbolGrid(results)
+        }
+    }
+
+    private func symbolGrid(_ entries: [ProfileIconEntry]) -> some View {
+        ProfileIconGrid(entries: entries, selectedIcon: selectedIcon,
+                        accent: sheetThemeColors?.accentColor ?? .accentColor) { symbol in
+            selectedIcon = symbol
+            dismiss()
         }
     }
 }

@@ -149,11 +149,15 @@ nonisolated enum AgentFleetRows {
     /// Row selectors and status dots that prefix a fleet row.
     private static let rowMarkers: Set<Character> = ["❯", ">", "⏺", "◯", "○", "●", "◌", "✓", "✗", "•", "-"]
 
+    private static let tokensBytes = ContiguousArray("tokens".utf8)
+
     /// Every fleet row carrying a live counter, session row excluded.
     static func rows(in lines: [String]) -> [Row] {
         var result: [Row] = []
         for line in lines {
-            guard let match = line.firstMatch(of: counterSuffix) else { continue }
+            // The counter always ends in this word; most rows lack it.
+            guard AgentDetectionRegions.containsBytes(line, tokensBytes),
+                  let match = line.firstMatch(of: counterSuffix) else { continue }
             let prefix = line[line.startIndex..<match.range.lowerBound]
             // The session's own status line prints the same counter, but
             // parenthesized ("✻ Waddling… (2m 49s · ↓ 5.1k tokens · …)")
@@ -162,11 +166,11 @@ nonisolated enum AgentFleetRows {
             let trimmed = prefix.drop(while: \.isWhitespace)
             if let first = trimmed.first, spinnerGlyphs.contains(first) { continue }
             let label = name(from: trimmed)
-            guard !label.isEmpty, label.lowercased() != "main" else { continue }
-            let hours = match.output.1.flatMap { Double($0) } ?? 0
-            let minutes = match.output.2.flatMap { Double($0) } ?? 0
-            let seconds = Double(match.output.3) ?? 0
-            result.append(Row(label: label, elapsed: hours * 3600 + minutes * 60 + seconds))
+            guard !label.isEmpty, label.lowercased() != "main",
+                  let elapsed = AgentElapsedFormat.screenTimer(
+                      hours: match.output.1, minutes: match.output.2, seconds: match.output.3)
+            else { continue }
+            result.append(Row(label: label, elapsed: elapsed))
         }
         return result
     }

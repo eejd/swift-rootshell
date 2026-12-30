@@ -13,6 +13,9 @@ enum SettingsDestination: Hashable {
     case vpn
     /// Opened by the iPhone keyboard chooser; pushes Terminal › Terminal Keyboard.
     case touchKeyboard
+    #if STANDALONE && targetEnvironment(macCatalyst)
+    case softwareUpdates
+    #endif
 }
 
 /// Sidebar sections for the iPad split-view settings layout.
@@ -57,65 +60,20 @@ struct SettingsHomeList: View {
     @Binding var showDebugSettings: Bool
     @Setting(Settings.System.screenshotMode) private var screenshotMode
 
-    #if !CHINA_BUILD
-    /// "Active" while a VPN or in-app Tailscale runs; "On" while in-app
-    /// Tailscale waits to start on demand.
-    private var vpnRowState: String {
-        if VPNManager.shared.status.isActive || TailnetInAppEngine.shared.isStarted {
-            return String(localized: "Active", comment: "Settings VPN row: a VPN or Tailscale is running")
-        }
-        let mode = TailnetModeSettings.load()
-        if mode.effectiveMode == .rootshellOnly, mode.inAppEnabled {
-            return String(localized: "On", comment: "Settings VPN row: in-app Tailscale waits to start")
-        }
-        return String(localized: "Off", comment: "Settings VPN row: nothing running")
-    }
-    #endif
-
     var body: some View {
         List {
             Section {
                 ForEach(SettingsSection.allCases.filter { $0 != .about && $0.isAvailable }) { section in
                     NavigationLink(value: section) {
-                        HStack(spacing: 12) {
-                            SettingsIcon(systemName: section.icon)
-                            Text(section.title)
-                            #if !CHINA_BUILD
-                            if section == .vpn {
-                                Spacer()
-                                Text(vpnRowState)
-                                    .foregroundColor(.secondary)
-                                    .font(.subheadline)
-                            }
-                            #endif
-                        }
+                        SettingsSectionRow(section: section)
                     }
                     .themedRow()
                 }
             }
 
             Section {
-                VStack(spacing: 12) {
-                    AnimatedAboutIcon(
-                        onTap: {
-                            if let url = URL(string: "https://www.rootshell.com") {
-                                UIApplication.shared.open(url)
-                            }
-                        },
-                        onLongPress: {
-                            showDebugSettings = true
-                        }
-                    )
-
-                    Text("Rootshell")
-                        .font(.headline)
-
-                    Text("Written by Kit Knox")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-
-                }
-                .frame(maxWidth: .infinity, alignment: .center)
+                SettingsBrandBlock(onLongPress: { showDebugSettings = true })
+                    .frame(maxWidth: .infinity, alignment: .center)
                 .padding(.vertical, 8)
                 .themedRow()
 
@@ -156,6 +114,7 @@ struct SettingsHomeList: View {
         // the tap-count gesture above rather than by a visible row.
         .navigationDestination(isPresented: $showDebugSettings) {
             DebugSettingsView()
+                .settingsCloseItem()
         }
     }
 }
@@ -166,10 +125,12 @@ struct SettingsFloatingSearchChrome: View {
     @FocusState private var isSearchFieldFocused: Bool
 
     @Binding var reservedHeight: CGFloat
+    // Owned by the presenter so an open search survives a Duo fold that
+    // swaps this pill for the rail's search.
+    @Binding var isPresented: Bool
+    @Binding var searchText: String
     let onSelect: (SettingsSearchEntry) -> Void
 
-    @State private var isPresented = false
-    @State private var searchText = ""
     @State private var collapsedPillHeight: CGFloat = 0
 
     private var displayedEntries: [SettingsSearchEntry] {
@@ -241,6 +202,12 @@ struct SettingsFloatingSearchChrome: View {
         // Terminal keyboard dismissal must not move the collapsed bar. Once
         // search opens, its panel follows the search field's keyboard normally.
         .ignoresSafeArea(isPresented ? [] : .keyboard, edges: .bottom)
+        .onAppear {
+            guard isPresented else { return }
+            DispatchQueue.main.async {
+                isSearchFieldFocused = true
+            }
+        }
         .onChange(of: isPresented) { _, newValue in
             if newValue {
                 DispatchQueue.main.async {
@@ -352,27 +319,10 @@ struct SettingsFloatingSearchChrome: View {
                             Button {
                                 select(entry)
                             } label: {
-                                HStack(spacing: 12) {
-                                    SettingsIcon(systemName: entry.systemImage)
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(entry.title)
-                                            .foregroundStyle(.primary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                                        Text(entry.subtitle)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }
-
-                                    Image(systemName: "chevron.right")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(.tertiary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 12)
-                                .background(fieldBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                                SettingsSearchEntryLabel(entry: entry)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .background(fieldBackground, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
                             }
                             .buttonStyle(.plain)
                         }
@@ -392,7 +342,9 @@ struct SettingsFloatingSearchChrome: View {
     }
 
     private func dismissSearch() {
+        // Clear here too: a fold can remove this view before onChange runs.
         isPresented = false
+        searchText = ""
     }
 
     private func collapsedPillWidth(for containerWidth: CGFloat) -> CGFloat {
@@ -438,6 +390,158 @@ private struct SettingsFloatingSearchBarHeightPreferenceKey: PreferenceKey {
     }
 }
 
+struct SettingsSearchEntryLabel: View {
+    let entry: SettingsSearchEntry
+    var showsChevron = true
+
+    var body: some View {
+        HStack(spacing: 12) {
+            SettingsIcon(systemName: entry.systemImage)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(entry.title)
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Text(entry.subtitle)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+}
+
+/// The iPhone settings root. Where the stack draws its bar as Duo's vertical
+/// rail, search is a rail button like system Settings; elsewhere the floating
+/// pill owns search and `usesRailSearch` stays false.
+private struct SettingsRootContent: View {
+    @Binding var showDebugSettings: Bool
+    @Binding var usesRailSearch: Bool
+    @Binding var isSearchPresented: Bool
+    @Binding var searchText: String
+    let onSubmit: (SettingsSearchEntry) -> Void
+
+    var body: some View {
+        #if !targetEnvironment(macCatalyst) && !os(visionOS)
+        if #available(iOS 27.1, *) {
+            SettingsRailSearchRoot(
+                showDebugSettings: $showDebugSettings,
+                usesRailSearch: $usesRailSearch,
+                isSearchPresented: $isSearchPresented,
+                searchText: $searchText,
+                onSubmit: onSubmit
+            )
+        } else {
+            SettingsHomeList(showDebugSettings: $showDebugSettings)
+        }
+        #else
+        SettingsHomeList(showDebugSettings: $showDebugSettings)
+        #endif
+    }
+}
+
+#if !targetEnvironment(macCatalyst) && !os(visionOS)
+@available(iOS 27.1, *)
+private struct SettingsRailSearchRoot: View {
+    // Read inside the stack: it describes this sheet's bar, not MainView's.
+    @Environment(\.toolbarVerticalEdge) private var verticalEdge
+    @Binding var showDebugSettings: Bool
+    @Binding var usesRailSearch: Bool
+    @Binding var isSearchPresented: Bool
+    @Binding var searchText: String
+    let onSubmit: (SettingsSearchEntry) -> Void
+
+    private var showsResults: Bool { verticalEdge != nil && isSearchPresented }
+
+    var body: some View {
+        // The home list never changes structural identity, so opening search
+        // or folding between rail and pill keeps its scroll position.
+        SettingsHomeList(showDebugSettings: $showDebugSettings)
+            // Before the overlay, so only the covered rows leave VoiceOver.
+            .accessibilityHidden(showsResults)
+            .overlay {
+                if verticalEdge != nil {
+                    Group {
+                        if isSearchPresented {
+                            results
+                        } else {
+                            Color.clear.allowsHitTesting(false)
+                        }
+                    }
+                    .searchable(text: $searchText, isPresented: $isSearchPresented, prompt: Text("Search Settings"))
+                    .searchToolbarBehavior(.minimize)
+                    .onSubmit(of: .search) {
+                        // Same push as a row tap; search stays active.
+                        if let first = SettingsSearchEntry.filtered(for: searchText).first {
+                            onSubmit(first)
+                        }
+                    }
+                    .toolbar {
+                        DefaultToolbarItem(kind: .search, placement: .bottomBar)
+                    }
+                }
+            }
+            // Search state carries across the fold; the pill reopens with it.
+            .onChange(of: verticalEdge != nil, initial: true) { _, inRail in
+                usesRailSearch = inRail
+            }
+    }
+
+    private var results: some View {
+        // Push with search still active, like system Settings: a push racing
+        // search's dismissal is dropped by the stack.
+        SettingsSearchResultsList(searchText: searchText) { entry in
+            switch entry.action {
+            case .section(let section):
+                NavigationLink(value: section) {
+                    SettingsSearchEntryLabel(entry: entry, showsChevron: false)
+                }
+                .themedRow()
+            case .destination(let destination):
+                NavigationLink(value: destination) {
+                    SettingsSearchEntryLabel(entry: entry, showsChevron: false)
+                }
+                .themedRow()
+            }
+        }
+        .themedList()
+    }
+}
+#endif
+
+/// Search results as list rows; the caller decides what a row does and how
+/// the list is themed.
+struct SettingsSearchResultsList<Row: View>: View {
+    let searchText: String
+    @ViewBuilder let row: (SettingsSearchEntry) -> Row
+
+    var body: some View {
+        let entries = SettingsSearchEntry.filtered(for: searchText)
+        let isQueryEmpty = searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        List {
+            if entries.isEmpty {
+                ContentUnavailableView.search(text: searchText)
+                    .listRowBackground(Color.clear)
+            } else {
+                Section {
+                    ForEach(entries) { entry in
+                        row(entry)
+                    }
+                } header: {
+                    isQueryEmpty ? Text("Suggested") : Text("Results")
+                }
+            }
+        }
+    }
+}
+
 struct SettingsView: View {
     var initialDestination: SettingsDestination? = nil
 
@@ -447,15 +551,24 @@ struct SettingsView: View {
 
     @State private var showDebugSettings = false
     @State private var searchReservedHeight: CGFloat = 88
+    @State private var usesRailSearch = false
+    @State private var isSearchPresented = false
+    @State private var searchText = ""
 
     private var showsRootSearch: Bool {
-        navigationPath.isEmpty
+        navigationPath.isEmpty && !usesRailSearch
     }
 
     var body: some View {
         ZStack(alignment: .bottom) {
             NavigationStack(path: $navigationPath) {
-                SettingsHomeList(showDebugSettings: $showDebugSettings)
+                SettingsRootContent(
+                    showDebugSettings: $showDebugSettings,
+                    usesRailSearch: $usesRailSearch,
+                    isSearchPresented: $isSearchPresented,
+                    searchText: $searchText,
+                    onSubmit: handleSearchSelection
+                )
                     .safeAreaInset(edge: .bottom) {
                         if showsRootSearch {
                             Color.clear.frame(height: searchReservedHeight)
@@ -463,67 +576,30 @@ struct SettingsView: View {
                     }
                     .navigationTitle("Settings")
                     .navigationBarTitleDisplayMode(.inline)
+                    // With Done in the side rail, a title alone would keep the top bar.
+                    .toolbar(removing: usesRailSearch ? .title : nil)
                     .toolbar {
                         ToolbarItem(placement: .navigationBarTrailing) {
-                            Button("Done") {
-                                dismiss()
-                            }
+                            PanelBarButton.close("Done") { dismiss() }
                         }
                     }
-                    .navigationDestination(for: SettingsSection.self) { section in
-                        sectionDetail(for: section)
-                    }
-                    .navigationDestination(for: SettingsDestination.self) { destination in
-                        switch destination {
-                        case .vpn:
-                            #if !CHINA_BUILD
-                            VPNSettingsView()
-                            #else
-                            EmptyView()
-                            #endif
-                        case .touchKeyboard:
-                            settingsSearchDestinationView(for: .touchKeyboard)
-                        }
-                    }
-                    .navigationDestination(for: SettingsSearchDestination.self) { destination in
-                        settingsSearchDestinationView(for: destination)
-                    }
+                    .settingsNavigationDestinations()
                     .onAppear {
                         handleInitialDestination()
                     }
             }
+            .environment(\.closeSettings, dismiss)
 
             if showsRootSearch {
                 SettingsFloatingSearchChrome(
                     reservedHeight: $searchReservedHeight,
+                    isPresented: $isSearchPresented,
+                    searchText: $searchText,
                     onSelect: handleSearchSelection
                 )
             }
         }
-    }
-
-    @ViewBuilder
-    private func sectionDetail(for section: SettingsSection) -> some View {
-        switch section {
-        case .appearance:
-            SettingsAppearanceSection()
-        case .terminal:
-            SettingsTerminalSection()
-        case .connections:
-            SettingsConnectionsSection()
-        case .aiAssistant:
-            SettingsAISection()
-        case .general:
-            SettingsGeneralSection()
-        case .vpn:
-            #if !CHINA_BUILD
-            VPNSettingsView()
-            #else
-            EmptyView()
-            #endif
-        case .about:
-            SettingsAboutSection()
-        }
+        .background { SettingsToggleShortcut { dismiss() } }
     }
 
     private func handleInitialDestination() {
@@ -532,23 +608,12 @@ struct SettingsView: View {
         // Delay navigation by one run loop tick so the NavigationStack
         // finishes its initial layout.
         DispatchQueue.main.async {
-            switch initialDestination {
-            case .vpn:
-                navigationPath.append(SettingsSection.vpn)
-            case .touchKeyboard:
-                navigationPath.append(SettingsSection.terminal)
-                navigationPath.append(SettingsSearchDestination.touchKeyboard)
-            }
+            navigationPath.push(initialDestination)
         }
     }
 
     private func handleSearchSelection(_ entry: SettingsSearchEntry) {
-        switch entry.action {
-        case .section(let section):
-            navigationPath.append(section)
-        case .destination(let destination):
-            navigationPath.append(destination)
-        }
+        navigationPath.push(entry)
     }
 }
 

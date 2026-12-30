@@ -2,7 +2,7 @@
 //  HeadlessSSHExecutor.swift
 //  rootshell
 //
-//  Runs a single command on a remote SSH host without any UI: connect,
+//  Runs a single command on a remote SSH host without a remote terminal: connect,
 //  execute, return output. Host keys validate strictly against known hosts
 //  and trusted CAs with no prompt — an unknown or changed key rejects.
 //  Shared by the MCP ssh_execute tool and the Run Command Shortcuts intent.
@@ -61,8 +61,8 @@ enum HeadlessSSHExecutor {
         }
     }
 
-    typealias TargetAuthBuilder = @MainActor (SSHConfig) async throws -> SSHAuthenticationMethod
-    typealias JumpAuthBuilder = @MainActor (SSHConfig.JumpHostConfig) async throws -> SSHAuthenticationMethod
+    typealias TargetAuthBuilder = @MainActor (SSHConfig) async throws -> SSHAuthAttempt
+    typealias JumpAuthBuilder = @MainActor (SSHConfig.JumpHostConfig) async throws -> SSHAuthAttempt
 
     /// Both live clients for a session; the jump client must outlive the
     /// target client and be closed with it.
@@ -230,6 +230,79 @@ enum HeadlessSSHExecutor {
             }
         }
 
+        #if !targetEnvironment(macCatalyst) && !CHINA_BUILD
+        /// A single exec channel with no PTY. The caller owns the connection
+        /// and closes it (including any jump client) on every exit path.
+        func stream(command: String, io: ShellCommandIO) async throws -> Int32 {
+            guard !closed else { throw ExecError.connectionFailed("closed") }
+            return try await Self.pump(client: clientBox, command: command, io: io)
+        }
+
+        // Keep channel setup and draining independent of UI actor load.
+        @concurrent
+        private static func pump(client: CancellationSSHClientBox, command: String, io: ShellCommandIO) async throws -> Int32 {
+            let (channel, stream, reads) = try await SSHExecReadGate.open(client, command: command)
+
+            // A remote command can exit without ever reading its input.
+            // Stop on exit-status, then join before releasing the shell cursor.
+            let writer = Task<ShellError?, Never> {
+                defer { channel.close(mode: .output, promise: nil) }
+                do {
+                    try await io.stdin?.forward { bytes in
+                        try await channel.writeAndFlush(SSHChannelData(
+                            type: .channel, data: .byteBuffer(ByteBuffer(bytes: bytes))
+                        ))
+                    }
+                } catch let inputFailure as ShellError {
+                    return inputFailure
+                } catch {
+                    // A rejected write must not discard buffered output or
+                    // the remote exit status. Close only the sending half.
+                }
+                return nil
+            }
+
+            var streamFailure: Error?
+            var code: Int?
+            do {
+                for try await event in stream {
+                    try Task.checkCancellation()
+                    let sink: @Sendable (Data) -> Void
+                    let bytes: Data
+                    switch event {
+                    case .stdout(let buffer):
+                        sink = io.stdout
+                        bytes = Data(buffer.readableBytesView)
+                    case .stderr(let buffer):
+                        sink = io.stderr
+                        bytes = Data(buffer.readableBytesView)
+                    case .exitStatus(let status):
+                        writer.cancel()
+                        code = status
+                        continue
+                    }
+                    // Return read credit only after the blocking sink drains.
+                    await io.deliver(bytes, to: sink)
+                    if io.isCancelled() { code = 141; break }
+                    reads.consumed(bytes.count, on: channel)
+                }
+            } catch let failure as SSHClient.CommandFailed {
+                code = failure.exitCode
+            } catch {
+                streamFailure = error
+            }
+            writer.cancel()
+            // Resolve any write still waiting for remote window credit.
+            channel.close(promise: nil)
+            let inputFailure = await writer.value
+            try Task.checkCancellation()
+            if let streamFailure { throw streamFailure }
+            if let inputFailure { throw inputFailure }
+            guard let code else { throw ExecError.commandFailed("SSH channel closed without an exit status") }
+            return Int32(clamping: code)
+        }
+        #endif
+
         func close() async {
             guard !closed else { return }
             closed = true
@@ -240,12 +313,20 @@ enum HeadlessSSHExecutor {
 
     /// Opens a connection the caller closes. Same strict host-key policy and
     /// configured auth as `execute`.
-    static func open(config: SSHConfig, logLabel: String) async throws -> LiveConnection {
+    /// An owning terminal may supply a challenge sheet independently of command I/O.
+    static func open(
+        config: SSHConfig, logLabel: String,
+        onKeyboardInteractiveChallenge: ((KeyboardInteractiveChallenge) async -> [String]?)? = nil
+    ) async throws -> LiveConnection {
         let connection = try await connect(
             config: config,
             logLabel: logLabel,
-            buildTargetAuth: { try await SSHConnectionHelper.buildAuthMethod(for: $0) },
-            buildJumpAuth: { try await SSHConnectionHelper.buildAuthMethod(for: $0) }
+            buildTargetAuth: {
+                try await SSHConnectionHelper.buildAuthMethod(for: $0, onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge)
+            },
+            buildJumpAuth: {
+                try await SSHConnectionHelper.buildAuthMethod(for: $0, onKeyboardInteractiveChallenge: onKeyboardInteractiveChallenge)
+            }
         )
         return LiveConnection(connection: connection)
     }
@@ -334,7 +415,7 @@ enum HeadlessSSHExecutor {
         logLabel: String,
         buildTargetAuth: TargetAuthBuilder
     ) async throws -> SSHClient {
-        let authMethod: SSHAuthenticationMethod
+        let authMethod: SSHAuthAttempt
         do {
             authMethod = try await buildTargetAuth(config)
         } catch {
@@ -347,7 +428,9 @@ enum HeadlessSSHExecutor {
         // network.
         let resolved = config.cachedIP ?? config.host
         let connectHost: String
-        if let cgnatIP = await NetworkAddressUtils.resolveToCGNATIPv4(hostname: resolved) {
+        if let ip = try await NetworkAddressUtils.requestedAddress(hostname: config.host, family: config.shellOptions.addressFamily) {
+            connectHost = ip
+        } else if let cgnatIP = await NetworkAddressUtils.resolveToCGNATIPv4(hostname: resolved) {
             connectHost = cgnatIP
         } else {
             connectHost = resolved
@@ -358,7 +441,7 @@ enum HeadlessSSHExecutor {
         var settings = SSHClientSettings(
             host: connectHost,
             port: config.port,
-            authenticationMethod: { authMethod },
+            authenticationMethod: { authMethod.method },
             // Headless strict: known/CA-signed keys pass, new or changed
             // keys reject. Keyed by the configured hostname, not the
             // resolved dial host.
@@ -381,7 +464,7 @@ enum HeadlessSSHExecutor {
             // Cancellation during the handshake closes the channel so a
             // cancelled Shortcut doesn't wait out the login timeout.
             return try await withTaskCancellationHandler {
-                try await SSHClient.connect(on: directChannel, settings: settings)
+                try await authMethod.connect(on: directChannel, settings: settings)
             } onCancel: {
                 _ = directChannelBox.channel.close()
             }
@@ -399,7 +482,7 @@ enum HeadlessSSHExecutor {
         buildTargetAuth: TargetAuthBuilder,
         buildJumpAuth: JumpAuthBuilder
     ) async throws -> Connection {
-        let jumpAuth: SSHAuthenticationMethod
+        let jumpAuth: SSHAuthAttempt
         do {
             jumpAuth = try await buildJumpAuth(jumpConfig)
         } catch {
@@ -421,7 +504,7 @@ enum HeadlessSSHExecutor {
         var jumpSettings = SSHClientSettings(
             host: jumpConnectHost,
             port: jumpConfig.port,
-            authenticationMethod: { jumpAuth },
+            authenticationMethod: { jumpAuth.method },
             hostKeyValidator: SSHConnectionHelper.buildHostKeyValidator(
                 for: jumpConfig.host,
                 port: jumpConfig.port,
@@ -442,7 +525,7 @@ enum HeadlessSSHExecutor {
             // Cancellation during the handshake closes the channel so a
             // cancelled Shortcut doesn't wait out the login timeout.
             jumpClient = try await withTaskCancellationHandler {
-                try await SSHClient.connect(on: jumpChannel, settings: jumpSettings)
+                try await jumpAuth.connect(on: jumpChannel, settings: jumpSettings)
             } onCancel: {
                 _ = jumpChannelBox.channel.close()
             }
@@ -458,7 +541,27 @@ enum HeadlessSSHExecutor {
         }
 
         do {
-            let targetAuth: SSHAuthenticationMethod
+            var currentHop: SSHConfig.JumpHostConfig?
+            let lastHop: SSHClient
+            do {
+                lastHop = try await SSHConnectionHelper.jumpThrough(
+                    config.extraJumpHosts ?? [], from: jumpClient,
+                    auth: { hop in
+                        currentHop = hop
+                        do { return try await buildJumpAuth(hop) } catch { throw AuthBuilderFailure(underlying: error) }
+                    },
+                    hostKeyValidator: { hop, hopNumber in
+                        SSHConnectionHelper.buildHostKeyValidator(
+                            for: hop.host, port: hop.port, label: "\(logLabel) Jump \(hopNumber)", onValidation: nil
+                        )
+                    }
+                ).last ?? jumpClient
+            } catch let error where error is HostKeyRejectedError || error is InvalidHostKey {
+                let hop = currentHop ?? jumpConfig
+                throw ExecError.hostKeyUntrusted(host: hop.host, port: hop.port)
+            }
+
+            let targetAuth: SSHAuthAttempt
             do {
                 targetAuth = try await buildTargetAuth(config)
             } catch {
@@ -469,7 +572,7 @@ enum HeadlessSSHExecutor {
             var targetSettings = SSHClientSettings(
                 host: targetHost,
                 port: config.port,
-                authenticationMethod: { targetAuth },
+                authenticationMethod: { targetAuth.method },
                 hostKeyValidator: SSHConnectionHelper.buildHostKeyValidator(
                     for: config.host,
                     port: config.port,
@@ -485,7 +588,7 @@ enum HeadlessSSHExecutor {
             // child channel carrying the target handshake.
             let jumpClientBox = CancellationSSHClientBox(jumpClient)
             let targetClient = try await withTaskCancellationHandler {
-                try await jumpClient.jump(to: targetSettings)
+                try await targetAuth.jump(from: lastHop, settings: targetSettings)
             } onCancel: {
                 Task { try? await jumpClientBox.client.close() }
             }
@@ -508,6 +611,137 @@ enum HeadlessSSHExecutor {
     private static func closeQuietly(_ box: CancellationChannelBox) async {
         try? await withTimeout(seconds: closeTimeoutSeconds) {
             try? await box.channel.close()
+        }
+    }
+}
+
+/// Citadel uses an unbounded stream and may coalesce or split a read into
+/// several events. Count bytes in front of its handler, not events. With
+/// autoRead off, NIOSSH stops replenishing the remote window until we read
+/// again. At most one new delivery batch can queue behind a blocked sink.
+nonisolated final class SSHExecReadGate: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = SSHChannelData
+    typealias Stream = (Channel, AsyncThrowingStream<ExecCommandOutput, Error>, SSHExecReadGate)
+    private var pending = 0 // confined to the child channel's event loop
+
+    /// Install before hopping back to the UI actor, even when it is busy.
+    @concurrent
+    static func open(
+        _ client: CancellationSSHClientBox, command: String,
+        environment: [SSHChannelRequestEvent.EnvironmentRequest] = []
+    ) async throws -> Stream {
+        let (channel, stream) = try await client.client.executeCommandBidirectional(command, environment: environment)
+        let reads = SSHExecReadGate()
+        do {
+            try await channel.pipeline.addHandler(reads, position: .first).get()
+        } catch {
+            // Short commands can already have closed with finite output queued.
+            if channel.isActive {
+                channel.close(promise: nil)
+                throw error
+            }
+        }
+        return (channel, stream, reads)
+    }
+
+    /// Send a real SSH "shell" request without a preceding "pty-req".
+    /// Unlike Citadel's withTTY, expose the child channel for stdin EOF and
+    /// use the same read credit as exec, including for non-POSIX login shells.
+    @concurrent
+    static func openShell(
+        on transport: Channel, environment: [SSHChannelRequestEvent.EnvironmentRequest]
+    ) async throws -> Stream {
+        let reads = SSHExecReadGate()
+        let (events, output) = AsyncThrowingStream<ExecCommandOutput, Error>.makeStream()
+        let loop = transport.eventLoop
+        try Task.checkCancellation()
+        let promise = loop.makePromise(of: Channel.self)
+        let channel = try await withTaskCancellationHandler {
+            loop.execute {
+                guard let handler = try? transport.pipeline.syncOperations.handler(type: NIOSSHHandler.self) else {
+                    promise.fail(SSHError.channelCreationFailed)
+                    return
+                }
+                // Match Citadel's channel-open deadline. Closing the pending
+                // child also releases its channel ID when the peer never replies.
+                let timeout = loop.scheduleTask(in: .seconds(15)) { promise.fail(SSHError.connectionTimeout) }
+                promise.futureResult.whenComplete { _ in timeout.cancel() }
+                handler.createChannel(promise, channelType: .session) { child, _ in
+                    promise.futureResult.whenFailure { _ in child.close(promise: nil) }
+                    return child.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).flatMap {
+                        child.pipeline.addHandlers(reads, ShellOutput(output))
+                    }
+                }
+            }
+            return try await promise.futureResult.get()
+        } onCancel: {
+            promise.fail(CancellationError())
+        }
+        do {
+            try Task.checkCancellation()
+            for request in environment { try await channel.triggerUserOutboundEvent(request) }
+            try await channel.triggerUserOutboundEvent(SSHChannelRequestEvent.ShellRequest(wantReply: true))
+            return (channel, events, reads)
+        } catch {
+            channel.close(promise: nil)
+            throw error
+        }
+    }
+
+    private final class ShellOutput: ChannelInboundHandler, @unchecked Sendable {
+        typealias InboundIn = SSHChannelData
+        let output: AsyncThrowingStream<ExecCommandOutput, Error>.Continuation
+
+        init(_ output: AsyncThrowingStream<ExecCommandOutput, Error>.Continuation) {
+            self.output = output
+        }
+
+        func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+            let chunk = unwrapInboundIn(data)
+            if case .byteBuffer(let bytes) = chunk.data {
+                output.yield(chunk.type == .stdErr ? .stderr(bytes) : .stdout(bytes))
+            }
+        }
+
+        func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+            switch event {
+            case let status as SSHChannelRequestEvent.ExitStatus: output.yield(.exitStatus(status.exitStatus))
+            case is ChannelFailureEvent: output.finish(throwing: CitadelError.channelFailure)
+            default: context.fireUserInboundEventTriggered(event)
+            }
+        }
+
+        func errorCaught(context: ChannelHandlerContext, error: Error) { output.finish(throwing: error) }
+        func handlerRemoved(context: ChannelHandlerContext) { output.finish() }
+    }
+
+    func handlerAdded(context: ChannelHandlerContext) {
+        let channel = context.channel
+        channel.setOption(ChannelOptions.autoRead, value: false).whenComplete { result in
+            switch result {
+            case .success: channel.read()
+            case .failure(let error):
+                channel.pipeline.fireErrorCaught(error)
+                channel.close(promise: nil)
+            }
+        }
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        pending += unwrapInboundIn(data).data.readableBytes
+        context.fireChannelRead(data)
+    }
+
+    func channelReadComplete(context: ChannelHandlerContext) {
+        context.fireChannelReadComplete()
+        if pending == 0 { context.read() }
+    }
+
+    func consumed(_ count: Int, on channel: Channel) {
+        channel.eventLoop.execute {
+            // Some bytes may already have been queued before handlerAdded.
+            self.pending = max(0, self.pending - count)
+            if self.pending == 0, channel.isActive { channel.read() }
         }
     }
 }

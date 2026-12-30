@@ -47,15 +47,23 @@ extension MainView {
         // iPad/Catalyst/visionOS: Update terminals in tabs where AI Agent sidebar visibility changed
         let changedTabs = oldValue.symmetricDifference(newValue)
         for tab in terminals where changedTabs.contains(tab.id) {
-            let isActive = newValue.contains(tab.id)
+            let isCurrent = terminals.indices.contains(selectedTabIndex) && tab.id == terminals[selectedTabIndex].id
+            let sidebarOpen = newValue.contains(tab.id)
+            // The current tab's chat may have moved to the sheet (compact layout).
+            let sheetOpen = isCurrent && showAIAgentOverlay
             for terminalView in tab.splitTree.terminalLeaves {
-                terminalView.setAIAgentOverlayActive(isActive)
+                #if targetEnvironment(macCatalyst)
+                // Mac keeps AI mode for Escape routing.
+                terminalView.setAIAgentOverlayActive(sidebarOpen || sheetOpen)
+                #else
+                // The sidebar leaves the terminal on screen and usable.
+                terminalView.setAIAgentSidebarOpen(sidebarOpen)
+                if sheetOpen { terminalView.setAIAgentOverlayActive(true) }
+                #endif
             }
 
             // Return focus to terminal when sidebar is dismissed for the current tab
-            if !isActive,
-               terminals.indices.contains(selectedTabIndex),
-               tab.id == terminals[selectedTabIndex].id {
+            if !sidebarOpen, !sheetOpen, isCurrent {
                 if let terminal = tab.focusedTerminal {
                     _ = terminal.becomeFirstResponder()
                 }
@@ -84,59 +92,20 @@ extension MainView {
         }
     }
 
-    func handleOnAppear() {
-        LaunchSignposts.event("mainView.onAppear.\(windowId)")
-        updateWindowFocusState()
-
-        // Restore the docked sidebar if it was pinned: `tabSidebarPinned`
-        // persists but `showingTabSwitcher` does not, so re-assert it here.
-        // The docked instance does not auto-focus its search field
-        // (VerticalTabSidebar.isDocked), so this never steals the keyboard.
-        if tabSidebarPinned && canPinTabSidebar && !showingTabSwitcher {
-            showingTabSwitcher = true
+    // Repeated appearances must respect any toggle made since launch.
+    func initializeTabSidebar(from state: SerializableWindow?) {
+        guard !didInitializeTabSidebar else { return }
+        didInitializeTabSidebar = true
+        guard tabSidebarPinned else { return }
+        let visible = state?.dockedTabSidebarVisible ?? true
+        dockedTabSidebarVisible = visible
+        if tabSidebarUsesDockedPresentation {
+            showingTabSwitcher = visible
         }
-        // Register with WindowStateManager for state persistence
-        WindowStateManager.shared.registerWindow(windowId: windowId) { [self] in
-            self.serializeWindowState()
-        }
-        TerminalWindowRegistry.register(
-            tabsModel,
-            windowId: windowId,
-            refreshSelectionAfterMutation: { [self] allowFocus in
-                refreshSelectionAfterExternalTabMutation(allowFocus: allowFocus)
-            },
-            rebindTabCallbacks: { [self] tab in
-                rebindWindowScopedCallbacks(for: tab)
-            }
-        )
-        TerminalWindowRegistry.updateSceneSessionId(windowSceneSessionID, for: windowId)
+    }
 
-        // Register this window's tabs so tmux control mode reconcile actions
-        // (routed via the viewer-owner surface) can map windows->tabs here.
-        TmuxWindowRegistry.register(tabsModel, windowId: windowId)
-
-        // Seed every existing pane from the selected-tab source of truth. This
-        // covers windows whose restored/attached selection remains unchanged,
-        // so SwiftUI never emits the selection onChange that would otherwise
-        // deliver the initial hidden state.
-        DispatchQueue.main.async { [self] in
-            reconcileSurfaceOcclusion(reason: "onAppear")
-        }
-
-        // Agent inbox: the attention center reconciles its per-pane
-        // monitors against every registered window's tabs.
-        AgentAttentionCenter.shared.ensureStarted()
-
-        // Subscription usage rides on agent presence from the center above.
-        AgentUsageCenter.shared.ensureStarted()
-
-        // Background effects with Text Avoidance resolve the focused terminal
-        // through this closure; re-installed on focus gain so the last-focused
-        // window wins when several are visible.
-        TextAvoidanceFocus.install(windowId: windowId) { [weak tabsModel] in
-            tabsModel?.selectedTab?.focusedTerminal
-        }
-
+    /// Register after setupNotificationObservers drains any previous tokens.
+    func setupTabTransferObservers() {
         let tabTransferObserver = NotificationCenter.default.addObserver(
             forName: .tabTransferEmptiedWindow,
             object: nil,
@@ -169,9 +138,71 @@ extension MainView {
                 for controller in HerdrController.all where controller.hostWindowId == windowId && controller.tabOrderDeferredForDrag {
                     controller.reorderTabs()
                 }
+                for controller in HerdrCoreController.all where controller.hostWindowId == windowId && controller.tabOrderDeferredForDrag {
+                    controller.orderTabs()
+                }
             }
         }
         observerBag.track(tabTransferDragObserver)
+    }
+
+    func handleOnAppear() {
+        LaunchSignposts.event("mainView.onAppear.\(windowId)")
+        // Before any pane connects: remote screen panes find their window's
+        // trust prompts through this.
+        MainAlertController.attach(alerts, toWindow: windowId)
+        updateWindowFocusState()
+
+        // Register with WindowStateManager for state persistence
+        WindowStateManager.shared.registerWindow(windowId: windowId) { [self] in
+            self.serializeWindowState()
+        }
+        TerminalWindowRegistry.register(
+            tabsModel,
+            windowId: windowId,
+            refreshSelectionAfterMutation: { [self] allowFocus in
+                refreshSelectionAfterExternalTabMutation(allowFocus: allowFocus)
+            },
+            rebindTabCallbacks: { [self] tab in
+                rebindWindowScopedCallbacks(for: tab)
+            }
+        )
+        TerminalWindowRegistry.updateSceneSessionId(windowSceneSessionID, for: windowId)
+
+        // Register this window's tabs so tmux control mode reconcile actions
+        // (routed via the viewer-owner surface) can map windows->tabs here.
+        TmuxWindowRegistry.register(tabsModel, windowId: windowId)
+
+        // Wire warm-tab LRU eviction and rapid key-repeat scrubbing settle hooks.
+        tabsModel.onWarmTabEvicted = { [self] evictedID in
+            occludeTabIfNoLongerShown(evictedID)
+        }
+        tabsModel.onRapidTabSwitchSettled = { [self] originID, destID in
+            commitSelectedTabChange(oldValue: originID, newValue: destID)
+        }
+
+        // Seed every existing pane from the selected-tab source of truth. This
+        // covers windows whose restored/attached selection remains unchanged,
+        // so SwiftUI never emits the selection onChange that would otherwise
+        // deliver the initial hidden state.
+        DispatchQueue.main.async { [self] in
+            reconcileSurfaceOcclusion(reason: "onAppear")
+        }
+
+        // Agent inbox: the attention center reconciles its per-pane
+        // monitors against every registered window's tabs.
+        AgentAttentionCenter.shared.ensureStarted()
+
+        // Subscription usage rides on agent presence from the center above.
+        AgentUsageCenter.shared.ensureStarted()
+        PaneImageCenter.shared.ensureStarted()
+
+        // Background effects with Text Avoidance resolve the focused terminal
+        // through this closure; re-installed on focus gain so the last-focused
+        // window wins when several are visible.
+        TextAvoidanceFocus.install(windowId: windowId) { [weak tabsModel] in
+            tabsModel?.selectedTab?.focusedTerminal
+        }
 
 #if STANDALONE && targetEnvironment(macCatalyst)
         if windowId == "visor" {
@@ -184,6 +215,9 @@ extension MainView {
         }
 #endif
         
+        #if targetEnvironment(macCatalyst)
+        let shouldReopen = !isVisorWindow && ClosedLocalTabs.shared.consumeWindowRequest()
+        #endif
         // Check for pending restoration
         if terminals.isEmpty,
            TabTransferCoordinator.shared.claimPendingTransfer(
@@ -212,6 +246,7 @@ extension MainView {
             // as restored — so it must be read exactly once and the value
             // reused (a second call returns nil and would skip restore).
             let pendingState = WindowStateManager.shared.getPendingState(forWindowId: windowId)
+            initializeTabSidebar(from: pendingState)
             // Stash this window's saved size/position; it is applied exactly once
             // the scene link is live (from the WindowSceneReporter callback above,
             // or right here if the link is already up). Restoring it also triggers
@@ -219,9 +254,9 @@ extension MainView {
             // Covers both restore (savedFrame from state) and a new Cmd-N window
             // (nil → nudge-only if another window is open).
             stashPendingGeometryRestore(savedFrame: pendingState.flatMap { Self.savedFrame(from: $0) })
-            let newWindowRequest = pendingState == nil
-                ? AppIntentCoordinator.shared.claimNewWindowRequest() : nil
-            if let newWindowRequest {
+            if pendingState == nil, shouldReopen, reopenClosedTab() {
+                // Reopening after the last window closed supplies the first tab.
+            } else if pendingState == nil, let newWindowRequest = AppIntentCoordinator.shared.claimNewWindowRequest() {
                 // AppleScript `create window`: the staged request is this
                 // window's content, so skip the default local shell.
                 dispatchClaimedIntentRequests([newWindowRequest])
@@ -264,11 +299,15 @@ extension MainView {
 #else
             // Non-Catalyst path (iPad/iPhone/visionOS)
             if let savedState = WindowStateManager.shared.getPendingState(forWindowId: windowId) {
+                initializeTabSidebar(from: savedState)
                 // Mark restoration in-progress for crash detection
                 RestorationHealthTracker.shared.markRestorationStarted()
                 Ghostty.logger.info("Restoring window state: \(savedState.tabs.count) tabs")
                 restoreWindowState(savedState)
                 LaunchSignposts.event("mainView.firstShell.restored")
+            } else if let request = AppIntentCoordinator.shared.claimNewWindowRequest() {
+                // The selected profile supplies the first tab instead of the default shell or sheet.
+                dispatchClaimedIntentRequests([request])
             } else {
                 // iPad: directly open local iOS shell
                 // iPhone/visionOS: show connection sheet
@@ -282,6 +321,13 @@ extension MainView {
             }
 #endif
         }
+        // Fresh and transferred windows use the pin default. The Catalyst
+        // visor claims its state separately on first summon.
+        #if targetEnvironment(macCatalyst)
+        if !isVisorWindow { initializeTabSidebar(from: nil) }
+        #else
+        initializeTabSidebar(from: nil)
+        #endif
         // Setup notification observers
         setupNotificationObservers()
         
@@ -304,6 +350,7 @@ extension MainView {
         Task { @MainActor in
             consumePendingFileOpens()
             consumePendingIntentRequests()
+            consumePendingModalIntentRequests()
         }
     }
 
@@ -316,6 +363,9 @@ extension MainView {
         }
         #endif
         performWindowCleanup(reason: "disappear")
+        #else
+        tabsModel.onWarmTabEvicted = nil
+        tabsModel.onRapidTabSwitchSettled = nil
         #endif
     }
 
@@ -335,7 +385,11 @@ extension MainView {
         KeyboardTracker.shared.endOverlayKeyboardPreservation(owner: tabsModel)
         // The hover card lives in the window, not the view tree; take it down
         // with the window and release the tab it mirrors.
-        tabHoverPreview.hide(animated: false)
+        tabHoverPreview.resetHover()
+        tabsModel.onWarmTabEvicted = nil
+        tabsModel.onRapidTabSwitchSettled = nil
+        tabsModel.clearWarmTabs()
+        tabsModel.flushRapidTabSwitchIfNeeded()
 
         // Clean up observers. The block-based addObserver API returns tokens
         // that the legacy `removeObserver(self)` call would NOT match — those
@@ -348,6 +402,15 @@ extension MainView {
         // herdr control mode first, while this window's tabs model can still
         // take the projected tabs down with its controller.
         HerdrController.stopAll(inWindow: windowId)
+        // tmux too: its window tabs can live in other windows, and their pane
+        // surfaces must go before the gateway surface they were built from.
+        // Snapshot first; this removes projected tabs from this window as well.
+        // ROOTSHELL-TMUX (id=tmux-gateway-close-cascade)
+        let closingTabs = terminals
+        for controller in closingTabs.flatMap({ $0.splitTree.terminalLeaves.compactMap(\.tmuxController) })
+        where controller.hasProjectedWindows {
+            controller.hostWindowWillClose()
+        }
         WindowStateManager.shared.unregisterWindow(windowId: windowId)
         TerminalWindowRegistry.unregister(windowId: windowId)
         TmuxWindowRegistry.unregister(windowId: windowId)
@@ -355,7 +418,7 @@ extension MainView {
         
         // Clean up all terminals for this window
         let cleanupWindowId = windowId
-        let terminalCount = terminals.count
+        let terminalCount = closingTabs.count
         Ghostty.logger.info("MainView for window \(cleanupWindowId) cleaning up \(terminalCount) terminals, reason: \(reason)")
         
         // Terminal surfaces have a scene-specific synchronous cleanup path.
@@ -368,8 +431,13 @@ extension MainView {
         // after scene teardown has unwound, then run their normal close funnel.
         var deferredPaneCleanup: [SplitPaneView] = []
 
+        // No alert will answer the host-key or certificate prompts still
+        // queued here, or any that arrive later; reject them so their
+        // connections don't stay suspended.
+        alerts.closeWindow(windowId: windowId)
+
         // Cleanup all panes in all tabs before removing
-        for tab in terminals {
+        for tab in closingTabs {
             for paneView in tab.splitTree {
                 if let terminalView = paneView.asTerminal {
                     withdrawKeyboardInteractive(for: terminalView)
@@ -419,7 +487,7 @@ extension MainView {
     }
 
     func handleSelectedTabChange(oldValue: UUID?, newValue: UUID?) {
-        Ghostty.logger.info("onChange(selectedTabID): \(oldValue?.uuidString ?? "nil") -> \(newValue?.uuidString ?? "nil")")
+        Ghostty.logger.debug("onChange(selectedTabID): \(oldValue?.uuidString ?? "nil") -> \(newValue?.uuidString ?? "nil")")
 
         // Clear any stale drag state when tabs are selected
         if draggingTab != nil {
@@ -436,29 +504,54 @@ extension MainView {
             forceClearAppTabSwipe(reason: "tabSwitchDuringSwipe")
         }
 
+        // During rapid key-repeat scrubbing (Cmd+Shift-[ / ] held down), keep
+        // the tab bar, sidebar, and hidden-bar indicator HUD live, but defer
+        // heavy landing-only work (first responder, Ghostty focus, cold Metal
+        // wakes, tmux/herdr select, backstops) until `onRapidTabSwitchSettled`.
+        if tabsModel.isRapidTabSwitching {
+            let shouldSuppressIndicator = tabIndicator.consumeSuppressHiddenIndicator()
+            if !showsHorizontalTabs && terminals.count > 1 && !shouldSuppressIndicator {
+                tabIndicator.showBriefly(holding: tabIndicatorHold)
+            }
+            return
+        }
+
+        commitSelectedTabChange(oldValue: oldValue, newValue: newValue)
+    }
+
+    func commitSelectedTabChange(oldValue: UUID?, newValue: UUID?) {
+        var supersededSwipeSourceID: UUID?
+        if var swipe = appTabSwipeState, swipe.awaitsLandingHandoff {
+            // A committed swipe's handoff waits for its slide to land, since it
+            // stalls the settle spring; the commit's `land` replays this change.
+            if swipe.sourceTabID == oldValue, swipe.targetTabID == newValue { return }
+            // A selection that beats the landing supersedes it: the swipe's source
+            // still holds focus, so retire it below and drop the replay.
+            if swipe.targetTabID == oldValue {
+                swipe.awaitsLandingHandoff = false
+                appTabSwipeState = swipe
+                supersededSwipeSourceID = swipe.sourceTabID
+            }
+        }
+
         guard let newValue, tabsModel.selectedTabID == newValue,
               let newTab = tabsModel.tab(withID: newValue) else { return }
         let oldTab = oldValue.flatMap { tabsModel.tab(withID: $0) }
 
-        // Mark all surfaces in old tab as occluded to stop their IOSDisplayLink.
-        // While it is still displayed (the new tab hasn't drawn yet), occluding
-        // would empty its frame on screen; handleDisplayedTabChange does it.
-        if let oldTab, oldTab.id != tabsModel.displayedTabID {
+        // Mark all surfaces in old tab as occluded unless it is still displayed
+        // mid-reveal or held briefly in the warm LRU grace cache.
+        if let oldTab,
+           oldTab.id != newValue,
+           oldTab.id != tabsModel.displayedTabID,
+           !tabsModel.isWarmTab(oldTab.id) {
             for terminal in oldTab.splitTree {
                 terminal.setOcclusion(false)
             }
         }
 
-        // Mark all surfaces in new tab as visible before focusing
-        for terminal in newTab.splitTree {
-            terminal.setOcclusion(true)
-        }
-
-        // The old/new fast path above keeps switching responsive. Follow it
-        // with an authoritative sweep so any other tab that missed an earlier
-        // lifecycle/topology update cannot remain renderer-visible until the
-        // user manually visits it.
-        reconcileSurfaceOcclusion(reason: "tabSelection")
+        // Mark all surfaces in new tab as visible before focusing (idempotent
+        // no-op when `applyTabSwitch` already un-occluded eagerly or tab is warm).
+        newTab.splitTree.setOcclusion(visible: true)
 
         // Set up the focused pane reference
         var paneToFocus = newTab.focusedPane
@@ -475,8 +568,13 @@ extension MainView {
         // focusDidChange returns true only when becomeFirstResponder() succeeded
         // synchronously, meaning UIKit already auto-resigned the old terminal.
         var newFocusAcquired = false
+        // A pane created for this tab (a herdr or tmux attach) may not be in
+        // the window yet. It takes first responder once attached; resigning
+        // the old terminal first would hide and rebuild the keyboard meanwhile.
+        var newFocusAwaitsWindow = false
+        let selectionRevision = tabsModel.selectionRevision
         if let focus = paneToFocus {
-            Ghostty.logger.info("Focusing terminal at tab \(newValue.uuidString)")
+            Ghostty.logger.debug("Focusing terminal at tab \(newValue.uuidString)")
             focus.isLogicallyFocused = true
             focus.asTerminal?.shouldBecomeFirstResponderWhenReady = true
             // Initialize the gate before focusing, in case this tab's terminal
@@ -500,6 +598,10 @@ extension MainView {
             // picking a tab should refocus the terminal for typing.
             if !(showingTabSwitcher && !tabSidebarDismissesOnSelect && !tabSidebarIsDocked) {
                 newFocusAcquired = focus.focusDidChange(true)
+                // Terminals only: a remote-screen pane takes first responder
+                // once connected, and the old keyboard would show until then.
+                newFocusAwaitsWindow = !newFocusAcquired && focus.window == nil
+                    && focus.asTerminal != nil
             }
 
             // USER tab switch into a tmux window tab: sync tmux's current
@@ -514,6 +616,7 @@ extension MainView {
 
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 10_000_000) // 10ms delay
+                guard tabsModel.selectionRevision == selectionRevision else { return }
                 ghosttyApp.appTick()
             }
         }
@@ -522,17 +625,19 @@ extension MainView {
         // actually became first responder (UIKit already auto-resigned the old one)
         // The old index may now belong to a different tab after a close or
         // reorder. Only retire focus on the old identity if it still exists.
-        if let oldFocus = oldTab?.focusedPane, oldFocus !== paneToFocus {
+        let supersededFocus = supersededSwipeSourceID.flatMap { tabsModel.tab(withID: $0)?.focusedPane }
+        for oldFocus in [oldTab?.focusedPane, supersededFocus].compactMap({ $0 }) where oldFocus !== paneToFocus {
             oldFocus.isLogicallyFocused = false
             oldFocus.asTerminal?.shouldBecomeFirstResponderWhenReady = false
-            oldFocus.focusDidChange(false, skipResign: newFocusAcquired)
+            oldFocus.focusDidChange(false, skipResign: newFocusAcquired || newFocusAwaitsWindow)
         }
 
-        // Show tab indicator overlay when tab bar is hidden, unless the user
-        // selected via the vertical tab sidebar that is already visible.
+        // Show tab indicator overlay when no tab bar is on screen (setting
+        // off, or a Duo layout without one), unless the user selected via the
+        // vertical tab sidebar that is already visible.
         let shouldSuppressIndicator = tabIndicator.consumeSuppressHiddenIndicator()
-        if tabBarHidden && terminals.count > 1 && !shouldSuppressIndicator {
-            tabIndicator.showBriefly()
+        if !showsHorizontalTabs && terminals.count > 1 && !shouldSuppressIndicator {
+            tabIndicator.showBriefly(holding: tabIndicatorHold)
         }
 
         // Tab-switch occlusion + focus backstop. The imperative setOcclusion(true)
@@ -547,7 +652,6 @@ extension MainView {
         // a background) and scoped to this switch (skip if a later switch already
         // won). Idempotent: a cheap core no-op when the tab is already alive.
         let destTabID = newTab.id
-        let selectionRevision = tabsModel.selectionRevision
         LifecycleDebugLogger.shared.checkpoint("FG.tabSwitch", ms: nil, [
             ("from", oldValue?.uuidString ?? "nil"),
             ("to", newValue.uuidString),
@@ -577,12 +681,13 @@ extension MainView {
         }
     }
 
-    /// A tab a swipe, exposé or hover preview still shows is left to that
-    /// path: a committed swipe calls this for its source, a cancelled one
-    /// occludes its target.
+    /// A tab a swipe, exposé, hover preview, or warm LRU slot still holds is
+    /// left to that path: a committed swipe calls this for its source, a
+    /// cancelled one occludes its target, and warm eviction calls it on expiry.
     func occludeTabIfNoLongerShown(_ id: UUID) {
         guard tabsModel.selectedTabID != id,
               tabsModel.displayedTabID != id,
+              !tabsModel.isWarmTab(id),
               appTabSwipeState?.sourceTabID != id,
               appTabSwipeState?.targetTabID != id,
               tabHoverPreview.previewedTabID != id,
@@ -605,10 +710,8 @@ extension MainView {
         // Ghostty focus was already set when the tab was created
         if oldValue == true && newValue == false {
             pendingBrowseSelection = nil  // Clear browse selection on dismissal
-            if authenticationRetryRequest != nil {
-                authenticationRetryRequest = nil
-                reconnectConfig = nil
-            }
+            sshRetryRequest = nil
+            reconnectConfig = nil
 
             // Safety net: if no terminals exist and the tab bar is hidden,
             // re-show the sheet immediately. Without this, the user lands on an

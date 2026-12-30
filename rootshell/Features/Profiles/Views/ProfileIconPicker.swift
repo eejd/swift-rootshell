@@ -36,6 +36,8 @@ struct ProfileIconPicker: View {
         self._debouncedCustomHost = State(initialValue: initialCustomHost)
     }
 
+    private var iconAccent: Color { sheetThemeColors?.accentColor ?? .accentColor }
+
     private var trimmedSearch: String {
         searchText.trimmingCharacters(in: .whitespaces)
     }
@@ -88,7 +90,7 @@ struct ProfileIconPicker: View {
             Text("Selected:")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            ProfileIconView(icon: icon, host: trimmedHost)
+            ProfileIconView(icon: icon, tint: iconAccent, host: trimmedHost)
             Text(ProfileIconCatalog.displayName(for: icon))
                 .font(.callout.weight(.medium))
             Spacer()
@@ -141,25 +143,10 @@ struct ProfileIconPicker: View {
     }
 
     private func iconGrid(_ entries: [ProfileIconEntry]) -> some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 50))], spacing: 12) {
-            ForEach(entries) { entry in
-                iconCell(entry)
-            }
-        }
-    }
-
-    private func iconCell(_ entry: ProfileIconEntry) -> some View {
-        Button {
-            selectedIcon = entry.icon.storageString
+        ProfileIconGrid(entries: entries, selectedIcon: selectedIcon, accent: iconAccent) { icon in
+            selectedIcon = icon
             dismiss()
-        } label: {
-            ProfileIconView(icon: entry.icon, tint: .primary, size: 22)
-                .frame(width: 44, height: 44)
-                .background(selectedIcon == entry.icon.storageString ? Color.accentColor.opacity(0.2) : Color.clear)
-                .cornerRadius(8)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(entry.displayName)
     }
 
     // MARK: - Website tab
@@ -179,6 +166,7 @@ struct ProfileIconPicker: View {
             VStack(spacing: 16) {
                 ProfileIconView(
                     icon: .favicon(customHost: previewCustom.isEmpty ? nil : previewCustom),
+                    tint: iconAccent,
                     size: 48,
                     host: trimmedHost
                 )
@@ -214,7 +202,7 @@ struct ProfileIconPicker: View {
                 } label: {
                     Text("Use Website Icon")
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.readableProminent)
                 .disabled(commitDomain.isEmpty)
 
                 Text("The icon is fetched from the hostname and updates automatically. Leave the field blank to follow the profile's host.")
@@ -225,5 +213,37 @@ struct ProfileIconPicker: View {
             .frame(maxWidth: .infinity)
             .padding()
         }
+    }
+}
+
+/// A grid of catalog icons to pick one from. Icons go by their storage string.
+struct ProfileIconGrid: View {
+    let entries: [ProfileIconEntry]
+    let selectedIcon: String?
+    let accent: Color
+    let onSelect: (String) -> Void
+
+    var body: some View {
+        LazyVGrid(columns: [GridItem(.adaptive(minimum: 50))], spacing: 12) {
+            ForEach(entries) { entry in
+                cell(entry)
+            }
+        }
+    }
+
+    private func cell(_ entry: ProfileIconEntry) -> some View {
+        let isSelected = selectedIcon == entry.id
+        return Button {
+            onSelect(entry.id)
+        } label: {
+            ProfileIconView(icon: entry.icon, tint: .primary, size: 22)
+                .frame(width: 44, height: 44)
+                .background(isSelected ? accent.opacity(0.2) : Color.clear)
+                .cornerRadius(8)
+                .contentShape(.rect)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(entry.displayName)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 }

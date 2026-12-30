@@ -22,6 +22,14 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
         case shellLaunchedMosh
         case shellLaunchedTrzsz
         case vnc
+        case kvm
+        /// A type a newer build wrote; never encoded. Restore drops the pane.
+        case unrecognized
+
+        init(from decoder: Decoder) throws {
+            let raw = try decoder.singleValueContainer().decode(String.self)
+            self = ConfigType(rawValue: raw) ?? .unrecognized
+        }
     }
 
     let type: ConfigType
@@ -35,6 +43,65 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
     let shellWorkingDirectory: String?  // For shell-launched sessions
     // Optional so window state written before this field decodes as nil
     let vncConfig: VNCConfigSafe?
+    var kvmConfig: KVMConfigSafe? = nil
+    /// A browser pane. Written with `type: .local` so builds without the
+    /// browser restore a local shell there instead of failing the decode.
+    var browserConfig: BrowserConfigSafe? = nil
+
+    /// A browser pane's page and route, without credentials.
+    nonisolated struct BrowserConfigSafe: Codable, Equatable, Sendable {
+        let sessionKey: BrowserSessionKey?
+        let profileID: UUID?
+        let route: BrowserRoute?
+        let url: URL?
+        let title: String?
+        let pageZoom: Double?
+        /// A newer build's route, kept verbatim while `route` is `.unavailable`.
+        let unrecognizedRoute: Data?
+
+        private enum CodingKeys: String, CodingKey {
+            case sessionKey, profileID, route, url, title, pageZoom
+        }
+
+        init(from config: BrowserSessionConfig) {
+            sessionKey = config.sessionKey
+            profileID = config.profileID
+            route = config.route
+            url = config.url
+            title = config.title
+            pageZoom = config.pageZoom
+            unrecognizedRoute = config.unrecognizedRoute
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            sessionKey = (try? c.decodeIfPresent(BrowserSessionKey.self, forKey: .sessionKey)) ?? nil
+            profileID = (try? c.decodeIfPresent(UUID.self, forKey: .profileID)) ?? nil
+            let saved = BrowserRoute.decodeSaved(from: c, forKey: .route)
+            route = saved.route
+            unrecognizedRoute = saved.unrecognized
+            url = (try? c.decodeIfPresent(URL.self, forKey: .url)) ?? nil
+            title = (try? c.decodeIfPresent(String.self, forKey: .title)) ?? nil
+            pageZoom = (try? c.decodeIfPresent(Double.self, forKey: .pageZoom)) ?? nil
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encodeIfPresent(sessionKey, forKey: .sessionKey)
+            try c.encodeIfPresent(profileID, forKey: .profileID)
+            try BrowserRoute.encodeSaved(route, unrecognized: unrecognizedRoute, to: &c, forKey: .route)
+            try c.encodeIfPresent(url, forKey: .url)
+            try c.encodeIfPresent(title, forKey: .title)
+            try c.encodeIfPresent(pageZoom, forKey: .pageZoom)
+        }
+
+        func toBrowserConfig() -> BrowserSessionConfig {
+            var config = BrowserSessionConfig(sessionKey: sessionKey ?? .standard, profileID: profileID,
+                                              route: route ?? .automatic, url: url, title: title, pageZoom: pageZoom)
+            config.unrecognizedRoute = unrecognizedRoute
+            return config
+        }
+    }
 
     /// Mosh config with password cleared for safe persistence
     nonisolated struct MoshConfigSafe: Codable, Equatable, Sendable {
@@ -147,6 +214,8 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
         let authMethod: AuthMethodSafe
         let cachedIP: String?
         let jumpHost: JumpHostConfigSafe?
+        /// Hops after `jumpHost`. Optional for backward compat.
+        let extraJumpHosts: [JumpHostConfigSafe]?
         let hssShorthand: String?
         let cloudInstanceLabel: String?
         let agentConfig: SSHAgentConfig
@@ -166,6 +235,12 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
         /// regular.
         let herdrAutoMode: HerdrAutoMode?
         let zmxAutoEnable: Bool?
+        /// herdr-core gateway. Optional for backward compat.
+        let herdrCoreAutoEnable: Bool?
+        /// Rex on connect. Optional for backward compat.
+        let rexAutoEnable: Bool?
+        let rexServerKind: RexServerKind?
+        let rexSessionJoinMode: RexSessionJoinMode?
         let launchCommand: String?
         let launchCommandMode: SSHConfig.LaunchCommandMode?
         /// Per-connection TERM override. Optional for backward compat — older
@@ -194,6 +269,63 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             let port: Int
             let username: String
             let authMethod: AuthMethodSafe
+
+            init(tsshRelay: TSSHRelaySettings? = nil, host: String, port: Int, username: String, authMethod: AuthMethodSafe) {
+                self.tsshRelay = tsshRelay
+                self.host = host
+                self.port = port
+                self.username = username
+                self.authMethod = authMethod
+            }
+
+            init(_ jump: SSHConfig.JumpHostConfig) {
+                let jumpAuth: AuthMethodSafe
+                switch jump.authMethod {
+                case .password:
+                    jumpAuth = .passwordRequired
+                case .savedPassword:
+                    jumpAuth = .passwordRequired  // Saved password still requires password entry when restoring
+                case .key(let id):
+                    jumpAuth = .key(id)
+                case .none:
+                    jumpAuth = .none
+                case .keyboardInteractive, .unknown:
+                    jumpAuth = .passwordRequired
+                }
+                self.init(tsshRelay: jump.tsshRelay, host: jump.host, port: jump.port,
+                          username: jump.username, authMethod: jumpAuth)
+            }
+
+            /// Password left empty; key hops get the default keys as fallbacks.
+            @MainActor
+            func toJumpHostConfig() -> SSHConfig.JumpHostConfig {
+                let jumpAuth: SSHConfig.AuthMethod
+                switch authMethod {
+                case .passwordRequired:
+                    jumpAuth = .password("")
+                case .key(let id):
+                    jumpAuth = .key(id)
+                case .none:
+                    jumpAuth = .none
+                }
+
+                let jumpFallbackIDs: [UUID]?
+                if case .key(let keyID) = jumpAuth {
+                    jumpFallbackIDs = SSHKeyManager.shared.defaultKeyIDs.filter { $0 != keyID }
+                } else {
+                    jumpFallbackIDs = nil
+                }
+
+                var config = SSHConfig.JumpHostConfig(
+                    host: host,
+                    port: port,
+                    username: username,
+                    authMethod: jumpAuth,
+                    fallbackKeyIDs: jumpFallbackIDs?.isEmpty == true ? nil : jumpFallbackIDs
+                )
+                config.tsshRelay = tsshRelay
+                return config
+            }
         }
 
         init(from config: SSHConfig) {
@@ -212,6 +344,10 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             self.herdrAutoEnable = config.herdrAutoEnable
             self.herdrAutoMode = config.herdrAutoMode
             self.zmxAutoEnable = config.zmxAutoEnable
+            self.herdrCoreAutoEnable = config.herdrCoreAutoEnable
+            self.rexServerKind = config.rexServerKind
+            self.rexSessionJoinMode = config.rexSessionJoinMode
+            self.rexAutoEnable = config.rexAutoEnable ? true : nil
             self.launchCommand = config.launchCommand
             self.launchCommandMode = config.launchCommandMode
             self.terminalType = config.terminalType
@@ -235,31 +371,9 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
                 self.authMethod = .passwordRequired
             }
 
-            // Convert jump host if present
-            if let jump = config.jumpHost {
-                let jumpAuth: AuthMethodSafe
-                switch jump.authMethod {
-                case .password:
-                    jumpAuth = .passwordRequired
-                case .savedPassword:
-                    jumpAuth = .passwordRequired  // Saved password still requires password entry when restoring
-                case .key(let id):
-                    jumpAuth = .key(id)
-                case .none:
-                    jumpAuth = .none
-                case .keyboardInteractive, .unknown:
-                    jumpAuth = .passwordRequired
-                }
-                self.jumpHost = JumpHostConfigSafe(
-                    tsshRelay: jump.tsshRelay,
-                    host: jump.host,
-                    port: jump.port,
-                    username: jump.username,
-                    authMethod: jumpAuth
-                )
-            } else {
-                self.jumpHost = nil
-            }
+            // Convert jump hosts if present
+            self.jumpHost = config.jumpHost.map { JumpHostConfigSafe($0) }
+            self.extraJumpHosts = config.jumpHost.flatMap { _ in config.extraJumpHosts?.map { JumpHostConfigSafe($0) } }
         }
 
         /// Convert back to SSHConfig, leaving password empty.
@@ -299,6 +413,10 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             config.herdrAutoEnable = herdrAutoEnable ?? false
             config.herdrAutoMode = herdrAutoMode ?? .regular
             config.zmxAutoEnable = zmxAutoEnable ?? false
+            config.herdrCoreAutoEnable = herdrCoreAutoEnable ?? false
+            config.rexServerKind = rexServerKind
+            config.rexSessionJoinMode = rexSessionJoinMode
+            config.rexAutoEnable = rexAutoEnable ?? false
             config.launchCommand = launchCommand
             config.launchCommandMode = launchCommandMode ?? .afterConnect
             config.terminalType = terminalType
@@ -307,32 +425,7 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             config.initialDirectory = initialDirectory
 
             if let jump = jumpHost {
-                let jumpAuth: SSHConfig.AuthMethod
-                switch jump.authMethod {
-                case .passwordRequired:
-                    jumpAuth = .password("")
-                case .key(let id):
-                    jumpAuth = .key(id)
-                case .none:
-                    jumpAuth = .none
-                }
-
-                // Build fallback keys for jump host
-                let jumpFallbackIDs: [UUID]?
-                if case .key(let keyID) = jumpAuth {
-                    jumpFallbackIDs = SSHKeyManager.shared.defaultKeyIDs.filter { $0 != keyID }
-                } else {
-                    jumpFallbackIDs = nil
-                }
-
-                config.jumpHost = SSHConfig.JumpHostConfig(
-                    host: jump.host,
-                    port: jump.port,
-                    username: jump.username,
-                    authMethod: jumpAuth,
-                    fallbackKeyIDs: jumpFallbackIDs?.isEmpty == true ? nil : jumpFallbackIDs
-                )
-                config.jumpHost?.tsshRelay = jump.tsshRelay
+                config.jumpChain = [jump.toJumpHostConfig()] + (extraJumpHosts ?? []).map { $0.toJumpHostConfig() }
             }
 
             return config
@@ -341,14 +434,16 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
         /// Whether this config needs a password to be entered before connecting
         var needsPassword: Bool {
             if case .passwordRequired = authMethod { return true }
-            if let jump = jumpHost, case .passwordRequired = jump.authMethod { return true }
-            return false
+            return jumpHostNeedsPassword
         }
 
-        /// Whether the jump host specifically needs a password
+        /// Whether any jump host specifically needs a password
         var jumpHostNeedsPassword: Bool {
-            if let jump = jumpHost, case .passwordRequired = jump.authMethod { return true }
-            return false
+            jumpChainSafe.contains { if case .passwordRequired = $0.authMethod { return true }; return false }
+        }
+
+        private var jumpChainSafe: [JumpHostConfigSafe] {
+            jumpHost.map { [$0] + (extraJumpHosts ?? []) } ?? []
         }
 
         /// Whether the target host specifically needs a password
@@ -358,48 +453,35 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
         }
     }
 
-    /// VNC config safe for persistence. The VNC password itself is a runtime
-    /// Keychain lookup and never touches this struct; only a jump host's
-    /// inline SSH config needs stripping, routed through SSHConfigSafe.
-    nonisolated struct VNCConfigSafe: Codable, Equatable, Sendable {
+    /// KVM config safe for persistence; the device password is a Keychain lookup.
+    nonisolated struct KVMConfigSafe: Codable, Equatable, Sendable {
         let host: String
         let port: Int
-        let username: String?
-        let quality: VNCConnectionConfig.QualityMode
-        let security: VNCConnectionConfig.SecurityPreference
-        let displaySizingModeRaw: String?
-        let displayModeRaw: String?
-        let enableRemoteAudio: Bool
-        /// Optional keeps window-state decoding compatible with builds that
-        /// predate login detection. Missing values default on in live configs.
-        let promptForLoginPasswordAtLoginWindow: Bool?
-        let jump: JumpSafe
+        let username: String
+        let jump: VNCConfigSafe.JumpSafe
         let keyboardToolbar: VNCConnectionConfig.KeyboardToolbarPreference
-        /// Optional keeps window-state decoding compatible with builds that
-        /// predate the profile setting. Live configs always materialize it.
-        let automaticallyEnterFullScreen: Bool?
+        let automaticallyEnterFullScreen: Bool
+        let hostKeyboardLayout: String
+        /// Optional so sessions saved before the field still decode.
+        let reverseScrolling: Bool?
+        let computerType: KVMComputerType?
+        let automaticallyWakeDisplay: Bool?
+        let promptForHostPasswordAtLoginScreen: Bool?
+        let preDisconnectAction: KVMPreDisconnectAction?
 
-        /// Jump routing with the inline SSH config password-stripped.
-        nonisolated enum JumpSafe: Codable, Equatable, Sendable {
-            case none
-            case sshProfile(UUID)
-            case sshConfig(SSHConfigSafe)
-            case tsshProfile(UUID)
-        }
-
-        init(from config: VNCConnectionConfig) {
+        init(from config: KVMConnectionConfig) {
             self.host = config.host
             self.port = config.port
             self.username = config.username
-            self.quality = config.quality
-            self.security = config.security
-            self.displaySizingModeRaw = config.displaySizingModeRaw
-            self.displayModeRaw = config.displayModeRaw
-            self.enableRemoteAudio = config.enableRemoteAudio
-            self.promptForLoginPasswordAtLoginWindow =
-                config.promptForLoginPasswordAtLoginWindow
             self.keyboardToolbar = config.keyboardToolbar
             self.automaticallyEnterFullScreen = config.automaticallyEnterFullScreen
+            self.hostKeyboardLayout = config.hostKeyboardLayout
+            self.reverseScrolling = config.reverseScrolling
+            self.computerType = config.computerType
+            self.automaticallyWakeDisplay = config.automaticallyWakeDisplay
+            self.promptForHostPasswordAtLoginScreen = config.promptForHostPasswordAtLoginScreen
+            self.preDisconnectAction = config.preDisconnectAction.isEnabled
+                ? config.preDisconnectAction : nil
             switch config.jump {
             case .none:
                 self.jump = .none
@@ -412,10 +494,8 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             }
         }
 
-        // @MainActor: builds a live VNCConnectionConfig (MainActor type) and
-        // may build an SSHConfig via toSSHConfig(); Codable stays nonisolated.
         @MainActor
-        func toVNCConfig() -> VNCConnectionConfig {
+        func toKVMConfig() -> KVMConnectionConfig {
             let liveJump: VNCConnectionConfig.Jump
             switch jump {
             case .none:
@@ -427,25 +507,21 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             case .tsshProfile(let id):
                 liveJump = .tsshProfile(id)
             }
-            return VNCConnectionConfig(
+            return KVMConnectionConfig(
                 host: host,
                 port: port,
                 username: username,
-                quality: quality,
-                security: security,
-                displaySizingModeRaw: displaySizingModeRaw,
-                displayModeRaw: displayModeRaw,
-                enableRemoteAudio: enableRemoteAudio,
-                promptForLoginPasswordAtLoginWindow:
-                    promptForLoginPasswordAtLoginWindow ?? true,
                 jump: liveJump,
                 keyboardToolbar: keyboardToolbar,
-                automaticallyEnterFullScreen: automaticallyEnterFullScreen ?? false
-            )
+                automaticallyEnterFullScreen: automaticallyEnterFullScreen,
+                hostKeyboardLayout: hostKeyboardLayout,
+                reverseScrolling: reverseScrolling ?? false,
+                computerType: computerType ?? .mac,
+                automaticallyWakeDisplay: automaticallyWakeDisplay ?? true,
+                promptForHostPasswordAtLoginScreen: promptForHostPasswordAtLoginScreen ?? true,
+                preDisconnectAction: preDisconnectAction ?? KVMPreDisconnectAction())
         }
 
-        /// Only a jump host's SSH auth can need re-entry; the VNC password
-        /// is resolved from the Keychain at connect time.
         var needsPassword: Bool {
             if case .sshConfig(let safe) = jump { return safe.needsPassword }
             return false
@@ -605,6 +681,32 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             self.ec2ConsoleConfig = nil
             self.shellWorkingDirectory = nil
             self.vncConfig = VNCConfigSafe(from: vnc)
+
+        case .kvm(let kvm):
+            self.type = .kvm
+            self.localWorkingDirectory = nil
+            self.sshConfig = nil
+            self.moshConfig = nil
+            self.trzszConfig = nil
+            self.kubernetesConfig = nil
+            self.consoleConfig = nil
+            self.ec2ConsoleConfig = nil
+            self.shellWorkingDirectory = nil
+            self.vncConfig = nil
+            self.kvmConfig = KVMConfigSafe(from: kvm)
+
+        case .browser(let browser):
+            self.type = .local
+            self.localWorkingDirectory = nil
+            self.sshConfig = nil
+            self.moshConfig = nil
+            self.trzszConfig = nil
+            self.kubernetesConfig = nil
+            self.consoleConfig = nil
+            self.ec2ConsoleConfig = nil
+            self.shellWorkingDirectory = nil
+            self.vncConfig = nil
+            self.browserConfig = BrowserConfigSafe(from: browser)
         }
     }
 
@@ -614,6 +716,7 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
     /// toMoshConfig/toTrzszConfig). Called from `@MainActor` restore paths.
     @MainActor
     func toConnectionConfig() -> ConnectionConfig {
+        if let browserConfig { return .browser(browserConfig.toBrowserConfig()) }
         switch type {
         case .local:
             return .local(workingDirectory: localWorkingDirectory)
@@ -663,6 +766,13 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
         case .vnc:
             guard let vnc = vncConfig else { return .local() }
             return .vnc(vnc.toVNCConfig())
+
+        case .kvm:
+            guard let kvm = kvmConfig else { return .local() }
+            return .kvm(kvm.toKVMConfig())
+
+        case .unrecognized:
+            return .local()
         }
     }
 
@@ -672,11 +782,86 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             ?? moshConfig?.needsPassword
             ?? trzszConfig?.needsPassword
             ?? vncConfig?.needsPassword
+            ?? kvmConfig?.needsPassword
             ?? false
+    }
+
+    /// Endpoints the device actually dials when restoring this config, used to
+    /// pre-warm in-app Tailscale at launch without starting it for targets
+    /// reachable only from a remote bastion.
+    ///
+    /// - Plain SSH and relayed TSSH dial only the first jump hop when a jump is configured.
+    /// - Mosh and non-relayed TSSH use the SSH jump for bootstrap and then dial UDP
+    ///   directly to the target host, so both the first jump hop and target are included.
+    /// - Direct VNC/KVM dial the screen host; tunneled VNC/KVM dial only their jump's endpoints.
+    @MainActor
+    var restorableHosts: [String] {
+        var hosts: [String] = []
+        func appendSSHEndpoints(_ ssh: SSHConfigSafe, includeDirectUDPTarget: Bool) {
+            if let jump = ssh.jumpHost, !jump.host.isEmpty {
+                hosts.append(jump.host)
+                guard includeDirectUDPTarget else { return }
+            }
+            if !ssh.host.isEmpty { hosts.append(ssh.host) }
+            if let ip = ssh.cachedIP, !ip.isEmpty { hosts.append(ip) }
+        }
+        func appendLiveSSHEndpoints(_ ssh: SSHConfig, includeDirectUDPTarget: Bool) {
+            if let jump = ssh.jumpHost, !jump.host.isEmpty {
+                hosts.append(jump.host)
+                guard includeDirectUDPTarget else { return }
+            }
+            if !ssh.host.isEmpty { hosts.append(ssh.host) }
+            if let ip = ssh.cachedIP, !ip.isEmpty { hosts.append(ip) }
+        }
+        func appendRemoteScreenEndpoint(host: String, jump: VNCConfigSafe.JumpSafe) {
+            switch jump {
+            case .none:
+                if !host.isEmpty { hosts.append(host) }
+            case .sshConfig(let ssh):
+                appendSSHEndpoints(ssh, includeDirectUDPTarget: false)
+            case .sshProfile(let id):
+                if let profile = ConnectionProfileManager.shared.profile(for: id) {
+                    appendLiveSSHEndpoints(profile.sshConfig, includeDirectUDPTarget: false)
+                }
+            case .tsshProfile(let id):
+                if let profile = ConnectionProfileManager.shared.profile(for: id) {
+                    appendLiveSSHEndpoints(
+                        profile.sshConfig,
+                        includeDirectUDPTarget: profile.sshConfig.jumpHost?.tsshRelay == nil
+                    )
+                }
+            }
+        }
+        if let ssh = sshConfig { appendSSHEndpoints(ssh, includeDirectUDPTarget: false) }
+        if let mosh = moshConfig { appendSSHEndpoints(mosh.sshConfig, includeDirectUDPTarget: true) }
+        if let trzsz = trzszConfig {
+            appendSSHEndpoints(
+                trzsz.sshConfig,
+                includeDirectUDPTarget: trzsz.sshConfig.jumpHost?.tsshRelay == nil
+            )
+        }
+        if let vnc = vncConfig { appendRemoteScreenEndpoint(host: vnc.host, jump: vnc.jump) }
+        if let kvm = kvmConfig { appendRemoteScreenEndpoint(host: kvm.host, jump: kvm.jump) }
+        if let browser = browserConfig {
+            switch browser.route {
+            case .sshProfile(let id, _), .tsshProfile(let id):
+                if let profile = ConnectionProfileManager.shared.profile(for: id) {
+                    appendLiveSSHEndpoints(profile.sshConfig, includeDirectUDPTarget: false)
+                }
+            case .automatic, .tailnet, nil:
+                if let host = browser.url?.host(), !host.isEmpty { hosts.append(host) }
+            // An explicit exit starts the engine on demand without looking
+            // up the page hostname on the system network.
+            case .exitNode, .network, .liveSession, .unavailable:
+                break
+            }
+        }
+        return hosts
     }
 
     /// Display name for UI
     var displayName: String {
+        if let browserConfig { return browserConfig.title ?? browserConfig.url?.host() ?? "Browser" }
         switch type {
         case .local:
             return "Local Shell"
@@ -700,6 +885,10 @@ nonisolated struct SerializableConnectionConfig: Codable, Equatable, Sendable {
             return trzszConfig.map { "roam \($0.sshConfig.username)@\($0.sshConfig.host)" } ?? "Roam"
         case .vnc:
             return vncConfig.map { "vnc \($0.host)" } ?? "Screen Sharing"
+        case .kvm:
+            return kvmConfig.map { "kvm \($0.host)" } ?? "KVM"
+        case .unrecognized:
+            return "Unknown"
         }
     }
 }

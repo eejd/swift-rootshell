@@ -57,6 +57,13 @@ private nonisolated let _hexParseCache = OSAllocatedUnfairLock<[String: HexParse
     initialState: [:]
 )
 
+extension ColorScheme {
+    /// The appearance whose artwork and semantic colors suit a surface.
+    init(lightSurface: Bool) {
+        self = lightSurface ? .light : .dark
+    }
+}
+
 extension Color {
     /// Initialize a Color from a hex string (e.g., "#1e1e2e" or "1e1e2e")
     nonisolated init?(hex: String) {
@@ -183,8 +190,8 @@ extension Color {
         )
     }
 
-    /// Calculate relative luminance (0.0 = dark, 1.0 = light)
-    /// Uses the formula from WCAG 2.0
+    /// Gamma-encoded brightness for legacy theme layout and blending decisions.
+    /// Use ThemeContrast for linear-light text contrast.
     /// `nonisolated`: pure color math, called off the main thread by ThemeManager's
     /// background theme parse.
     nonisolated var luminance: CGFloat {
@@ -192,13 +199,18 @@ extension Color {
         var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
         uiColor.getRed(&r, green: &g, blue: &b, alpha: &a)
 
-        // Apply gamma correction and weight by human perception
         return 0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
     /// Returns true if this color is considered "light" (luminance > 0.5)
     var isLight: Bool {
         luminance > 0.5
+    }
+
+    /// The color seen where this draws at its own alpha over `backdrop`.
+    /// For measuring a surface: only the result's RGB is meaningful.
+    func composited(over backdrop: Color) -> Color {
+        backdrop.blended(toward: self, amount: UIColor(self).cgColor.alpha)
     }
 
     /// HSV saturation (0.0 = gray/white, 1.0 = fully saturated)

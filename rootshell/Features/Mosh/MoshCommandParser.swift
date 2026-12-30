@@ -9,7 +9,7 @@ import Foundation
 import os.log
 
 /// Parser for mosh/roam command-line arguments
-/// Accepts same flags as SSH plus Mosh-specific options: --predict, --predict-overwrite, --server
+/// Accepts same flags as SSH plus Mosh-specific options: --port, --predict, --predict-overwrite, --server
 @MainActor
 struct MoshCommandParser {
     private nonisolated static let logger = Logger(subsystem: "com.rootshell", category: "MoshCommandParser")
@@ -29,6 +29,7 @@ struct MoshCommandParser {
     /// Partial config when password is needed
     struct PartialMoshConfig: Sendable {
         var sshPartialConfig: SSHCommandParser.PartialSSHConfig
+        var udpPorts: MoshPortRange
         var predictionMode: MoshConfig.PredictionMode
         var predictOverwrite: Bool
         var serverPath: String?
@@ -38,6 +39,7 @@ struct MoshCommandParser {
             let sshConfig = sshPartialConfig.toSSHConfig(password: password)
             return MoshConfig(
                 sshConfig: sshConfig,
+                udpPorts: udpPorts,
                 predictionMode: predictionMode,
                 predictOverwrite: predictOverwrite,
                 serverPath: serverPath
@@ -49,7 +51,8 @@ struct MoshCommandParser {
     /// - Parameter command: Full command string (e.g., "roam -p 2222 user@host")
     /// - Returns: ParseResult with success, needsPassword, help, or error
     static func parse(command: String) -> ParseResult {
-        let tokens = tokenize(command)
+        let (tokens, unfinished) = SSHCommandLine.tokenize(command)
+        guard !unfinished else { return .error("Unterminated quote or escape") }
 
         guard !tokens.isEmpty else {
             return .error("Empty command")
@@ -71,6 +74,7 @@ struct MoshCommandParser {
 
         // Extract Mosh-specific flags before delegating to SSH parser
         // Read default prediction mode from UserDefaults, falling back to .adaptive
+        var udpPorts = MoshConfig.preferredUDPPorts
         var predictionMode = SettingsStore.shared.value(Settings.Roam.predictionMode)
         var predictOverwrite = MoshConfig.defaultPredictOverwrite
         var serverPath: String?
@@ -80,7 +84,20 @@ struct MoshCommandParser {
         while i < tokens.count {
             let token = tokens[i].text
 
-            if token == "--predict-overwrite" {
+            if token == "--port" || token.hasPrefix("--port=") {
+                let value: String
+                if token == "--port" {
+                    i += 1
+                    guard i < tokens.count else { return .error("Missing argument after --port") }
+                    value = tokens[i].text
+                } else {
+                    value = String(token.dropFirst("--port=".count))
+                }
+                guard let range = MoshPortRange(rawValue: value) else {
+                    return .error("Invalid UDP port. Use --port=N or --port=LOW:HIGH (1024–65535).")
+                }
+                udpPorts = range
+            } else if token == "--predict-overwrite" {
                 predictOverwrite = true
             } else if token == "--no-predict-overwrite" {
                 predictOverwrite = false
@@ -114,7 +131,7 @@ struct MoshCommandParser {
                     return .error("Missing argument after --server")
                 }
                 serverPath = tokens[i].text
-            } else if Self.sshFlagsWithArgument.contains(token) {
+            } else if let option = SSHCommandLine.shortOptions(token)?.option, option.value == nil {
                 // Preserve SSH options and their values while looking for the destination.
                 // SSHCommandParser remains responsible for validating a missing/invalid value.
                 filteredParts.append(String(command[tokens[i].range]))
@@ -138,13 +155,14 @@ struct MoshCommandParser {
         let normalizedCommand = filteredParts.joined(separator: " ")
 
         // Delegate to SSH parser
-        let sshResult = SSHCommandParser.parse(command: normalizedCommand)
+        let sshResult = SSHCommandParser.parse(command: normalizedCommand, bootstrap: true)
 
         switch sshResult {
         case .success(let sshConfig):
             // Wrap SSH config in Mosh config
             let moshConfig = MoshConfig(
                 sshConfig: sshConfig,
+                udpPorts: udpPorts,
                 predictionMode: predictionMode,
                 predictOverwrite: predictOverwrite,
                 serverPath: serverPath
@@ -155,13 +173,14 @@ struct MoshCommandParser {
             // Need password - return partial Mosh config
             let partialMosh = PartialMoshConfig(
                 sshPartialConfig: partialSSHConfig,
+                udpPorts: udpPorts,
                 predictionMode: predictionMode,
                 predictOverwrite: predictOverwrite,
                 serverPath: serverPath
             )
             return .needsPassword(partialMosh)
 
-        case .help:
+        case .help, .output:
             // SSH parser returned help - we handle mosh help ourselves
             return .help
 
@@ -184,58 +203,5 @@ struct MoshCommandParser {
         default:
             return nil
         }
-    }
-
-    /// SSH options that consume the next token before the destination.
-    /// Keep this aligned with SSHCommandParser's option switch.
-    private static let sshFlagsWithArgument: Set<String> = ["-L", "-R", "-p", "-l", "-J", "-i", "-o"]
-
-    private struct Token {
-        let text: String
-        let range: Range<String.Index>
-    }
-
-    /// Tokenize command string, respecting quotes and preserving source ranges.
-    private static func tokenize(_ command: String) -> [Token] {
-        var tokens: [Token] = []
-        var current = ""
-        var inQuote: Character?
-        var tokenStart: String.Index?
-
-        var index = command.startIndex
-        while index < command.endIndex {
-            let char = command[index]
-            if let quote = inQuote {
-                if char == quote {
-                    inQuote = nil
-                } else {
-                    current.append(char)
-                }
-            } else if char == "\"" || char == "'" {
-                if tokenStart == nil {
-                    tokenStart = index
-                }
-                inQuote = char
-            } else if char.isWhitespace {
-                if let start = tokenStart {
-                    tokens.append(Token(text: current, range: start..<index))
-                    current = ""
-                    tokenStart = nil
-                }
-            } else {
-                if tokenStart == nil {
-                    tokenStart = index
-                }
-                current.append(char)
-            }
-
-            index = command.index(after: index)
-        }
-
-        if let tokenStart {
-            tokens.append(Token(text: current, range: tokenStart..<command.endIndex))
-        }
-
-        return tokens
     }
 }

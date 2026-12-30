@@ -1,5 +1,54 @@
 import SwiftUI
 
+extension Notification.Name {
+    /// Posted when the app moves between Duo's inner and front displays, or first sees a hinge.
+    static let duoDisplayDidChange = Notification.Name("duoDisplayDidChange")
+}
+
+/// Counts hinge updates; a terminal may reclaim focus the system took once per fold.
+@MainActor
+enum DuoHingeEvents {
+    private(set) static var generation = 0
+    /// Lets UIKit views without the `duoLayout` environment pick per-display settings.
+    private(set) static var isFrontDisplay = false
+    private(set) static var hasHinge = false
+    /// True while `.duoDisplayDidChange` broadcasts an inner/front display switch,
+    /// not initial hinge discovery at launch.
+    private(set) static var isSwitchingDisplay = false
+    /// True while any `.duoDisplayDidChange` notification is being delivered, so
+    /// observers batch layout invalidations into a single reload after sizes update.
+    private(set) static var isBroadcastingDisplayChange = false
+
+    static func noteChange(isFrontDisplay: Bool, hasHinge: Bool) {
+        generation &+= 1
+        let hadHinge = self.hasHinge
+        if hasHinge != hadHinge {
+            self.hasHinge = hasHinge
+            if isFrontDisplay == self.isFrontDisplay {
+                postDisplayChange(switchingDisplay: false)
+            }
+        }
+        setFrontDisplay(isFrontDisplay, switchingDisplay: hadHinge && hasHinge)
+    }
+
+    static func setFrontDisplay(_ value: Bool, switchingDisplay: Bool? = nil) {
+        guard value != isFrontDisplay else { return }
+        let switching = switchingDisplay ?? hasHinge
+        isFrontDisplay = value
+        postDisplayChange(switchingDisplay: switching)
+    }
+
+    private static func postDisplayChange(switchingDisplay: Bool) {
+        let previousSwitching = isSwitchingDisplay
+        let previousBroadcasting = isBroadcastingDisplayChange
+        isSwitchingDisplay = switchingDisplay
+        isBroadcastingDisplayChange = true
+        NotificationCenter.default.post(name: .duoDisplayDidChange, object: nil)
+        isSwitchingDisplay = previousSwitching
+        isBroadcastingDisplayChange = previousBroadcasting
+    }
+}
+
 /// The navigation container is installed once for the lifetime of the scene;
 /// folding only changes its chrome, never the identity of MainView.
 /// iPhone only: on iPad this stack captures pushes from side-panel NavigationStacks.
@@ -27,6 +76,9 @@ private struct DuoSceneContext<Content: View>: View {
     @Environment(\.toolbarVerticalEdge) private var verticalEdge
     @Setting(Settings.Tabs.duoFrontDisplayMode) private var mode
     @Setting(Settings.Tabs.duoBehindCameraShowsTabs) private var showsTabs
+    @Setting(Settings.Tabs.duoInnerTabsInRail) private var tabsInRail
+    @Setting(Settings.Tabs.duoInnerHidesRailInFullScreen) private var hidesRailInFullScreen
+    @Setting(Settings.Window.fullScreenMode) private var fullScreen
     @State private var hasHinge = false
     @State private var isClosed = false
     @State private var holdsImmersiveChrome = false
@@ -36,7 +88,8 @@ private struct DuoSceneContext<Content: View>: View {
         DuoLayoutContext(
             hasHinge: hasHinge, isFrontDisplay: isClosed,
             verticalEdge: verticalEdge, frontMode: mode,
-            behindCameraShowsTabs: showsTabs
+            behindCameraShowsTabs: showsTabs, tabsInInnerRail: tabsInRail,
+            innerRailHideRequested: hidesRailInFullScreen && fullScreen
         )
     }
 
@@ -47,13 +100,18 @@ private struct DuoSceneContext<Content: View>: View {
             .onChange(of: layoutContext.requiresImmersiveChrome, initial: true) { _, required in
                 setImmersiveChrome(required)
             }
-            .onAppear { setImmersiveChrome(layoutContext.requiresImmersiveChrome) }
+            .onAppear {
+                setImmersiveChrome(layoutContext.requiresImmersiveChrome)
+                // Pushes disappear this root too; the fold state outlives them.
+                DuoHingeEvents.setFrontDisplay(isClosed)
+            }
             .onDisappear { setImmersiveChrome(false) }
             .onHingeChange { _, update in
                 // Status selects a user preference; layout still comes from
                 // reserved regions, never from the continuous hinge angle.
                 hasHinge = update.hinge != nil
                 isClosed = update.hinge?.status == .closed
+                DuoHingeEvents.noteChange(isFrontDisplay: isClosed, hasHinge: hasHinge)
             }
     }
 
@@ -116,13 +174,15 @@ struct DuoWorkspaceGeometry<Content: View>: View {
             divisions = expanded.reservedRegions(kind: .division, layoutDirectionBehavior: .fixed).map(\.frame)
         }
         #endif
-        return .resolve(
+        var layout = DuoWorkspaceLayout.resolve(
             bounds: CGRect(origin: .zero, size: expanded.size), safeFrame: safeFrame,
             occlusions: occlusions, divisions: divisions, context: context,
             headerHeight: headerHeight, rightToLeft: layoutDirection == .rightToLeft,
             occlusionContentFrames: occlusionContentFrames,
             headerTopLimit: headerTopLimit.map { $0 - frame.minY }
         )
+        layout.safeAreaTop = safe.frame(in: .global).minY
+        return layout
     }
 }
 

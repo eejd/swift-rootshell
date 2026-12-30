@@ -17,6 +17,8 @@ import Foundation
 import Citadel
 import NIO
 import NIOFoundationCompat
+import NIOSSH
+import os
 #endif
 
 /// One-shot race between a blocking call and a deadline.
@@ -105,11 +107,61 @@ enum RemoteExecProbe {
         #endif
         if TmuxController.gatewayTrzszSession(for: sessionOwner.session) != nil { return true }
         #if canImport(Citadel)
-        if let citadel = sessionOwner.session as? CitadelSSHSession, citadel.client != nil {
-            return true
-        }
+        if liveClient(for: sessionOwner.session) != nil { return true }
         #endif
         return false
+    }
+
+    #if canImport(Citadel)
+    /// The connected client behind a session, including an ssh or mosh that
+    /// the iOS local shell launched and now hosts.
+    static func liveClient(for session: TerminalSession?) -> SSHClient? {
+        // Mosh carries no exec channel, but the SSH connection that spawned
+        // mosh-server is retained for exactly this probe.
+        if let mosh = session as? MoshSession { return mosh.controlClient }
+        if let citadel = session as? CitadelSSHSession { return citadel.client }
+        #if !targetEnvironment(macCatalyst)
+        if let local = session as? LocalShellSession {
+            if let mosh = local.embeddedMoshSession { return mosh.controlClient }
+            if let citadel = local.embeddedSSHSession as? CitadelSSHSession { return citadel.client }
+        }
+        #endif
+        return nil
+    }
+    #endif
+
+    /// A byte stream to a Unix socket on the host behind `sessionOwner`,
+    /// as a stream-local channel on the connection the pane already holds
+    /// (its SSH client or its tssh transport). Resolved on every call, so a
+    /// pane that reconnected dials through its new connection.
+    static func openUnixSocket(_ path: String, on sessionOwner: Ghostty.TerminalView) async throws -> any AsyncBytePipe {
+        if let trzsz = TmuxController.gatewayTrzszSession(for: sessionOwner.session) {
+            return try await trzsz.dialUnixSocket(path)
+        }
+        #if canImport(Citadel)
+        if let client = liveClient(for: sessionOwner.session) {
+            // The initializer runs on the channel's event loop, where the
+            // pipe must be installed; it comes back through a lock box.
+            let box = OSAllocatedUnfairLock<NIOChannelBytePipe?>(initialState: nil)
+            let channel = try await client.createDirectStreamLocalChannel(
+                using: SSHChannelType.DirectStreamLocal(socketPath: path)
+            ) { channel in
+                do {
+                    let pipe = try NIOChannelBytePipe.install(on: channel)
+                    box.withLock { $0 = pipe }
+                    return channel.eventLoop.makeSucceededVoidFuture()
+                } catch {
+                    return channel.eventLoop.makeFailedFuture(error)
+                }
+            }
+            guard let pipe = box.withLock({ $0 }) else {
+                try? await channel.close()
+                throw ProbeError.notConnected
+            }
+            return pipe
+        }
+        #endif
+        throw ProbeError.notConnected
     }
 
     /// Runs `command` on the host behind `sessionOwner`'s session and returns
@@ -214,29 +266,21 @@ enum RemoteExecProbe {
         // LIVE connections only. Opening a connection of our own for a
         // background probe would cost an extra authentication, and on a host
         // with 2FA it would prompt the user out of nowhere.
-        guard let session = sessionOwner.session as? CitadelSSHSession,
-              let client = session.client
-        else {
+        guard let client = liveClient(for: sessionOwner.session) else {
             throw ProbeError.unsupportedSession
         }
 
-        let cap = maxResponseBytes
-        let deadline = timeout
-
-        return try await withThrowingTaskGroup(of: String.self) { group in
-            group.addTask { @Sendable in
-                let buffer = try await client.executeCommand(command, maxResponseSize: cap)
+        do {
+            // Not a task group, for the reason given above: opening a channel
+            // on a dead connection ignores cancellation too.
+            return try await withTimeout(seconds: timeout) {
+                let buffer = try await client.executeCommand(command, maxResponseSize: maxResponseBytes)
                 // Tolerant decode, matching session discovery: a truncated
                 // response should still parse to whatever arrived intact.
                 return String(decoding: Data(buffer: buffer), as: UTF8.self)
             }
-            group.addTask { @Sendable in
-                try await Task.sleep(for: .seconds(deadline))
-                throw ProbeError.timedOut
-            }
-            let first = try await group.next()!
-            group.cancelAll()
-            return first
+        } catch is TimeoutError {
+            throw ProbeError.timedOut
         }
         #else
         throw ProbeError.unsupportedSession

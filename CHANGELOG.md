@@ -3,6 +3,1518 @@
 All notable changes to the rootshell app for iPhone, iPad, Vision Pro, and Mac, newest first.
 Versions are listed as `release-build`, matching the version shown in Settings, About.
 
+## 1.0.22-203 - December 28, 2026
+
+### Image Previews for Coding Agents
+
+- When **Claude Code, Codex, pi, Oh My Pi, or Antigravity** views or creates an image, a thumbnail appears in the corner of its pane. Tap it, press **Cmd-Y**, or use the **Images** toolbar key to browse the session’s images, even after the files are deleted.
+- Previews work over SSH, tssh, Mosh, tmux, Rex, and Rootplex, and in local Mac panes.
+- Previews are **off by default**. Turn on **Show Image Previews** in Settings > Terminal > Coding Agents.
+
+### Cursor
+
+- In Settings > Appearance > Cursor, **Corners** draws brackets around the character and **I-Beam** draws a bar with serifs. **Roundness** softens any shape, up to a full pill.
+- Turn off **Let Apps Change Shape** to keep your chosen cursor shape in Vim and other apps.
+- **Inactive Cursor** sets how the cursor looks in unfocused panes. Choose Hollow, Faded, Underline, or Hidden.
+- **Cursor Line** tints the current row except in full-screen apps. **Shadow** helps the cursor stand out on busy backgrounds.
+- **Match Text** gives the cursor the color of the text under it. **Keep Cursor Visible** switches to the text color only where the cursor would blend in.
+
+### Panes and Tabs
+
+- **Inactive split panes** are now dimmed by default. To turn off **Dim Inactive Panes**, go to Settings > Appearance > Window > Panes & Padding.
+- The new **Equalize Panes** toolbar key is in the drawer by default. To prevent accidental double-taps from resizing panes, turn off **Equalize Panes from Divider** in Settings > Terminal.
+- **Tab swipes** from a split pane no longer end abruptly.
+
+### Touch and Keyboard
+
+- **Custom keys and swipes** that use Command now run app shortcuts. You can choose from over 500 icons for custom keys.
+- After you swipe the keyboard away, **pinch zoom** and the **trackpad cursor** work in the space it leaves behind.
+
+### herdr-core
+
+- The sidebar and gateway group terminals by the **spaces and tabs** in the Herdr app. You can start a terminal in a space and kill a terminal from its tab menu. Thanks to @appaquet.
+
+### Connections and Passwords
+
+- **Edit & Retry** can save changes to the original SSH profile. Thanks to @jvanderen1.
+- **Credential requests** no longer open a blank sheet. You can save a password for a prompt on this device and send it with Face ID, Touch ID, or your passcode. Thanks to @unphased.
+- The **password prompt** for restored SSH sessions now accepts typing.
+
+### YubiKey
+
+- Deleting a **PIV key** now requires firmware 5.7 or later. After deletion, rootshell checks that the private key is gone.
+- Keys with an **unknown PIN policy** ask for the PIN every time.
+
+### iOS Local Shell
+
+- Updated to **Vim 9.2.1617** and **Neovim 0.13.1-dev**. Opening a file could previously run commands hidden in the file or in its folder’s name.
+- **Vim** fixes CVE-2026-160589 through CVE-2026-160593 and CVE-2026-160641.
+- **Neovim** fixes CVE-2026-154491, CVE-2026-155329, CVE-2026-155333, CVE-2026-155335 through CVE-2026-155337, CVE-2026-160589, CVE-2026-160592, and CVE-2026-160593.
+- Crafted file names can no longer insert commands through **Tab completion**. Control characters in **Wi-Fi names** no longer reach the terminal. Thanks to @schwartz1375.
+- Crafted **Git repositories** can no longer inject commands into scripts or make Git delete files outside the repository. Deeply nested tags no longer crash `git show`.
+- **libarchive 3.8.12** fixes a RAR bug that could leak memory contents into extracted files. Using archive tools in several tabs no longer causes a crash.
+- `scp` now skips dotfiles when you use `*`, like OpenSSH.
+
+### Security
+
+- In **tmux**, crafted folder names can no longer run commands when you use **Open in Folder**. Thanks to @schwartz1375.
+- If a host certificate lists no host names, the **VPN** now checks its key against the pinned host key. A trusted certificate authority’s signature alone is no longer enough. Thanks to @schwartz1375.
+- Control characters in **reconnect messages** no longer reach the terminal. Thanks to @schwartz1375.
+- In the **direct download** version for Mac, the SSH agent now blocks a way for servers to bypass host restrictions on keys. It rejects `ssh-add -h` instead of silently ignoring the restriction.
+- **SSHFP records** now work with post-quantum host keys. Conflicting records are no longer trusted.
+
+### Other Changes
+
+- When a move on the same **SFTP server** replaces an item, rootshell keeps the old item until the new one is in place.
+- **Button labels** are easier to read on pale themes.
+- **P-384 security keys** now show up with agent forwarding over tssh.
+
+## 1.0.22-202 - December 26, 2026
+
+### Reconnecting
+
+- **tmux control mode** tabs over plain SSH no longer freeze or close when you return to the app.
+- **Rex and Rootplex** tabs over plain SSH no longer get stuck on Waiting or Reconnecting after a network change or a return to the app.
+- **tssh** recovers almost immediately when you return to the app or change networks, even through jump hosts. In our tests, a tmux tab came back in 0.2 seconds instead of 4, and switching networks took 0.5 seconds instead of about 3. No server update needed.
+- **Tailscale** sessions in **rootshell Only** mode come back almost immediately after your iPhone or iPad wakes up. This could previously take 15 seconds or more.
+- Slow connections get more time before rootshell redials. When automatic retries stop, the status pill at the top shows a **Reconnect** button.
+
+### Pane Swipes
+
+- **Swipes switch tabs by default.** To move between split panes, choose **Panes** in Settings > Terminal > Swipe Gestures.
+- Pane swipes follow your finger. A small map shows which pane will get focus. Let go early to spring back. If you’re zoomed in, the next pane stays zoomed.
+- Hold **Shift** on a hardware keyboard during a pane swipe to switch tabs instead.
+
+### VPN Widgets on iPhone and iPad
+
+- The redesigned widgets have a single **power button** and come in new Lock Screen sizes. The medium widget also shows uptime, data usage, and the route.
+- Turn **Tailscale** on or off from the widget or Control Center in both **Whole Device** and **rootshell Only** modes.
+- An active VPN no longer shows as disconnected after ten minutes with the app closed. The widget shows when a connection fails. Tap while connecting to cancel.
+
+### ssh and scp in the iOS Local Shell
+
+- `ssh` and `scp` work in pipes, redirects, and `$(...)`. For example, `ssh host cmd > file` now writes the file **on your device**. Previously, the whole line ran on the server.
+- These commands **can’t prompt** in pipes, redirects, or `$(...)`. They need a trusted host and a key or password that works without Face ID or touch.
+- `ssh` returns the remote exit status, so `&&` and `||` work.
+- Added support for `-N`, `-D`, `-T`, `-n`, `-4`, `-6`, `-G`, `-Q`, `-V`, options after the host, and `ssh://` and `scp://` addresses.
+- `scp -l` now limits transfer speed in Kbit/s. Interrupted transfers report an error.
+- **Unsupported options** such as `ServerAliveInterval` and `StrictHostKeyChecking=no` now stop the command with an error. This also applies to `mosh` and `tssh`.
+- `scp` and `croc` resolve relative paths correctly after `cd`. The `~` shortcut works in `scp`, `croc`, `imgcat`, `git`, and `rex cp`.
+
+### YubiKey
+
+- **PIV keys** set to **Every Use** now ask for the PIN every time.
+- Saved passwords are no longer offered in security key PIN fields.
+
+### File Manager Keyboard Shortcuts
+
+- **Left Arrow** goes to the enclosing folder and **Right Arrow** opens the selected folder. Page Up, Page Down, Home, and End work, and folders remember your place.
+- **Shift-Tab** now switches panes instead of going up a folder.
+
+### Rex and Rootplex
+
+- **Auto-hide Server Tab** in Settings > Multiplexers > rootplex & Rex hides the server’s own tab while its sessions are open. It’s off by default.
+- **Font sizes** set by pinching are kept when you relaunch the app.
+- **Key bindings** can use the mouse wheel or trackpad with a modifier held down and can change font size. Thanks to @unphased.
+
+### Multiplexer Settings
+
+- **Settings > Multiplexers** is now one short list. Each multiplexer has its own page for discovery, auto-start, and control mode, and longer explanations moved to **Multiplexer Tips**.
+- A **herdr** or **zmx** session name that can’t be used for auto-start now shows a warning. Previously, the default name was used without telling you.
+
+### Text Size
+
+- **Pinch zoom** is faster in Claude Code and other apps that use fallback fonts. It keeps your place in scrollback and no longer scrolls or hides the keyboard.
+
+### Screen Sharing
+
+- Fixed an issue that sometimes shrank the remote screen to a tiny image in **High Performance** mode with **Match Client**.
+- **Tight encoding** draws faster and shows the correct colors in gradients.
+- Video recovers better from lost packets. Thanks to @zipleen and @Kh05ifr4nD.
+
+### Touch Keyboard
+
+- **Neon Grid** is a live scene that reacts to typing. Adjust it with the **Neon Brightness** slider. **Beige Box** has 3D keys.
+- **Ctrl, Alt, and Command** on the keyboard toolbar now work with letters typed on Chinese keyboards such as Pinyin. The shortcut is sent when you commit the letter. Thanks to @feiyehua.
+
+### Other Changes
+
+- Fixed a **Neovim** crash in the iOS Local Shell with plugins that use background threads.
+- Where required by law, including in California starting January 1, 2027, the **App Store** version asks Apple for your age range at launch. You may see Apple’s prompt. The app discards the answer and all features stay the same.
+
+## 1.0.22-201 - December 23, 2026
+
+### iOS Local Shell
+
+- **Neovim 0.13** is built in on iPhone and iPad. Run `nvim`. It has Lua, highlighting for 30 languages, and the same language servers as Helix and Vim.
+- Neovim config goes in `~/.config/nvim`, and **LazyVim** works. Plugins that need FFI, native modules, or desktop programs don’t. Plugins can read the app’s data, so only install ones you trust. See the [Neovim setup guide](https://github.com/kitknox/rootshell/blob/main/docs/neovim.md).
+- A command **waiting for input** or running `tail -f` no longer holds up other tabs. Ctrl-C stops `awk` and `sed` loops.
+- In **scripts**, Ctrl-D ends input and big pastes no longer freeze the app. Redirects apply in the order written, and `>&` accepts names with spaces.
+- `git clone -b` accepts tags. `--filter=blob:none` is accepted but downloads everything.
+
+### Background Effects
+
+- **Solar** is a realistic sky and sea with seabirds and a humpback whale. It follows the real weather at your location or a chosen city. Text now runs over the water unless you turn on **Reserve Space for Ocean**.
+- **Aquarium** has new fish, corals, and plants, and opens on one of six reefs each launch.
+- **Jellyfish** has five species in 3D, a Species picker, and a Natural color mode.
+- **Butterflies** has seven real species that steer around text and land on a wildflower. **Field Guide** shows their natural colors.
+- The **Key Repeat** hands in Settings are rebuilt in 3D.
+
+### Slow and Unstable Connections
+
+- **Typed text** no longer keeps disappearing on slow, lossy links in SSH, tssh, tmux, herdr, and Rex panes.
+- **tssh** now keeps what you type while the server is out of reach and sends it on reconnect. To go back, turn on **Discard Input While Offline**.
+- **Connection banners** no longer flicker, and Mosh’s shows sooner. Brief gaps no longer make tssh redraw the screen.
+
+### Text Size and Selection
+
+- **Pinch zoom** is smooth instead of jumping whole points. Font size keys step by 5%.
+- **Selection handles** and the Copy menu follow the selection as the screen scrolls or changes, and go away with it. Typing clears the selection.
+
+### Rex, Rootplex, and Splits
+
+- The **session picker** also lists servers saved with `hosts add` whose socket is on the machine you’re connected to. Reconnecting returns to the same server.
+- **Keyboard focus** follows the server’s focused pane within a tab, so Lua key actions can move it.
+- In every kind of tab, **moving between splits** no longer misses or skips a pane in nested layouts.
+
+### YubiKey and Keys
+
+- **YubiKey** has its own row in Settings > Connections, with a new status card and keys grouped by YubiKey.
+- **Prompts** draw and name your key and say whether they want the PIV or FIDO2 PIN. A wrong PIV PIN on a plugged-in YubiKey can be retried.
+- **SSH and GPG keys** share one badge style. Hybrid keys show both algorithms.
+
+### AI Agent
+
+- **Claude Opus 5.6 and Sonnet 5.6** replace 5.5. On Bedrock outside the US and Canada they use AWS’s global profile, so requests that stayed in the EU, Japan, or Australia may now be processed in any region.
+- The **temperature slider** works for custom providers and is gone where models ignore it.
+
+### Settings
+
+- **Screen Sharing** is reorganized into Pointer, Gestures, and Keyboard pages, with a table of what each gesture does. Your settings are unchanged.
+- On **iPhone Duo**, every level of Settings has a Close or Done button, except screens with their own Save or Cancel.
+- A one-time tip shows that holding the **hide keyboard key** keeps the keyboard hidden.
+- **Show Remote Ports** now comes up in Settings search.
+
+### Mac
+
+- In the **direct download** version, **Install on Quit** checks right away and downloads in the background without asking. Settings says if an update needs a newer macOS. Thanks to @jvanderen1.
+- With 10 or more **idle local tabs**, CPU use fell by about half in testing. Thanks to @jvanderen1.
+
+## 1.0.20-200 - December 21, 2026
+
+### Saved Passwords and Face ID
+
+- Fixed **repeated Face ID prompts** at launch and when returning to the app with a saved SSH password that requires Face ID. Finding your saved passwords no longer asks for authentication.
+- The **saved password list** is kept if the Keychain can’t be read.
+
+### YubiKey
+
+Please read this section if you made post-quantum keys in build 199.
+
+- **ML-DSA-87 + P-384 keys** now require YubiKey firmware 5.4.3 or later. On older firmware, including YubiKey 4, changing PIV data stored ahead of a key this large can crash the YubiKey’s PIV app and lose data. **Generate recommended SSH key set** creates only a P-384 key there.
+- If you already made one on **older firmware**, use this build, not 199, to delete or replace it. It now removes the parts in a safe order.
+- Post-quantum keys that other tools stored without a PIN can be deleted or replaced.
+
+### Stalled Connections
+
+- Panes now say when they are **waiting for or reconnecting to** tmux, herdr, herdr-core, Rex, or Rootplex. Remote panes show **No network connection** as soon as the device goes offline. Healthy connections stay quiet.
+- Returning to the app retries right away instead of waiting out an earlier delay. **Rex and Rootplex** also retry when the network comes back.
+- **tssh** no longer misses a disconnect or exit that arrives while the app is resuming, and its banner stays until the server answers. tssh sessions started from the local shell now pause and resume with the app.
+
+### herdr and tmux
+
+- Two gateways attached to the same **herdr** session in one window no longer show every tab twice. One stays attached and the other returns to its shell.
+- Closing the window that started a **tmux control mode** session now closes its tabs in other windows, which could crash if opened. The session keeps running on the server.
+
+### Language Servers on iPhone and iPad
+
+- **Swift and Rust** files are checked with the rest of their module or crate, so names from other files are no longer reported as missing. A note says when a file can only be partly checked.
+- **TypeScript** servers no longer stop after 15 idle minutes or 32 MB of output. In the file manager’s editor, the three most recently used tabs keep a server running and others restart when you return.
+- Fixed Rust error positions, clang notes shown as errors, and warnings on `tsconfig` comments and online JSON schemas. Developer tools can open read-only files.
+
+### iOS Local Shell
+
+- `sort` no longer duplicates data in some files without a final newline. `grep` no longer misses some matches with `-w`, `-o`, or color.
+- Fixed crashes in `awk`, `grep`, `tail -r`, `tr`, `diff`, `xargs`, `gzip`, `uncompress`, and `alias`, and leaks in `awk`, `tail`, `gzip`, and `xargs`.
+- Piping `xz` into another `xz` command no longer crashes or hangs, and `xz` no longer leaves files open.
+- **jq 1.8.2** includes security fixes.
+
+### Performance
+
+- Connecting, editing profiles, and iCloud sync no longer hold up the app while saved credentials are checked for **VPN profiles**.
+
+### Other Fixes
+
+- In the **direct download** version for Mac, an invalid visor hotkey value no longer crashes every launch.
+- An **MCP approval prompt** answered in one window closes in all of them. Answering twice no longer crashes. Prompts also close when they time out or the client disconnects.
+- Cloud, Tailscale, and managed certificate **sign-in pages** open over the window you are using.
+- **croc** limits how far received data can expand, so a malicious relay or peer can’t use up memory.
+- Invalid ports in `ssh`, `sftp`, and `ssh-copy-id` commands show an error. **SSH config import** skips them with a warning.
+- Fixed crashes when switching headsets during dictation or voice chat, during multi-step SSH login in Files, when moving a tab with a banner showing, and when closing a local tab as its command ends.
+- Fixed crashes when copying files with very old dates over SFTP, taking voice agent screenshots while locked, opening the cursor effect gallery with Reduce Motion, rotating with the Steampunk keyboard, and using very large `git grep` and `git blame` values.
+
+## 1.0.20-199 - December 21, 2026
+
+### Post-Quantum SSH Keys on YubiKey
+
+- **Generate recommended SSH key set** now supports post-quantum SSH on YubiKey 4 and 5. It pairs hardware P-384 with ML-DSA-87. Firmware 5.7 also supports Ed25519 paired with ML-DSA-44.
+- On **firmware 6**, the set pairs hardware ML-DSA-44 with Ed25519. A separate P-384 key works with older servers.
+- rootshell creates the second signature in memory using a seed sealed on the YubiKey and protected by your PIN.
+- Import **yubikey-agent 0.2** keys from **Keys on YubiKey** without resetting the device. Turn on yubikey-agent compatibility in **New Key** to use a new key in both apps.
+
+### Language Servers on iPhone and iPad
+
+- The **file manager’s editor** now uses the same language servers as Helix and Vim. Open the `</>` menu for Completion, Quick Help, Go to Definition, References, Rename, and Format.
+- A **6 MB editor package** adds Zig, shell, Lua, Ruby, TOML, HTML, CSS, JSON, and YAML alongside TypeScript, C/C++, Python, Go, Swift, and Rust.
+
+### Rex and Rootplex
+
+- rootshell supports **API revisions 31 through 57** of Rex and Rootplex.
+- **Browse Files in Split** opens the server’s files beside the current pane. You can now drop folders to upload them. Pasted text arrives in a single paste.
+- You once again have **one minute** to undo closing a pane, window, or session.
+
+### iPhone Duo and Floating Panes
+
+- On the **iPhone Duo front display**, sheet buttons and actions for the floating tab sidebar appear in the side rail. Switching tabs shows a small pill below the camera.
+- **Floating panes** have a simpler title bar with Minimize, a menu that includes Dock Pane, and Close. You can keep using Wide View with floating panes open.
+
+### Keyboard on iPhone and iPad
+
+- In **full-screen apps**, swipe down to hide the keyboard and tap to bring it back. To disable the gesture, turn off **Hide Keyboard in Full-Screen Apps**.
+- **Letter Prediction** works on every layout with a system dictionary. Thanks to @o-borovets.
+
+### iOS Local Shell
+
+- **Git** now handles options, paths, and revisions like standard Git, with matching output and exit codes. New commands include `restore`, `grep`, `ls-tree`, and `merge-base`.
+- Fixed cases where **Git could lose work** when stashing a single path, merging over an untracked file, or cleaning a folder containing ignored files.
+- Tabs share **one command history**. Esc no longer swallows subsequent keystrokes, and `printf` writes octal and hex escapes as raw bytes.
+- In lists joined by `;`, `&&`, or `||`, each **command substitution** (`$(...)`) runs with its own command. Large output no longer hangs the shell, and Ctrl-C stops the entire line.
+- Runaway recursion stops with an error. Long pastes are much faster, and running `git` from an rc file no longer freezes the shell.
+- Fixed crashes in `printf`, `sleep`, `shift`, arithmetic, `git`, `mtr`, `croc`, `nc`, `wol`, `ping`, `telnet`, `rf`, and rc files.
+
+### Software Updates on Mac
+
+- In the **direct download** version, go to Settings > General > Software Updates to choose **Off**, **Notify Me**, or **Install on Quit** and set how often to check for updates. Thanks to @jvanderen1.
+
+### SSH and Mosh
+
+- **SFTP, scp, tunnels, and Merry** can use a saved password on hosts that only allow keyboard-interactive authentication. Merry also displays SSH challenge prompts.
+- rootshell no longer automatically saves passwords entered at a terminal `ssh` prompt. Deleted passwords stay deleted.
+- SSH reads attached option values such as `-p2222` the same way OpenSSH does. Concurrent agent signing requests no longer hang.
+- **Mosh** drops forged packets, oversized resize requests, and updates it can’t decode.
+
+### Security
+
+- A crafted backup can no longer modify files outside the fonts folder. Transfers using **scp wildcards** and drag-and-drop stay within the destination folder.
+- `rf` quotes the path it passes to your editor. **Sanitized HAR exports** now also redact API keys, tokens, and credentials in URLs.
+
+### Other Fixes
+
+- **Clipboard history and scrollback** survive temporary Keychain outages. On Mac, quitting saves the latest scrollback.
+- Large JSON bodies in **HTTP Capture** and relative server paths in the file manager no longer freeze the app.
+- Fixed crashes involving empty theme names, nested `.promptrc.toml` files, malformed SSH, YubiKey, and GPG data, and kubeconfig CA bundles.
+- Fixed crashes involving tmux, zellij, and herdr output, mouse reports, MCP requests, Mosh ports, Ctrl with accented letters, and voice playback.
+
+## 1.0.20-198 - December 19, 2026
+
+### iOS Local Shell Developer Tools
+
+- On **iPhone and iPad**, install TypeScript, esbuild, C/C++ (clang), Python, Go, Swift, and Rust under Settings > Terminal > Developer Tools or run `toolchain install --all`. The seven signed WebAssembly downloads total about 250 MB. They run offline in Apple’s WKWebView. You can build and export the output, but you can’t run it.
+- Try `tsc --noEmit main.ts`, `clang -Wall main.c -o app.wasm`, `go check main.go`, `python-check main.py`, or `swiftc -typecheck main.swift`.
+- **Helix and Vim** use the installed tools as language servers. C, C++, Python, Go, Swift, and Rust show compiler diagnostics as you type. Swift files that import SwiftUI or UIKit get syntax checks only.
+- In **Helix**, run `hx main.ts` and choose **Always** at the trust prompt. Errors appear inline. Press `Space d` to list them. TypeScript also supports completion and hover (`Space k`).
+- In **Vim**, open a file and run `:LspStart`. Use `:LspDiagnostics` to list problems and `:LspStop` to stop the server. For TypeScript and JavaScript, use `:LspHover` or add `imap <C-Space> <Plug>(RootshellComplete)` to `~/.vimrc` for completion.
+- Run `toolchain servers` in another pane to see active editor connections and errors.
+
+### Quick Connect
+
+- **Matching profiles** appear above the keyboard as you type. Tap one to connect or press Tab to fill in the form and edit it.
+- **Paste an SSH command** such as `ssh -p 2222 -J bastion user@host` to fill in the form. Quick Connect handles repeated options the same way OpenSSH does.
+- **Save & Connect** creates a named profile without saving a one-time password. Thanks to @jvanderen1.
+
+### Profiles
+
+- Profiles with **open sessions** show a count. Tap to switch to an existing session instead of opening another.
+- Use the **tag button** to filter profiles by tag. **Duplicate & Edit** opens a copy that’s saved only when you tap Save.
+- If a save or delete fails, you can now choose **Retry**.
+
+### SSH Connections
+
+- Failed connections now show the reason, such as a refused connection, timeout, or authentication failure. Choose **Retry** or **Edit & Retry** in the same pane, including floating panes.
+- Changing **jump hosts** in Edit & Retry starts a fresh session and keeps your Mosh and tssh settings.
+- If **tmux, herdr, or zmx** is missing on the server, a banner lets you know and you get a normal shell. Thanks to @jvanderen1.
+
+### Performance
+
+- On **Mac**, median time from keystroke to screen dropped from 5.4 ms to 0.85 ms with logs streaming in another split and from 8.4 ms to 1.5 ms when idle.
+- Scanning output for **program links** is up to 100 times faster. Reading heavy output from a local shell on Mac took 29–39% less time. Thanks to @jvanderen1.
+
+### Updated Components
+
+- **Vim 9.2.1547** includes security fixes for C completion, netrw, Hare filetype detection, spell files, and libvterm.
+
+### iOS Local Shell Fixes
+
+These fixes address regressions introduced with per-tab environments in build 197.
+
+- Commands see **variables exported in the tab** again. This fixes `curl` (HTTPS certificates and proxies), `jq` (`env` and `$ENV`), `rg` (`RIPGREP_CONFIG_PATH`), `xz` (`XZ_OPT`), and `tar` (`TAPE`). Color also returns to `jq` output at the end of a pipeline such as `curl URL | jq .`.
+- **Tab completion**, Git commit signing, and Helix resolve `~` to the shell’s home directory again. Helix reads its configuration and workspace trust settings from `~/.config/helix`.
+- In **Vim**, `environ()` and `$VARIABLE` completion list the tab’s variables.
+
+#### Other Local Shell Fixes
+
+- **Merry** runs commands through the iOS local shell, so pipes, redirects, `ssh`, `scp`, and `ping` work.
+- Fixed file handle leaks, slow recursive `diff`, handling of `tail` options, `date` across daylight saving time changes, and commands that could miss a timeout or Ctrl-C.
+- **git and bat** size their pagers to the pane they run in.
+
+### Other Fixes
+
+- Closing a **Rex or Rootplex** Quick Look preview returns the keyboard to the terminal.
+- After you disconnect **Tailscale** in rootshell Only mode, the Connect card at the top of VPN settings turns it back on.
+
+## 1.0.20-197 - December 18, 2026
+
+### Terminal Keyboard Layouts
+
+- The new **compact Ukrainian layout** lets you long-press г for ґ, і for ї, or є for apostrophes. Thanks to @o-borovets for contributing it.
+- Add layouts and choose a default under Settings > Terminal Keyboard > Keyboard Layouts. With two or more layouts, tap the **globe key** next to 123 to switch layouts or long-press it to pick one.
+- **Ctrl, Alt, and Command** shortcuts work with Cyrillic letters. For example, Ctrl-С sends Ctrl-C. Rex key bindings work the same way.
+- **Address, email, and ASCII-only fields** keep a Latin layout.
+- Tapping **123** while holding a toolbar modifier keeps the modifier active.
+
+### Panes and Tabs
+
+- **Move a pane to another tab** by dragging its split handle or floating title bar onto the tab. Drop it on **+** to give it a tab of its own. You can also choose **Move Pane to Tab** or **Rearrange Pane** from the pane, terminal, and sidebar menus.
+- Choose **Float** under Open As to open a new connection or saved profile in a floating pane. Floating panes now have a **Pane Options** button.
+- In the **vertical sidebar**, each split pane has its own row and context menu. Split tabs have a slim header. Shift-hover previews now work for Rex, Rootplex, and split panes.
+- **Rex and Rootplex** panes can move into a new tab or merge into an existing one. New split panes get focus automatically.
+
+### Rex and Rootplex
+
+- The redesigned **gateway** shows connection status, sessions, and tabs. Select a tab from any session or open **Options** above the keyboard.
+- **Disconnect** now asks for confirmation. If a connection fails, choose **Retry Connection**.
+- **Copy Hostname** is available on remote gateway tabs.
+
+### Profiles
+
+- **Browse Profiles** works the same way in the sidebar and the sheet. Navigate with Tab, the arrow keys, or `j` and `k`. Press Return to open a profile.
+- On **Mac and iPad**, open a profile in a new window from Open As or the context menu.
+- On **Mac**, choosing Browse Profiles with no windows open now opens the Profiles sidebar. Right-click a tab title to open its menu. Thanks to @nachocual.
+
+### Vision Pro
+
+- **On-device dictation** is available under Settings > Terminal > Dictation. Start it from the toolbar microphone, the terminal menu, or a keyboard shortcut. Audio stays on the device.
+
+### New Defaults
+
+These defaults apply only to settings you haven’t changed.
+
+- On **iPad and Mac**, panes have rounded corners and tabs use the Integrated style.
+- The **split focus border** defaults to Subtle.
+- **Git Diff** appears on the main toolbar row and **Writing Assistance** moves to the drawer. On iPad, the keys after the settings gear also move to the drawer. Tab Switcher, Arrow Joystick, and Git Diff are tinted.
+
+### iOS Local Shell
+
+- **Each tab** keeps its own environment variables, aliases, and working directory. Commands now resolve paths in the correct tab.
+- **Concurrent commands** no longer mix up options or output when you run the same command twice in a pipeline or in separate tabs. This affects `sed`, `grep`, `awk`, `sort`, `tail`, `cp`, `rm`, and more.
+- Fixed `sed -i` with `q`, leftover `sed` temporary files, `grep` context lines, handling of a quoted `|` in pipelines, and crashes in `tail`, `tee`, and `awk`.
+- **Move your scripts to `~/Documents/bin`**. The top level of Documents is no longer on `PATH`. A file in the current directory can no longer shadow a built-in command.
+- **Built-in commands** can no longer use `../` or symbolic links to reach files outside Documents and your bookmarked folders.
+
+### Updated Components
+
+- **curl 8.24.0** and **OpenSSL 3.5.10** include security fixes. curl drops NTLM support and rejects certificates without a subject alternative name.
+- **libgit2 2.0.0-rc.1** includes security fixes, faster `git status` on large repositories, and support for `core.symlinks`.
+- **Merry** remembers “Don’t ask again” for workspace trust.
+
+### Scrolling and tmux Fixes
+
+- The **scroll indicator** stays in sync as the keyboard slides away in scrollback. Toggling vertical tabs keeps the keyboard hidden in scrollback.
+- In **tmux** panes, Command+K clears the visible screen and keeps the cursor at the prompt. Thanks to @nachocual.
+
+## 1.0.20-196 - December 17, 2026
+
+### Keyboard and Scrollback
+
+- **Hide Keyboard in Scrollback** slides the keyboard and toolbar out of the way as you scroll back on iPhone and iPad. Tap the terminal to return to the prompt and bring the keyboard back. This works with the docked System Keyboard or Terminal Keyboard and any toolbar style.
+- **Hide Keyboard in Scrollback** is on by default under Settings > Terminal > On-Screen Keyboard. While it’s on, you can also enable **Resize Grid with Keyboard** to add rows when the keyboard hides and remove them when it returns. Resizing is off by default because it can cause running programs to redraw.
+- **Terminal Keyboard** switches back to letters when you press Return after typing numbers or symbols.
+- **Keyboard settings** on iPhone and iPad are now grouped under On-Screen Keyboard and Keys & Shortcuts.
+- Fixed a **layout jump** when opening Settings dismissed the Terminal Keyboard with Glass Bar selected and Use with Terminal Keyboard turned off.
+
+### Split Panes
+
+- **Zoom Pane** fills the tab with one pane. On iPhone and iPad, tap the handle at the top center of the active pane. On Mac, move the pointer near the top of a pane and click the handle. Choose Zoom Pane, then tap or click the handle again to restore the split layout. You can also long-press a local terminal pane to zoom it.
+- **Float Pane** moves the current pane above the layout. **New Floating Pane** opens a new shell. Both appear in the handle menu where supported.
+
+### Notification Sounds
+
+- **Notification Sound** adds seven sounds, each under a second long. Choose from Keycap, Droplet, Relay, Bloom, Drift, Cascade, and Beacon.
+- If you used one of the five previous sounds, rootshell automatically selects its replacement. **System Default**, **None**, and terminal bell sounds are unchanged.
+
+### iOS Local Shell
+
+- **Concurrent commands** no longer interfere with each other’s option parsing or command lookup. Background commands and pipeline stages release their session references when they finish.
+- Fixed **shell crashes** that could occur with long command names or paths containing non-ASCII characters.
+- **Vim 9.2.1536** recognizes Bats test files, adds automatic indentation for Swift, improves Swift syntax highlighting, and restores missing ConTeXt files.
+- **Vim** preserves earlier lines of a multiline completion when you type or press Backspace on the last line. Long wrapped lines draw faster with `breakindent` enabled.
+
+### Networking and Screen Sharing
+
+- Fixed a **crash** when rootshell looked up the networks behind several IP addresses at once.
+- Updated the built-in **Tailscale** client and VPN tunnel to 1.106.7.
+- **Picture in Picture** can restart as soon as you return to Screen Sharing on iPhone and iPad, even while the previous window is closing.
+
+## 1.0.20-195 - December 16, 2026
+
+### Keyboard and Scrolling
+
+- **Swap Command and Option** lets you use Command as Alt/Meta in the terminal. Press Option+C to copy a selection or Option+V to paste. System shortcuts like Command+Tab stay on Command.
+- **Mod-Tap** rules follow the swap. A rule assigned to Command takes priority over app shortcuts in the terminal. Settings shows which physical key triggers each rule.
+- **Third-party keyboards** such as EFKey now receive your Writing Assistance preference. Accepting or undoing a correction in the middle of a command preserves the text after the cursor.
+- **On iPad** with a hardware keyboard attached, rootshell more reliably detects whether the on-screen keyboard is still visible after you switch panes or close an overlay.
+- **Scroll Speed** adjusts Scroll Mode, two-finger scrolling, and the trackpad scroll strip from 0.25× to 3× in apps like tmux, Vim, and less. Turn on **Scroll Acceleration** to travel farther with a quick swipe. Shell scrollback still follows your finger.
+- **Natural Strip Scrolling** can be turned off to reverse the direction of the trackpad scroll strip.
+
+### Tabs and Panes
+
+- **Closing the active tab** returns you to a recently used tab, favoring tabs in the same group, project, or multiplexer session.
+- **Rootplex and Rex** servers can be dragged in the sidebar to move all their sessions together. Drag a session within its server to change the session order.
+- **Cursor trails** follow focus between split panes even when both cursors are at the same row and column.
+- **On iPhone Duo**, turn off Full Screen on Duo Side Rail Overflow to keep the clock and Live Activities visible. Buttons that don’t fit move into the overflow menu.
+
+### SSH and Security Keys
+
+- **USB security keys on Mac** can be selected by touch or from a list when several are plugged in. rootshell remembers your choice through PIN entry and asks you to choose again if you unplug the key.
+- **Default Keys** are tried in order if an SSH server rejects your first key. You’ll only see a Touch ID or certificate sign-in prompt for a fallback key when the server requests another key.
+- **Automatic retries** stop if you cancel authentication or encounter a security key error, preventing repeated PIN prompts.
+
+### VPN and Notifications
+
+- **The connected VPN view** groups session time, connection details, and the Disconnect button together. The traffic chart shows peak speeds and totals sent and received.
+- **The in-app Tailscale proxy** can recover after iOS suspends rootshell. If the proxy stops responding, the first local shell command that needs it can restart it.
+- **Push notifications** now use the sound you chose under Notification Sound.
+
+### Appearance and Fixes
+
+- **Day & Night** opens the theme picker on the active theme. Search results stay close to the preview, and the room updates as you highlight themes.
+- **The theme picker** respects Improve Text Contrast. Gradients more closely match your theme colors while keeping text readable over bright areas.
+- **The Glass Bar** no longer keeps the previous tab’s appearance after you switch tabs.
+- **On Mac**, Settings waits for its layout to settle before appearing. Fixed a blank theme preview on macOS 26 and missing menu icons on macOS 27.
+- Fixed a **crash on launch** that could occur if you deleted a profile before opening the browser.
+
+## 1.0.20-194 - December 14, 2026
+
+### Keyboard and Cursor
+
+- **Key Repeat** in Settings > Terminal lets you adjust the delay and rate and try them in place. On Mac, follow the system settings, set a custom rate for rootshell, or turn repeat off.
+- **Toolbar, arrow pad, and Terminal Keyboard** Delete and navigation keys have repeat controls separate from your hardware keyboard. The system on-screen keyboard keeps its existing timing. With haptics enabled, holding Backspace gives a tap for each deletion.
+- **Trackpad Scroll Strip** lets you scroll with one finger along the right edge of the terminal when the trackpad cursor is on. It defaults to Medium. Choose Narrow, Wide, or Off in Settings.
+- **Third-party keyboards** can move the cursor and edit the middle of a command without scrambling the text that follows. The system keyboard stays hidden after you tap its hide key.
+- **Neon Grid**, a Terminal Keyboard style, adds glass keys over a sunset. Press a key to light up the grid beneath it. The glow fades when you release the key.
+
+### Tab Sidebar and Duo
+
+- **Vertical tab sidebar** text and button sizes are independently adjustable. Choose Dense, Compact, or Comfortable spacing, and choose One Line, Two Lines, or Card for coding agent status, project, and branch details.
+- **On iPhone Duo**, move tabs from the top bar to the side rail on the inner display or hide the rail in full screen. Rail buttons fold into a menu when the keyboard or a Live Activity limits space.
+
+### Rex and Session Restore
+
+- **Rex panes** show the coding agent’s project even when the shell does not report its directory, plus the Git branch when available. Program icons return on reattach.
+- **On relaunch**, each window keeps its selected tab while tmux, herdr, Herdr Core, Rex, and Rootplex reconnect. If you switch tabs while waiting, the returning session leaves focus on the tab you chose.
+
+### Connections and Shell
+
+- **Mosh** supports a single UDP port or range in Roam settings, with a per-connection override. In the local shell, try `mosh --port=60060:60069 user@host`. The `-p` flag still sets the SSH port. Each active session needs one UDP port.
+- **Screen Sharing** ends the session when someone at the remote Mac disconnects you.
+- **YubiKey PIV PINs** can include letters and numbers. Use the full keyboard to enter or change a 6–8 character PIN.
+- **Apple’s Bash history restoration** works with Starship on Mac. Press Up Arrow at the first prompt to recall history while Starship’s prompt hooks stay active.
+
+### Settings and Appearance
+
+- **Settings on Mac** opens in its own window. Search keeps focus as you type, and Cmd+W closes Settings when its window is in front.
+- **Appearance** offers Static for one theme and Day & Night to switch themes with Light and Dark Mode. The picker marks the active theme and keeps terminal text from showing through.
+- **Improve Text Contrast** defaults to on for upgrades and preserves your existing or synced choice. Contrast adjustments also cover SSH key badges, status indicators, and more settings.
+- **Display fixes** remove a white flash from the iPhone status bar when opening Settings. Terminal previews, Weather, and Aquarium scale correctly across displays with different pixel densities.
+
+## 1.0.20-193 - December 13, 2026
+
+### Fonts, Contrast, and Cursor Effects
+
+- Added **Improve Text Contrast** (on by default), targeting 4.5:1+ (WCAG AA standard for legible text) across the terminal, tab bar, sidebar, File Manager, editor, HTTP Capture, AI Agent, Inbox, Clipboard Manager, keyboard/toolbar, and sheets—making light and dark themes far more usable daily. Toggle in Appearance > Font, Colors, or Quick Settings.
+- **Font Smoothing** now defaults to off on Mac for crisper text; re-enable it in Font or Quick Settings for the older thicker look. A live preview adds Text Blending (Native, Linear, Linear Corrected).
+- **Variable fonts** (including Ghostty Default) get a Weight slider; multi-weight static fonts get a Face picker in Font and Quick Settings.
+- **Appearance > Cursor** adds a live Metal gallery of all effects in your theme (tap to move, Slow Motion) plus Blaze Tapered, Blaze No Trail, Frozen, Gradient, and Rainbow.
+
+### Merry Coding Agent
+
+- On iPhone, iPad, and visionOS, type `merry` in a local shell (with Tab completion) to run Locez’s **Merry TUI coding agent** in your current folder. Runs local commands, supports `merry -r` and `merry -m`, and uses Settings > AI Assistant (ChatGPT sign-in or API keys).
+
+### Screen Sharing
+
+- On iPhone and iPad, **Picture in Picture** shows a live view-only preview (Standard/High Performance) via Display, a toolbar key, or auto-start in Settings > Connections > Screen Sharing.
+- Open **Displays** from Session or the toolbar to switch Mac displays in place with thumbnails, or All Displays (Combined) in Standard · Remote Display.
+- **Per-connection options**: Curtain Mode on Connect (needs Remote Management; warns until confirmed), Stream Resolution (100%, 50%, Auto), and Session Preference (Share Current Desktop or Log In as Configured User).
+- **Falls back to Standard** when High Performance is busy. Fixed saved password entry on the macOS lock screen.
+
+### Built-in Web Browser
+
+- Pick a **Tailscale exit node** per tab or Default Route without affecting other tabs; stops instead of falling back if unavailable.
+- Choose **Google (default), DuckDuckGo, ChatGPT, Claude, Bing, Kagi, or Startpage** in Browser settings, or prefix `@google`, `@claude`, etc. Live suggestions and autocomplete follow the tab’s route (local in private tabs) with arrow-key selection.
+- Import `.p12`/`.pfx` **client certificates** in Browser > Client Certificates; standalone Mac also uses Mac Keychain identities.
+- Set **Browser Appearance** to Light, Dark, System, or Theme in Browser or Quick Settings for chrome and websites.
+- **Reworked menus/sheets** add inline zoom, searchable day-grouped History (swipe to delete), and structured Always/Never Block rules with a host tester. Netflix plays, and tapping a collapsed address bar while scrolling keeps it expanded.
+
+### Rex
+
+- Manage **Rex sessions** with Join All, Always Join All, per-profile join overrides, Move Tab to Session, reordering, rename, collapse, and gateway keyboard navigation.
+- **Rex `init.lua` key bindings** run in rootshell. With Remote Control on (Settings > Connections > Multiplexers), scripts pick browser routes and open saved Screen Sharing panes.
+- Fixed **new Rex panes** stuck at the wrong size. Coding agent usage (Claude, Copilot, Antigravity) reads through Rex on a locked Mac.
+
+### External Displays, Duo, and Interface Fixes
+
+- **On external displays**, Screen Sharing/KVM toolbars stay full size below the preview; glass HUD controls sit inline beside the browser bar on wider screens.
+- **On iPhone Duo**, Use Wide View extends the terminal behind a dimmed rail for extra columns on both displays while keeping controls clear, persisting across tabs. Rail overflow protection now covers both displays, and Tab Exposé stays clear.
+- **Cmd+1–9 and Cmd+{/}** switch New Connection sections. Docked sidebar visibility restores per window, PIN/FIDO prompts target the focused window, iPad clipboard menus stay open, and the SSH key picker was refreshed.
+
+## 1.0.20-192 - December 11, 2026
+
+### Terminal Performance and Battery Life
+
+- **Terminal rendering** incorporates more than 1,000 upstream commits into rootshell’s libghostty fork. rootshell skips unchanged rows and frames. In a simulator test with a coding agent’s spinner, it redrew 94% fewer pixels and woke up 57% less often.
+- **Batched terminal updates** cut CPU time by 38%, GPU time by 15%, and estimated app power use by 37% in three paired simulator tests with build logs at about 60 fps.
+- **Rex panes** restore directly from server snapshots, using less CPU time and memory on attach. The pane’s screen appears first, and scrollback and images fill in afterward.
+
+### Built-in Web Browser
+
+- **Browser tabs, splits, and floating panes** let you browse alongside your terminal. Cmd+Option+B opens a browser tab. Add Shift to open a private tab that skips history and session restore. Browser panes in tmux, Rex, herdr, and herdr-core windows run on your device.
+- **Per-tab routing** works through Tailscale, an SSH or tssh profile, or an open terminal. Pin a page to Wi-Fi, cellular, or Ethernet to prevent network fallback. Pinning can bypass a system VPN.
+- **Open Terminal Links in rootshell Browser** in Settings > Connections > Browser lets you preview localhost pages through your SSH or tssh connection.
+- **Browser profiles** save a site and its route. Each profile keeps its own cookies. Ad and tracker blocking is on by default. Tap the shield to see blocked hosts or allow a site.
+- **Cmd+W on iPad** closes the focused browser pane, even while you edit its address.
+- **Rex Remote Control** lets Rex commands and Lua scripts control browser panes, choose their routes, and open saved Screen Sharing profiles in splits or floating panes. This includes control of browser panes you opened yourself. Enable it in Settings > Connections > Multiplexers.
+
+### SSH Keys and Agent Forwarding
+
+- **Native OpenSSH Security Key (CTAP2)** can create or import resident FIDO2 SSH keys via iPhone NFC or Mac Standalone USB. You can reuse keys created with tools like `ssh-keygen`.
+- **FIDO2 Security Key (Apple WebAuthn)** uses a separate credential created in rootshell, even on the same hardware. You can require a PIN or biometrics and sync the credential reference via iCloud.
+- **SSH key generation** adds hybrid ML-DSA-87 + ECDSA P-384 keys in software and in the Secure Enclave on supported devices. RSA adds 6144-, 7680-, and 8192-bit options.
+- **Forwarded SSH agent prompts** distinguish SSH logins, message signatures, and sudo requests. You can review the user, host, command, and directory when the server supplies them.
+
+### Local Tabs on Mac
+
+- **Cmd+Shift+T** reopens a closed local shell tab with its splits, directories, and scrollback. Each restored pane starts a fresh shell. Cmd+Control+T now opens the theme picker on all platforms.
+- **Per-pane shell history** is restored for zsh, Bash, and fish. To delete the saved plaintext history files, turn off Restore Local Shell History in Settings > Terminal > Session and restart rootshell.
+
+### External Displays and AirPlay
+
+- **Device previews** on iPhone and iPad zoom up to 4× while you present on an external display or via AirPlay. Drag in the overview to pan the preview. The external screen keeps the full layout.
+
+### Terminal and Interface Fixes
+
+- **External keyboards** stop repeating a key after you release it.
+- **On iPad**, closing the last tab opens Connections, or closes the current window if another rootshell window is open. The background gradient stays behind the terminal when you toggle Full Screen.
+- **Use Wide View** extends full-tab pages behind the side rail on Duo’s front display.
+- **Typing Prediction** works in local shells and local tmux, herdr, and Rex panes when a command such as `ssh` is slow to echo your typing.
+- **Background tunnels** retry while a VPN starts and check for stalled connections after wake or network changes. SSH tries IPv4 sooner when IPv6 stalls.
+- **Tab swipes and shortcuts** follow the visible tab order. Long tags wrap in the profile editor.
+- **Fast scrolling** no longer jumps to the top, and opening Toolbar Keys in Settings no longer freezes the app.
+
+## 1.0.19-191 - December 10, 2026
+
+### External Displays and AirPlay
+
+- **KVM and Screen Sharing** show smoother pointer movement, panning, and zooming on external displays and AirPlay, both in split tabs and in full screen. Tab previews also show the live remote picture.
+- **Match Client** in High Performance Screen Sharing sizes the remote Mac desktop to the pixels the pane occupies on the external display. Entering or leaving full screen adjusts the size. A full-screen session can use standard resolution on a 1080p monitor and Retina resolution on a 4K monitor.
+- **Text-size controls** appear in the external display bar only when a terminal has focus. To return to screen mirroring, turn off Use External Display in Settings > Window > Display.
+
+### Rex Panes and Agent Inbox
+
+- **Agent notifications** open the Rex pane that sent them, even after you move it to another tab. Agent Inbox can also find the pane after it reattaches. Both require a version of `rootshell-notify` on the agent host that sends the Rex block ID.
+- **Rex pane text** grows back as space allows when another client controls the terminal dimensions. Previously, the text could stay stuck at a small size.
+- **On iPhone Duo**, press and hold the numbered tab button on the inner display’s side rail and choose Agent Inbox. The menu shows your unread count, and incoming messages no longer add a separate inbox button to the rail.
+
+### Tab Effects and Connections
+
+- **CRT Power-Off** collapses the closing tab into a bright horizontal line, then a glowing dot that fades. Try it with Preview Effect in Settings > Appearance > Tab Close Effects.
+- **Connection-type buttons** at the top of the iPad connection sheet stay sharp as you scroll through them.
+
+## 1.0.19-190 - December 9, 2026
+
+### External Displays and AirPlay
+
+- **External displays and AirPlay** show the selected tab on iOS and iPadOS 27 or later. Terminal text renders at the display’s native resolution while you type, tap, and switch tabs on your device.
+- **Screen Sharing and KVM** can appear beside terminal splits or go full screen on the external display. Control the remote computer from your device.
+- **Display controls** let you adjust terminal text size on your device or tap Mirror to mirror your screen. Use External Display is on by default in Settings > Window > Display.
+
+### Floating Panes Without a Multiplexer
+
+- **Floating shells** open from Floating Panes in the tab menu or with Cmd+Option+N. In a split tab, Cmd+Option+Return floats or docks the focused terminal. Drag its title to move it or an edge to resize it.
+- **Minimized panes** keep running and can be minimized or restored with Cmd+Option+M. Pane positions are saved with the tab. If you close the last tiled pane, a floating pane takes its place.
+
+### Screen Sharing
+
+- **HDR** is available in the session menu on an HDR-capable display when connected to a compatible Mac using High Performance, Match Client, and full bandwidth. Cropped and combined views preserve highlights.
+- **Hold Left Button** in Trackpad mode on iPhone and iPad lets you drag across several swipes. The pointer stays where you lift your finger. Choose Release Left Button to drop.
+- **Remote Modifier Keys** on iPhone and iPad can hold Shift, Control, Option, or Command. For example, hold Command to select multiple Finder files, then tap Unlock All Modifier Keys.
+- **Pinch to Zoom Remote App** zooms a document or image in a supported Mac app. Turn it off to zoom your local view of the remote desktop instead.
+- **Display fixes** make High Performance clicks land under the pointer on Macs with offset displays and keep the last accepted layout when a desktop resize is rejected. Standard mode fixes misplaced tiles during screen updates.
+- **Connection and download safeguards** let you ask the person at the Mac for permission, reject weak key exchanges during Mac login, and skip links that could point outside a downloaded folder.
+
+### Agent Inbox
+
+- **Search, filters, and grouping** work in the Inbox and Archive. Search by message, agent, host, or tab. Filter by status, Unread Only, or This Tab Only, and group by host or status.
+- **Bulk actions** mark messages read or unread, archive, restore, or delete them. Undo reverses the last archive, restore, or deletion.
+- **On iPhone Duo**, open unread messages from the inner display’s side rail. An open inbox moves between the panel and sheet as you fold or unfold.
+
+### AI Agent on iPhone Duo
+
+- **Side-by-side chat** opens beside the terminal on the inner display. Tap the terminal to type with its keyboard while keeping the chat open. The chat input stays above the keyboard.
+- **Side rail controls** let you close AI Agent, change models, or start a new chat. Fold to the compact display and the current tab’s conversation moves into a sheet.
+
+### Terminal and Session Fixes
+
+- **Typing Prediction** no longer makes letters disappear and reappear while the server is slow to reply. Typing a space and immediately deleting it no longer makes the cursor jump forward and back a second time.
+- **Terminal links** underline as soon as you press Command while hovering, without moving the pointer. Cmd-click opens the link once.
+- **Tab updates** are smoother when programs rapidly change tab titles. Tab close effects keep animating when a sheet opens.
+- **Rex panes** resume when you return to the app, including after a connection attempt stalled in the background.
+- **tmux control mode** on Mac stops sending tmux commands into the local shell if its SSH connection dies during sleep. A foreground pipeline that is still running keeps its tmux attachment.
+- **The keyboard toolbar** appears on the iPhone Duo inner display after you unlock it, even if rootshell launched while the device was locked.
+
+## 1.0.19-189 - December 8, 2026
+
+### Typing Prediction
+
+- **Typing Prediction** is on by default. The SSH and tssh latency cutoff drops from 60 ms to 1 ms, so predicted text can appear even on fast connections. On slow SSH links, a delayed echo for an earlier keystroke no longer clears newer predicted text.
+- **Underline on Slow Connections** is off by default for SSH, tssh, and Mosh. Turn it back on in SSH Transport or under Mosh Settings in Roam.
+
+### Floating Panes in Rex and tmux 3.8
+
+- **Floating Panes** are available in Rex and tmux 3.8 control mode. Drag a pane by its title to move it or by an edge or corner to resize it. Floating panes follow your tab style, including corners, icons, and agent badges.
+- **Keyboard shortcuts** open a floating pane (Cmd+Option+N), float or dock a pane (Cmd+Option+Return), minimize or restore one pane (Cmd+Option+M), or toggle all floating panes (Cmd+Option+Shift+Return).
+- **Minimized panes** can be restored with a tap. Drag their row to move it to another corner. Other rootshell clients honor a tmux pane’s minimized state.
+- **Tab previews** follow pane stacking order. Exposé shows tmux panes above a zoomed pane and omits floating panes hidden in Zellij.
+
+### Rex Sessions and Files
+
+- **Reconnecting panes** accept typing while offline and send queued keystrokes to the original pane in order when the connection returns. Rex discards the unsent part of an interrupted paste and can wait out longer outages over tssh.
+- **Connection Info** shows the Rex server version, connection state, working directory, which client sizes the pane, and SSH or tssh gateway details.
+- **Agent badges** are restored on attach and update live in Rex. Stale badges clear when an agent exits, including idle badges in plain SSH sessions.
+- **File uploads** from a drop or paste insert the uploaded file’s path. Use Insert to choose a file or photo. Pasting a folder inserts its path, and local Rex servers on Mac reuse paths they can read.
+- **Insert > Path** browses the remote program’s folder. Quick Look previews files whose paths appear in the pane.
+- **`rex cp`** transfers files between the local shell on iPhone, iPad, or Vision Pro and the connected Rex server. Run `rex cp report.pdf :docs/` to upload or `rex cp :docs/report.pdf .` to download. Add `-r` for folders.
+- **Remote Control** is off by default in Settings > Connections > Multiplexers. Turn it on to use `rex open` for files or links on your device, including the server’s localhost sign-in pages over SSH, or `rex do` to split or close panes or switch tabs.
+- **Run Rex Action** in the tab menu lists server-defined actions. Actions can ask for text or show a searchable list.
+
+### SSH and Roaming
+
+- **New SSH keys** default to ECDSA P-384. On supported devices, choose Secure Enclave P-384 for SSH sign-in and agent forwarding with a private key that stays on the device.
+- **tssh** sends keystrokes in order on a dedicated queue to reduce typing delays. Rex and herdr-core panes show the roaming banner when tssh loses contact.
+- **Push notification pairing** fills in the remote host name from the focused Rex, herdr, or herdr-core pane.
+
+### Keyboard, Appearance, and Stability
+
+- **Git Diff** hides its overlay and collapsed button when a Screen Sharing or KVM pane is focused.
+- **Dripping Slime** stretches the closing tab into glossy strands. Find it under Settings > Appearance > Tab Close Effects.
+- **Read-only panes** block pasted text and dictation. Read-only Rex panes also block keystrokes and uploads from pasted or dropped files.
+- **Terminal Keyboard settings** on iPhone and iPad group layout, typing, and appearance options and include docked and detached previews and Gesture Help. Translations are updated for keyboard settings, Rex, and typing prediction.
+- **Crash fixes** cover opening HTTP Capture from iPhone Settings, closing a terminal during mouse capture or a herdr theme change, and backgrounding the app after a font scan. Swiping a sheet closed now restores keyboard focus.
+
+## 1.0.19-188 - December 6, 2026
+
+### Rex Sessions
+
+- **Persistent terminals** keep running on a Rex server after you disconnect. In New Connection > Rex, scan a pairing QR code, paste a pairing link, or enter a server address on your Tailscale network. On Mac, you can also connect to a local Rex server.
+- **Rex over SSH and tssh** lets you pick a discovered session or set Rex as a profile’s multiplexer to open the last-used session or a named one.
+- **Native tabs** show Rex windows. Create and rename sessions and tabs, split, move, resize, or zoom panes, and reopen closed tabs. Detach to leave programs running, or close the session to end them.
+- **Session restoration** loads each pane’s screen, scrollback, and cursor from the server before showing live output when you attach or reconnect.
+
+### Typing Prediction
+
+- **Local echo** shows what you type on slow SSH and tssh connections before the server echoes it. This also works in herdr control mode, herdr-core, and tmux control mode over SSH or tssh, and in panes on remote Rex servers. Local sessions are unaffected.
+- **Latency Cutoff** defaults to 60 ms. Adjust it or turn off Typing Prediction in Settings > Connections > SSH Transport. Lower the cutoff to see predictions on faster connections.
+- **Predicted text** is underlined on very slow connections and removed if the server responds differently. Predictions stay hidden at password prompts, and the terminal waits for confirmation before showing backspaces or left-arrow moves that might cross into the shell prompt.
+- **Mosh** now also waits for confirmation before showing edits or cursor moves into the shell prompt. Previously predicted text stays visible while it waits.
+
+### Tab Close Effects
+
+- **Black Hole and Shattered Glass** are available under Settings > Appearance > Tab Close Effects. Black Hole pulls in the closing tab and distorts the one behind it. Shattered Glass breaks the closing tab into falling shards with a different pattern and motion each time. Both effects are off by default, respect Reduce Motion, and can be previewed at your display’s native resolution.
+
+### GL.iNet Comet X
+
+- **Switch computers** from the KVM session’s Computer menu without disconnecting. The menu shows the active input, the port names set on the device, and which ports have no video signal. rootshell releases held keys before switching video and USB.
+
+### Terminal and Interface
+
+- **Mouse capture** can be disabled for new panes on touch devices under Settings > Terminal > Gestures > Let Apps Capture the Mouse. This lets you select text in apps like Vim and tmux. Toggle Mouse Capture changes the setting for an individual pane, and that choice survives theme changes.
+- **Closing a local shell tab** with Cmd+W no longer crashes the app on iPad.
+- **Keyboard toolbar** and its restore chevron stay visible when you long-press the keyboard hide button with a hardware keyboard attached, even if the toolbar is normally hidden.
+- **Window dragging** works from the empty tab row on Mac when tabs are in the title bar.
+- **Pinch-to-zoom size indicator** stays clear of the Glass Bar toolbar.
+- **Cursor previews** in Settings render at your display’s native resolution for sharper text.
+
+## 1.0.19-187 - December 5, 2026
+
+### Connection Speed
+
+- **SSH, TSSH, and Mosh start faster.** SSH prepares post-quantum keys while waiting for the server’s first messages. Direct SSH and TSSH prepare credentials alongside network setup when no unlock or sign-in prompt is needed. Foreground TSSH uses the higher-priority terminal network path, and TSSH and Mosh skip an extra wait before starting the remote server.
+- **Software RSA authentication and SSH agent signing** use faster CRT calculations and reuse cryptographic setup. Existing keys benefit without regeneration.
+- **DNS prefetching** resolves visible profiles once scrolling settles, including the first hop for jump-host profiles. It respects DNS cache lifetimes and skips Low Data Mode and in-app Tailscale routes.
+
+### File Manager
+
+- **Copy to Clipboard** or **Cmd+C** copies selected files so you can paste them into other apps. Remote files download first and keep their names. Folders aren’t supported. If you copy something else during a download, your newer clipboard contents are preserved.
+
+### SSH Keys
+
+- **Post-quantum key guidance** recommends ML-DSA-44 + Ed25519 for SSH authentication with OpenSSH 10.6 or later. Some servers also need a `PubkeyAcceptedAlgorithms` change. Use Ed25519 for older servers.
+- **Key sizes** appear on RSA badges in SSH Keys, Known Hosts, and key pickers. Key and host details show sizes for RSA, ECDSA, and Ed25519.
+- **SSH key details** put key type, storage, default-key status, and certificate status at the top, alongside Copy Key, Share, and Install. Manual setup is a single copyable command, and fingerprints no longer wrap mid-byte.
+- **YubiKey PIV policies** can be chosen when generating or importing a key, including YubiKey Bio fingerprint options and 15-second touch caching. Unsupported no-PIN options are hidden on FIPS keys. Changing a policy requires replacing the key, and signing uses the slot’s actual policy after regeneration.
+- **YubiKey prompts** appear above File Manager and other panels, including the iPhone File Manager sheet. Wired RSA-4096 signing no longer asks for a touch when touch is disabled. Every-use touch prompts appear immediately and return after PIN re-verification when needed.
+
+### Terminal and Keyboard
+
+- **Space-hold cursor movement** on the Terminal Keyboard moves farther with quick drags and more precisely with slow drags. Fast drags no longer lose movement.
+- **Cursor Speed** in Settings > Terminal > Keyboard adjusts Space-hold movement from 0.5× to 3× on the Terminal Keyboard and Apple’s on-screen keyboard.
+
+### herdr Control Mode
+
+- **Sessions stay attached** through temporary tssh outages instead of reconnecting and reloading panes after a missed ping.
+
+### herdr-core
+
+- **Stream attachment** limits buffered output to prevent unbounded memory growth. Connections that exceed the limit are closed.
+
+### Tailscale
+
+- **Tailscale 1.106.3** adds post-quantum WireGuard handshakes with supported peers. Settings show this device’s Tailscale version and count active post-quantum sessions. A shield marks peers with an active post-quantum session.
+- **Peer details** show encryption, key exchange, the last handshake, and whether the connection is direct or relayed. They show the peer’s Tailscale version or an estimated range and distinguish an active post-quantum session from readiness for the next handshake.
+- **Sign Out** is available for registered devices stuck connecting. **Forget This Device** works in in-app and whole-device modes, including on Mac after the VPN has run. Forgotten keys stay removed when you switch modes, and the next connection signs in as a new device.
+
+## 1.0.19-186 - December 2, 2026
+
+### herdr-core
+
+- **Persistent terminals and coding agents** open as native rootshell tabs. Choose herdr-core in the session picker or set it to auto-start in a connection or profile. It works over SSH and tssh, or locally on Mac through the rootshell helper.
+- **The gateway** lists terminals, including those on machines added to the core. Start a shell or choose a host template, show finished terminals, or use Keep After Loss to restart a shell if its program is lost. Closing a tab leaves its program running. Open tabs reattach automatically after a connection drop.
+- **Agent status** appears in the gateway and sidebar. Your notification settings control alerts when an unopened terminal needs input, finishes, or fails.
+- **File uploads** from a paste or drop save the file beside the terminal and insert its path, including on machines added to the core.
+
+### Terminal and Keyboard
+
+- **Trackpad Cursor** on iPhone and iPad can be added to the keyboard toolbar or toggled with an assigned swipe gesture. In an app that captures the mouse, slide one finger to move the pointer, tap to click, or hold and move to drag. Tap with two fingers to right-click, slide vertically with two fingers to scroll, or swipe sideways with two fingers to use your swipe shortcuts. To select text, tap, then touch again and slide.
+- **Terminal Keyboard modifiers** stay active across letter, number, and symbol pages. Space or the apostrophe in the typing area returns to letters. Slide from a page key onto a character and release to type it and return to the previous page.
+
+### File Manager
+
+- **Show in File Manager** opens detected paths from local and SSH-backed terminals. Folders open directly, and files are selected in their containing folder, including hidden files. Relative paths are checked against the current and recent working directories. Compiler paths with line and column numbers work too. If a path is missing, File Manager opens the nearest existing folder.
+
+### Connections and SSH
+
+- **Connections settings** group options under Keys & Trust, Sessions, Screens & Files, and Accounts. Rows show counts for saved items and summaries of active settings.
+- **Known Hosts** has a passport-stamp overview and groups hosts by when they were last verified. Each row shows the key type and a fingerprint preview. You can remove hosts that haven’t been seen in six months in one step.
+- **DNS host-key verification and saved-password security** explain their choices directly in Settings.
+- **Forwarded SSH agent requests over tssh** allow up to two minutes for approval and Face ID. Pending requests are canceled when the app goes into the background or the session closes.
+
+### Agent Notifications
+
+- **rootshell-notify 0.2.12** adds Antigravity CLI push notifications when a turn finishes or fails, with a summary when a reply is available. Upgrade `rootshell-notify` on the host to refresh the integration and keep existing pairings. For manual setup, run `rootshell-notify install agy`.
+
+## 1.0.18-185 - November 29, 2026
+
+### Bookmarked Locations
+
+- **Bookmark names** can contain spaces, such as iCloud Downloads. In the local shell, use `cd ~projects` or `cd ~"iCloud Downloads"` to jump to a bookmark. Append a subfolder after the bookmark name, or press Tab after `~` to see matching bookmarks.
+- **`rf`** accepts the same bookmark syntax. For example, `rf ~"iCloud Downloads"` opens that location in File Manager.
+
+### Local Shell
+
+- **Backslash escapes** keep paths such as `My\ Folder` in a single argument and treat escaped characters such as `*` and `$` literally.
+- **Built-in commands** such as `echo`, `printf`, `read`, and `eval` now honor input, output, and error redirection (`<`, `>`, `>>`, `2>`, and `2>&1`).
+
+### Appearance
+
+- **Startup appearance** follows the system while settings load, fixing a black flash in Light Mode when rootshell opens before the first device unlock.
+
+### Local Networking on iPhone and iPad
+
+- **Local networking** no longer uses multicast or broadcast. Croc uses its relay for transfers that previously relied on local peer discovery. Wake-on-LAN to a local broadcast address is unavailable. Bonjour discovery for SSH and Screen Sharing still works.
+
+## 1.0.17-184 - November 28, 2026
+
+### Git Diff
+
+- **Git Diff colors** follow your terminal theme for additions, deletions, file badges, and syntax highlighting. Git Diff adjusts contrast to keep changes readable and uses all 16 ANSI colors from custom themes.
+
+### Local Shell
+
+- **WebAssembly** is disabled in the local shell on iOS, iPadOS, and visionOS. Running `wasm` or opening a `.wasm` program from the local shell displays a message explaining the change.
+
+## 1.0.17-183 - November 27, 2026
+
+### Git Diff
+
+- **Git Diff** follows the focused local or supported remote pane, including tmux control mode and herdr. Open it from the terminal menu, toolbar, or a shortcut.
+- **Change review** shows uncommitted changes, a comparison with the default branch, or the last commit, with syntax highlighting and line numbers. Jump to a file, wrap lines, hide whitespace changes, or copy a selection that spans files.
+- **View options** include a sidebar, floating panel, full-size view, and iPhone sheet. Collapse the panel or sheet to see just the branch and change summary.
+
+### File Manager
+
+- **Built-in text editor** opens local, SFTP, and S3 files in tabs on Mac, iPhone, iPad, and Vision Pro. Switch back to the file list and return with your edits, undo history, and scroll position intact. Saving checks for conflicts and uploads remote edits.
+- **Editor tools** include syntax highlighting, find and replace, line numbers, line wrapping, and JSON formatting. Expand the editor to full size where available. On iPhone Duo, the side rail includes Save, Find, and Editor Options.
+- **External editing** supports Open With and your preferred editor on Mac. On iPhone, iPad, and Vision Pro, choose built-in Vim, Helix, or an app that edits files in place. Track and retry uploads in Active Edits and view transfer progress in File Manager.
+- **Large S3 folders** load in pages. Case-sensitive prefix search covers the entire folder. S3 operations distinguish files and folders with the same name and preserve distinct Unicode keys.
+- **Touch controls** are larger in File Manager, HTTP Capture, Clipboard, and Agent Inbox. File Manager also makes it easier to switch locations and select multiple files.
+
+### Settings
+
+- **Appearance settings** add illustrated Light, Dark, and Automatic choices. Background Effect previews changes live, App Icon shows all choices on one screen, and appearance changes apply to open Settings sheets.
+- **Settings previews and artwork** include device-specific Window previews, an animated Theme room and Battery racetrack, and new illustrations for SSH Keys and Saved Passwords.
+
+### SSH and Cloud
+
+- **Smallstep sign-in** issues short-lived SSH certificates for hosted teams and self-hosted `step-ca`. In Settings > Connections > SSH Keys, choose Sign In with Smallstep and use OIDC browser sign-in or a JWK provisioner password. Certificates renew when credentials allow. You can also trust the CA’s host certificates for selected hosts.
+- **Keyboard-interactive SSH** shows full prompts, terminal QR codes, and links you can open or copy. Automatic password entry requires a single, unambiguous password prompt with no extra instructions.
+- **FIDO2 SSH sign-in** fixes repeated PIN prompts with keys such as the Nitrokey 3C NFC, following the registration fix in build 182.
+- **Cloud and OpenPubkey sign-ins** verify that the browser callback matches the active sign-in request.
+
+### Terminal
+
+- **Local tabs and splits** start in your home directory when opened from a remote pane. On Mac, if the starting directory is unavailable, the shell starts at home and skips its startup command.
+- **Wrapped commands** no longer produce duplicate lines when edited or pasted at the SFTP prompt or in the local shell on iPhone, iPad, and Vision Pro.
+- **tmux 3.8** equalizes nested splits correctly. On iPad, the Terminal Keyboard returns after you disconnect a hardware keyboard.
+- **iPhone Duo** hides the status bar on the outer display when the side rail runs out of room. The theme picker and editor fit the outer display and tabletop mode.
+- **Background effect shortcut** remembers the last effect across relaunches. The toolbar key editor has a Close button when opened from the toolbar.
+
+### Screen Sharing
+
+- **All Displays (Combined)** now shows every reported display, up to 25 on macOS, lifting the previous two-display limit. Remote modifier keys are less likely to get stuck.
+
+### Agent Usage
+
+- **Antigravity quotas** come from the host’s `agy /usage` report, and sign-in stays on the host. On remote Macs, rootshell uses tmux if SSH cannot access the Keychain.
+
+## 1.0.17-182 - November 24, 2026
+
+### Critical TSSH Security Update for KCP
+
+- **TSSH protocol v3** fixes a KCP packet reflection and replay vulnerability that could cause session output to be processed as shell input. Exploiting the reflection flaw requires intercepting KCP traffic and spoofing packets from your device.
+- **Upgrade rootshell and `tsshd`** to use the fix. Install a protocol v3 `tsshd` build (upstream commit `6a701f6` or later on `main`) on each host that handles KCP, including relays, then start a new session. Connections to older servers still use the vulnerable legacy protocol.
+- **Use QUIC for new TSSH sessions** until you can upgrade `tsshd`.
+
+### SSH and TSSH
+
+- **TCP SSH** sends keystrokes immediately and processes output off the main thread, so echoes and screen updates arrive sooner, including in tmux control mode.
+- **QUIC and KCP connection setup** use one deadline for the UDP handshake and session control setup. If either stalls, rootshell reports a timeout and closes the partial connection.
+- **OpenPubkey renewals** follow `opkssh` 0.20 token checks and prompt you to sign in again if validation fails. Use Your Own Client ID prefills the provider form and shows server setup guidance. Custom Google clients require a client secret.
+- **FIDO2 credential creation** avoids repeated PIN and touch prompts on PIN-protected keys such as the Nitrokey 3C NFC.
+
+### Terminal and Keyboard
+
+- **Tab switching** is faster and uses less CPU with the top tab bar and pinned sidebar visible. Recent tabs reappear sooner, and held tab-switch shortcuts stay responsive.
+- **System keyboard** includes a workaround for most crashes caused by an iOS 27 bug when switching input languages or reloading the keyboard on iPhone and iPad.
+- **Bundled Vim** defaults to UTF-8 on iOS, iPadOS, and visionOS, so typed Chinese, Japanese, and Korean text displays correctly.
+- **Scrollback saves** run off the main thread to reduce stutter. Periodic saves skip idle panes.
+- **Terminal progress animations** stop when their pane closes and keep their place on resize. Busy panes keep only the latest scrollbar update.
+- **Terminal scrollbars** adapt to each pane’s background, including Tint by Host, Theme Gradient, and colors set by programs.
+- **Stock herdr** echoes keystrokes sooner. The first screen update after a pause appears immediately, and bursts of updates are still batched.
+
+### Screen Sharing and KVM
+
+- **Keyboard toolbar** can float or dock in Screen Sharing and KVM on Mac. It’s off by default. Enable it in the session menu, connection settings, or Settings > Screen Sharing, where Toolbar Keys lets you customize it.
+- **Standard mode encryption** now covers the full session on supported Macs when you sign in with a macOS account, including screen updates, input, clipboard, and file transfers in both directions. Check Connection Info for encryption status.
+- **Standard mode with Apple DCT** updates the screen sooner and uses less CPU by reusing buffers and copying only changed regions.
+- **High Performance mode** uses less CPU and makes remote input more responsive by moving video compositing off the main thread.
+
+### Agent Usage
+
+- **Antigravity** refreshes faster. When desktop quota data is unavailable, rootshell requests quota data from Google in parallel and briefly reuses the remote sign-in in memory. Manual refresh retries sooner on busy connections.
+
+### Live Activities
+
+- **Live Activities** no longer crash the app when refreshing network info just after you return to rootshell.
+
+### App Size
+
+- **Framework sharing with the VPN extension** saves an estimated 18 MB of installed space in international iOS, iPadOS, and visionOS builds.
+- **Bundled assets** are smaller. An unused image set was removed, and the built-in Wi-Fi vendor database was compressed from about 2 MB to 339 KB.
+
+## 1.0.16-181 - November 21, 2026
+
+### Screen Sharing and KVM
+
+- **Remember Last Screen** is on by default. Saved profiles show a softened, dated image until live video arrives and a thumbnail in the profile list. Images are encrypted, stay on this device, and are excluded from backups and sync. Use Forget Last Screen to delete one image, or turn off Remember Last Screen in Screen Sharing settings to delete them all.
+- **Password prompts** scroll on short panes, including on the iPhone Duo’s outer display with the keyboard open.
+- **iPad remote sessions** use smaller keys in floating and docked toolbars, and trackpad pinch-to-zoom is smoother.
+- **Input method editors** for languages such as Japanese, Chinese, and Korean show underlined composition text and its cursor or selection above the keyboard. Text is sent to the remote computer when you commit it.
+
+### Toolbar Keys
+
+- **Live preview** lets you tap a key to find it in the list or touch and hold to drag it. The preview stays visible while you scroll when space allows. Switch between system keyboard, Terminal Keyboard, and floating or docked Glass Bar previews where available.
+- **Toolbar editing** lets you use the + on any row to search built-in and custom keys, restore hidden keys, move existing keys, or create a custom key. Collapse rows, see which keys overflow into drawers, and select several keys to move or remove together. Undo and Redo are in More.
+- **Shared layouts** let you choose whether to edit both toolbars or create a separate layout when Screen Sharing or KVM shares the Terminal toolbar.
+- **Show Keyboard for One Key** lets a Terminal custom key on iPhone and iPad send an optional sequence, open the hidden keyboard for your next key, and hide it again. You can assign it to a terminal swipe gesture.
+- **Toolbar Command shortcuts** work with the system keyboard and Terminal Keyboard, including arrow keys, function keys, and two-key shortcuts. Unassigned Command-letter combinations no longer insert stray letters.
+
+### VPN and Tailscale
+
+- **VPN settings** show connection status, uptime, and transport. Disconnect asks for confirmation, and Local Capture can open HTTP Capture from the connection card.
+- **Traffic charts** let you scrub one or five minutes of activity and see live rates, totals, peaks, and a warning when updates stall. See TCP and UDP flows, capacity drops, and extension memory where available.
+- **Tunnel Details** shows diagnostics, saved profile settings, and Tailscale details. Whole Device Tailscale refreshes peer information and SSH egress status while Settings is open.
+- **tssh** resumes faster over in-app Tailscale. Tailscale starts earlier during tab restoration, and tssh retries as soon as it’s ready. Required tailnet or exit-node routes stay enforced.
+- **Local shell curl** works again after returning to rootshell on iOS with Tailscale in rootshell Only mode and Use in Local Shell enabled. rootshell now restores the local proxy if iOS closed it in the background.
+- **Bundled Tailscale** moves from 1.104.5 to 1.104.7. This helps direct connections survive brief address changes and handles duplicate WireGuard handshake replies. The component now uses Go 1.27.4, which includes security fixes.
+
+### Other Fixes
+
+- **Mouse and trackpad button releases** are sent immediately in the iPad terminal, making clicks and drags more responsive.
+- **Terminal selection** scrolls when dragged near the top or bottom on iPhone, including with the keyboard hidden or on the Duo’s outer display.
+- **HDR brightness slider** stays above the Glass Bar and keyboard, including in short split panes.
+- **Tab logos, Tab Exposé captions, and the tab switch indicator** use artwork suited to the background behind them, including Theme Gradient.
+- **Local shell** no longer crashes when typing combining characters.
+- **Photo background setup** no longer crashes during launch.
+
+## 1.0.16-180 - November 19, 2026
+
+### Terminal
+
+- **Typing and pasting** respond faster in SSH, tssh, herdr control mode, the local shell, Kubernetes node shells, and Linode LISH.
+- **herdr control mode** now shuts down cleanly when you quit with input queued or a dropped connection leaves a paste blocked.
+- **tmux over tssh** had a hang that could close tmux tabs when attaching in control mode. This build fixes the hang. Resumed tssh sessions restore scrollback, cursor position, and terminal modes from the terminal’s own snapshot.
+- **Terminal position** stays stable when you switch apps and return with the software keyboard open. The terminal adjusts when the keyboard settles in a new position, such as after rotation.
+- **Glass Bar** once again shows the Symbols, Navigation, and Shortcuts pages with Use with Terminal Keyboard enabled. Build 179 hid those pages. On iPhone Duo, folding also preserves the current keyboard page.
+- **Network diagnostics** on iOS use packet arrival times for more accurate latency readings in `ping` and `mtr`. Their timeouts account for device sleep, and `mtr` counts a probe as lost only after it expires. In-app Tailscale ping counts only probes that start and keeps replies that arrive within the timeout.
+
+### Antigravity
+
+- **Agent Usage** shows Google Antigravity quotas and reset times, including separate Gemini and Claude limits when available. The machine running Antigravity fetches usage and keeps its sign-in local.
+- **Antigravity CLI** now shows its logo and appears in the Agent Inbox when it reports its own status.
+
+### iPhone Duo
+
+- **Laptop pose** keeps Glass Bar with the Terminal Keyboard below the fold, fixing a build 179 regression. The keyboard backdrop follows the theme, and scrollback can extend behind the docked keyboard. Latched modifiers carry through folds, and the toolbar stays in place during rotations and display switches.
+- **Outer display** keys stay centered beside the camera while the Terminal Keyboard retains its height. The toolbar uses the full width when it clears the camera.
+
+### Screen Sharing, KVM, and SSH
+
+- **Shared Clipboard on macOS** lets a remote Mac finish a copy or cut even if you immediately switch apps. A newer local copy takes precedence over a late reply. Ordinary clicks and Copy with nothing selected no longer retrieve stale remote clipboard contents.
+- **Saved device passwords** for Screen Sharing and KVM are now specific to the destination and SSH route. This fixes automatic sign-in sending a password to the wrong machine when two machines share a private IP address behind different SSH jump hosts. For passwords saved in earlier builds, choose Use Saved Password only if you recognize the destination as the same machine. Turn on Save Password to remember it for that route.
+- **SSH host-key and Screen Sharing certificate prompts** now appear one at a time, and each approval applies only to the key or certificate shown. If the saved key or certificate changes during review, rootshell shows an updated warning and asks again before replacing it. Prompts follow tabs between windows and close when the connection ends.
+
+## 1.0.16-179 - November 18, 2026
+
+### Keyboard Toolbars
+
+- **Terminal, Screen Sharing, and KVM** now have separate toolbar layouts. Remote toolbars follow the Terminal layout until customized. Copy, save, and restore layouts with their custom keys. Saved layouts survive resets.
+- **Toolbar layout** lets you pin keys on either side, scroll the main row, or move overflow into drawers. Set the toolbar height and minimum key width per display, including each Duo screen. Set and preview colors for all keys, by key type, or for individual keys.
+- **Glass Bar** is now the default on iOS and iPadOS 26 and later, with saved styles retained. Scrollback moves beneath Glass Bar and, where supported, the keyboard, while the prompt stays above. Use with Terminal Keyboard adds glass styling, and Theme Keys on Glass uses theme colors. Flat and Glass styles offer optional keycaps.
+
+### Live Weather
+
+- **AccuWeather** adds current observations, up to two hours of MinuteCast where available, and rain start and end times. It requires your own AccuWeather enterprise API key, stored in iCloud Keychain. Open-Meteo works without a key and supplies fallback weather when keys are missing or rejected, requests are rate-limited, or AccuWeather is unavailable.
+
+### YubiKey NFC and Post-Quantum Keys
+
+- **YubiKey operations** verify the intended device's serial number for PIV signing, OpenPGP, PIN changes, key generation, import, and deletion. Overwrite confirmations identify the key and slot. Operations reject other or unidentified devices, PIN caches are specific to each key, and Settings and signing take turns accessing the device.
+- **Signing cancellation** withdraws PIN prompts when signing is canceled or times out. Closing Generate or Import before writing cancels the pending operation. A write already in progress can finish.
+- **Private-key import** now requires a wired connection because NFC import transfers are unencrypted. RSA-4096 generation also requires USB-C. Added help for enabling USB PIV when a plugged-in key goes undetected.
+- **NFC device details and keys** stay visible between scans. Supported actions reconnect on demand.
+- **PIV support for ML-DSA-44, ML-DSA-65, and ML-DSA-87** includes key generation, import, discovery, and SSH signing. It requires YubiKey firmware 6.0 or later and a compatible `ssh-mldsa` server. Hardware with firmware 6.0 is currently in beta and has yet to reach general sale. Importing a hybrid ML-DSA-44 and Ed25519 key into a single PIV slot is unsupported.
+
+### Screen Sharing and KVM
+
+- **High Performance video** now works in cases where NAT or firewalls previously left it blank. On disconnect, Match Client releases the remote Mac's virtual display to help restore its physical display. On iPhone, iPad, and visionOS, Standard Match Client releases the display after about eight seconds in the background and reconnects on return. Quick app switches stay connected.
+- **Dictation corrections** replace the previous text. Software-keyboard selection, deletion, and composed input also work more reliably.
+- **Session controls** group Display and Keyboard options and consistently use Type Password. Commands follow Mac or Windows/Linux shortcuts. KVM adds a Computer Type setting that defaults to Mac.
+- **Captured Shift** in standalone macOS sessions no longer switches the local input method. Control-Option-Space continues to be forwarded as before.
+- **Wake Display Automatically** is on by default for GL.iNet Comet KVM. If video is missing when connecting or returning to the app, it nudges the pointer and holds Control to wake the display. Key presses, clicks, scrolling, or pasting stop the wake attempt. Fixed crashes caused by oversized video dimensions, replies, and lockout times.
+
+### Other Changes
+
+- **OpenAI API-key model choices** now use GPT-6.2 Astra and Sol. Saved GPT-6 choices migrate, and ChatGPT sign-in continues to use the account-specific lineup.
+- **Duo Settings search** uses the side rail on iOS 27.1 and later, preserving the query and Settings scroll position across folds. Duo toolbar keys stay compact.
+- **Save to Files** no longer crashes in file previews, including previews involving broken links. Remote previews copy the file contents.
+- **iPad search** no longer hangs when gaining focus during layout.
+- **Connection-type choices** remain clickable on macOS 27 after working around a system bug.
+
+## 1.0.16-178 - November 14, 2026
+
+### Terminal, Tailscale and Shortcuts
+
+- **Terminal Scrolling:** Reduced scroll stutter from agent and task detection by sharing detection work, limiting scan time, and deferring scans during scrolling.
+- **macOS Touch:** Selection handles and normal touch response return sooner after a scroll bounce stops at an edge.
+- **Screen Sharing over Tailscale:** rootshell Only Tailscale connections, including bare peer names, now count as mesh VPN paths. Automatic High Performance bandwidth selects Low Bandwidth, and the connection warning applies to these paths too.
+- **Local Shell Shortcuts:** The Open Local Shell action in Shortcuts adds an optional Command to run in the new tab, alongside Directory.
+
+### Screen Sharing and KVM: iPhone and iPad Keyboard
+
+- **Composed Input:** Fixed CJK and other composed software-keyboard input. Composition stays local until committed, so selecting candidates or deleting unfinished text no longer sends partial input remotely. Improved accented-character and multi-code-point input.
+- **Returning to the App:** The on-screen keyboard returns after switching away and back. Screen Sharing avoids unnecessary Match Client display resizes during that switch, reducing stale frames and repeated remote resizes.
+- **Opening Screen Sharing:** Opening a Screen Sharing tab dismisses the previous terminal's keyboard while the connection starts.
+- **iPhone Duo Toolbar:** The Screen Sharing and KVM keyboard toolbar keeps compact phone sizing, including after display changes.
+
+### Screen Sharing and KVM: Mac Shortcuts
+
+- **Reserved Shortcuts:** Send Reserved Shortcuts forwards more menu and window shortcuts, including Command-Q, Command-H, Command-M, and Control-Tab. Remote shortcut forwarding pauses while a local credential prompt holds the keyboard.
+- **Standalone Input Capture:** Captured sessions can receive Spotlight shortcuts (Command-Space and Command-Option-Space) and Command-Grave for remote window switching. With Send Reserved Shortcuts enabled, Command-Tab and shortcuts registered by other local apps can also reach the remote computer. Command-Shift-M stays local to toggle capture.
+- **Remote Keyboard Focus:** Remote Tab and Space shortcuts no longer move focus to or activate local controls. Held modifiers keep remote switchers open until released.
+
+### Screen Sharing: Downloads and Clipboard
+
+- **Downloads Settings:** Added Settings > Screen Sharing > Downloads to find files and folders left by Drag to Download, including earlier sessions, without reconnecting. View storage used, Save to Files, share, delete individual items, or Clear All.
+- **Download Cleanup:** Downloads in progress are excluded from cleanup. Deleting removes the local temporary copy; remote originals and files saved elsewhere are unaffected. The system may remove temporary downloads when storage runs low.
+- **macOS Shared Clipboard:** Content copied in another app is sent when you return to rootshell. Switching between rootshell windows avoids forwarding another session's clipboard to the wrong remote computer.
+
+### GL.iNet Comet KVM: Before Disconnecting
+
+- **Connection Actions:** Added a per-connection Before Disconnecting action to sleep a Mac display, lock a Mac, Windows, or Linux screen, log out a Mac, send Ctrl-Alt-Del, or send a custom keyboard shortcut. Shortcuts use the configured computer keyboard layout.
+- **Closing and Failures:** Actions run when closing the connection, pane, or tab, excluding network drops, reconnects, and backgrounding. Failed actions offer Stay Connected or Disconnect Anyway.
+- **Logout and Sleep:** Mac logout skips confirmation; unsaved changes may still block it. Sleep Display sends Control-Shift-Power, which can sleep or shut down a Windows or Linux computer.
+
+## 1.0.16-177 - November 13, 2026
+
+### macOS
+
+- **Terminal Touch Support:** Added finger scrolling, text selection with handles and magnifier, pinch font resizing, and touch-and-hold actions for the MacBook Pro with PROLED XDR Display, currently the only Mac with touch support.
+- **Screen Sharing Shortcuts:** Send Reserved Shortcuts now forwards rootshell shortcuts such as Command-T and Command-1 to the remote computer. Command-Shift-M stays local to toggle capture. Fixed remote modifier keys sticking after switching apps, including Control-Option-as-Command input.
+- **Standalone Input Capture:** Captured Screen Sharing and KVM sessions can receive physical Control-Space and Control-Option-Space instead of switching the local input source. Standalone macOS only.
+- **Finder File Transfers:** Fixed Finder file drags into Screen Sharing, including text files. Drag files from a compatible remote Mac out of the window directly into Finder to download them.
+
+### Screen Sharing and KVM: iPhone and iPad Controls
+
+- **Floating Toolbar:** The keyboard toolbar now lives in a draggable glass bar with the session menu. Fold the keys away with the chevron; hold it to switch between floating and docked. Set the default with Floating Toolbar in Screen Sharing settings. The keyboard button hides with a hardware keyboard.
+- **Type Password Key:** Add the optional Type Password key in keyboard toolbar customization. Tap to type the saved password; hold to add Return. Works with Screen Sharing credentials and a KVM profile's saved computer password.
+- **Double-Press Modifiers:** Hold an already locked modifier key to unlock it and send two presses of that modifier to the remote computer, for double-press shortcuts.
+- **Navigation Gestures:** Tab and pane navigation swipes now yield to configured remote three-finger swipes and held-button drags. Use Four Fingers in Screen Sharing settings gives local navigation its own gesture. On iPad, disable the system's Four & Five Finger Gestures to use it.
+
+### GL.iNet Comet KVM: Computer Password
+
+- **Saved Computer Password:** Saved KVM profiles can store the connected computer's password separately from the KVM password, in iCloud Keychain. Type Computer Password in the session menu asks before typing, with or without Return.
+- **Login Screen Recognition:** Offer at Login Screen uses on-device text recognition to offer that confirmation at recognized login, lock, or disk-unlock screens, including macOS, Windows, and Linux. It checks after video starts, the computer wakes, or resolution changes; typing still requires confirmation.
+
+### Screen Sharing: Reliability
+
+- **Input During Resizing:** Fixed lost keystrokes and partially typed passwords around Match Client display resizes on compatible remote Macs, in Standard and High Performance modes.
+- **Display Fit:** Near-matching remote display sizes now fill the pane, removing thin borders caused by display-size rounding.
+- **Clipboard Deliveries:** Shared Clipboard skips repeated deliveries of unchanged content, avoiding duplicate clipboard history entries.
+- **High Performance Warning:** Restored the warning before starting High Performance over cellular or external mesh VPN paths. Choose Continue High Performance or Use Standard for that connection.
+- **Remote Input Source:** Commands > Special Keys adds Control-Space for remote input-source switching.
+
+### Keyboard, Panes and Background Sessions
+
+- **Keyboard and Pane Zoom:** On iPhone and iPad, terminals resize sooner when the software keyboard appears or hides. The keyboard toolbar adds Choose Pane to Zoom and Toggle Pane Zoom, including tmux and herdr control mode.
+- **Background Keepalive:** Location Diary Auto mode now counts Screen Sharing and KVM panes for background keepalive. These sessions also appear in counts and summaries.
+
+### WASM Local Shell: iOS, iPadOS and visionOS
+
+- **Listings and Connections:** Fixed folder listings stopping after roughly 100 entries and TCP/TLS connections hanging on closed or unreachable ports.
+- **Network Discovery and UDP:** Added Bonjour service discovery for SSH, VNC, and remote pairing, UDP reception from multiple senders, multicast sending, and receive timeouts for TCP/UDP.
+
+## 1.0.16-176 - November 11, 2026
+
+### Pane Swipe Presets
+
+- **Pane Navigation:** Swipe Gestures adds Next/Previous Pane and Panes quick setup. Zoom each pane in turn, then show all; single-pane tabs switch tabs. Supports tmux and herdr control mode and three-finger swipes in Screen Sharing and KVM splits on iPhone and iPad.
+
+### Screen Sharing: Connection Actions
+
+- **Before Disconnecting:** Set a per-connection action to lock the screen, log out a Mac user, send Ctrl-Alt-Del or a custom shortcut, or run a command through an SSH profile. It runs when closing the connection, pane, or tab, excluding network drops, reconnects, and backgrounding.
+- **Action Failures:** Failed actions or commands exceeding 20 seconds offer Stay Connected or Disconnect Anyway. Mac logout skips confirmation; unsaved changes may block it.
+- **Type Password Only:** Enters the saved password without Return. Outside the Mac Login Window, it uses the focused field.
+
+### Screen Sharing: Display, Files and Clipboard
+
+- **Match Client Display:** Standard mode adds Match Client on compatible Macs: a virtual display follows your pane size. Select it under Remote Display Size or in the menu; Remote Display remains the default.
+- **Resizing and Layout:** Fixed redraws after resizing and full-screen keyboard and toolbar clearance in Screen Sharing and KVM. Menu buttons stay correctly sized and positioned, including on Duo.
+- **File Transfers:** Transfer files and folders with compatible Macs. Drop onto a remote folder or desktop to upload; drag remote files to the download target at the top to download. File Transfers offers progress, cancellation, and Save to Files.
+- **Rich Clipboard:** Shared and manual clipboard transfers preserve images and rich text with compatible Mac and other VNC servers, with plain-text fallback.
+
+### Screen Sharing: Keyboard and Pointer
+
+- **Terminal Touch Keyboard:** The terminal touch keyboard works in Screen Sharing and KVM on iPhone and iPad when enabled, docked or floating. Dictation types remotely without auto-submitting.
+- **Mouse Button Gestures:** In Touch and Trackpad modes, tap three fingers to middle-click. Hold two fingers then drag for a right-button drag; hold three for a middle-button drag.
+- **Hold Settings:** Set Hold Delay and Show Held Button in Screen Sharing settings. The indicator shows buttons and modifiers; the delay includes one-finger drags.
+- **Three-Finger Shortcuts:** Three-finger swipes send Mac shortcuts for Mission Control, application windows, and Spaces. Customize or disable each direction. These touch settings also apply to KVM.
+- **Modifiers and Scrolling:** On-screen modifiers now apply to remote clicks and drags, including alongside hardware keys. Pointer movement stops scroll flings.
+
+### Screen Sharing: Performance
+
+- **Bandwidth Modes:** High Performance adds Full (20–60 Mbps), Low Bandwidth (0.3–6 Mbps), and Automatic. Low Bandwidth supports slower links with softer motion. Automatic selects it on cellular and external mesh VPN paths and Full on other Wi-Fi and wired connections.
+- **Video and Audio:** Video no longer waits for audio by default. Enable Sync Video to Audio for synchronized playback. Improved bandwidth feedback, audio buffering, recovery, and startup for sleeping Macs.
+- **Connection Fallback:** High Performance can retry at Low Bandwidth, then Standard if video fails. Working Low Bandwidth video stays active; saved preferences are preserved.
+- **Proxy and Input:** Fixed system SOCKS5 proxy connection stalls. Added encrypted keyboard and pointer input for compatible Macs in Standard and High Performance.
+
+### GL.iNet Comet KVM
+
+- **Latency and Recovery:** Reduced mouse lag, stale video, and video memory use. Improved recovery; keyboard and mouse work without video to wake the computer.
+- **Local Cursor:** Draws a dot ahead of the remote cursor. Toggle it in the menu; set its default in Screen Sharing settings.
+- **Scroll Direction:** Reverse Scroll Direction corrects backwards scrolling, including on Macs using natural scrolling.
+
+### Tailscale and AI Agent
+
+- **Custom Server HTTPS:** Custom Tailscale and Headscale servers require HTTPS. Bare hostnames get HTTPS automatically; HTTP is rejected.
+- **Screen Sharing Reconnection:** Fixed Screen Sharing reconnect loops over in-app Tailscale.
+- **Claude Fable 5.2:** Replaces 5.1 for Anthropic and Bedrock, migrating saved selections. Bedrock uses the global inference profile.
+
+## 1.0.16-175 - November 8, 2026
+
+### GL.iNet Comet KVM
+
+- **KVM over IP:** Screen Sharing > KVM over IP connects to GL.iNet Comet devices running firmware 1.4 or later, with direct H.264 video, keyboard and mouse control, and SSH jump host support.
+- **Keyboard Input and Paste:** Paste as Keystrokes types clipboard text into the remote computer. Choose Computer's Keyboard Layout for touch keyboard input, dictation, and paste; hardware keys follow the remote computer's layout.
+- **Session Controls:** Adjust Video Quality and Latency Mode, refresh video, and use power and reset controls where available. Supports full-screen sessions and two-factor authentication.
+- **Saved Connections:** Save KVM connections as profiles, with passwords stored in Keychain when enabled.
+
+### Headscale and Tailscale
+
+- **Custom Coordination Server:** Tailscale settings now accept a custom Coordination Server, including self-hosted Headscale, in Whole Device and rootshell Only modes. Leave Server empty to use Tailscale.
+- **Auth Key Registration:** An optional Auth Key signs in a new device without the login page and is deleted after registration. Switching servers signs in as a new device; disconnect before changing the server or key.
+- **Sign-In Status:** Sign-in failures, including refused auth keys, now appear in Status.
+
+### Keyboard and Display
+
+- **International Hardware Keyboards:** The § key on UK and international hardware keyboards now works in keybinds and as a mod-tap key, tapping Escape by default. Layouts that put § on another key retain their existing shortcuts.
+- **Focus Borders:** On iOS 26 and later, square split panes' focus borders follow rounded display or iPad window corners, keeping the border visible at screen edges, including on Duo.
+- **Terminal Task Indicators:** Percentage progress, ongoing activity, paused states, and errors now sit at the pane edge facing the tab bar. With bottom tabs, they appear at the bottom instead of behind the status bar.
+- **Vertical Tab Sidebar:** The sidebar now scrolls to reveal tabs selected from the keyboard, top bar, or by opening a new tab. It stays put when the selected tab is already visible.
+
+### Reliability
+
+- **Screen Sharing over SSH:** Fixed corrupted frames and dropped Adaptive Screen Sharing sessions over Connect via SSH. Tunneled screen updates stay in order, with less stale video buffered on slower connections.
+- **Duplicate SSH Key Metadata:** Fixed a crash when returning to the app if an SSH key had duplicate synced and device-only Keychain metadata. Key loading and backup restore now tolerate duplicate IDs.
+- **Notification Hook Cleanup:** rootshell-notify install and upgrade now remove duplicate hooks even if another tool stripped their identifying tag. Uninstall removes those hooks too, and status no longer lists the home folder twice.
+
+## 1.0.16-174 - November 4, 2026
+
+### rootshell's On-Screen Keyboard
+
+- **Use in Text Fields:** Terminal Keyboard and Dictation now work in ordinary fields on iPhone and iPad, including Quick Connect. Password, one-time-code, and numeric fields keep Apple's keyboard; hands-free dictation never submits forms.
+- **International Layouts:** Added 21 layouts, including French AZERTY, German and English QWERTZ, Portuguese, Nordic, and Turkish, with language-specific long-press characters. Shift handles ẞ and Turkish İ, including modifier combinations. Prediction and suggestions remain English-only.
+- **Keyboard Menu:** Long-press the keyboard switch key for Placement, Style, or Layout. Space labels non-US layouts with a language code.
+- **Split Placement:** Placement > Split supports iPad thumb typing at the screen edges and Duo's flat inner display in either orientation. Duo's unsplit landscape keyboard and toolbar are narrower and centered.
+- **Steampunk Style:** Gears and a pressure gauge fill wide and split layouts and animate with nearby key presses.
+
+### Keyboard Toolbar and Gestures
+
+- **Separate Swipe Actions:** Swipe Gestures adds Separate Top and Bottom Swipes: assign different left and right actions to each half of the terminal. Touch swipes require Scroll Mode; trackpads use the shared actions.
+- **Drawer Gestures:** Swipe up or down from the drawer button to adjust rows. Slide sideways onto a key and release to send it and restore the prior drawer state. Works with Apple's keyboard and Terminal Keyboard.
+- **Custom Sequence Modifiers:** Fixed modifiers such as Ctrl+Shift being lost in multi-step custom toolbar and swipe sequences. Keys and text stay in order.
+
+### Tabs and Navigation
+
+- **Bottom Tab Bar:** Tab Bar Position can place any horizontal tab style below the terminal, above the keyboard or toolbar.
+- **Tab-Switching Swipes:** Swipes settle more smoothly. Trackpad swipes in mouse-capturing panes now settle when you lift your fingers.
+- **tmux and herdr Groups:** Groups show the profile or host above session details. On compact screens, new-window and session-list actions move to the long-press menu.
+- **Git Tab Icon:** Git tabs use a branch glyph instead of the red logo.
+
+### Session Restoration and Scrolling
+
+- **tssh Updates:** Added Zstandard output compression on compatible tsshd servers and more reliable KCP wakeup from idle.
+- **tssh Reattachment:** Restores full-screen contents, cursors, and terminal and keyboard modes for saved and local-shell connections. Redraws use the correct size; fresh remote shells clear stale modes.
+- **Mouse Capture Scrolling:** Fixed the first scrolling swipe doing nothing after a terminal app enabled mouse capture.
+
+### SSH Host Key Verification
+
+- **SSHFP Verification:** In Known Hosts, Verify Host Keys via DNS checks SSHFP records. Show in Prompt displays matches or warnings; Trust DNSSEC Matches connects automatically on a DNSSEC-validated match. Off by default.
+- **DNS over HTTPS:** Choose Cloudflare, Quad9, Google, Mullvad, or 360 Secure DNS. The resolver sees queried hostnames; IP addresses, single-label, .local, and .ts.net names are skipped.
+
+### Reliability and Connections
+
+- **Launch Before First Unlock:** Fixed default settings and missing tabs on launches before first unlock after reboot. Startup waits for protected data and keeps unreadable saved sessions for retry.
+- **External Config Files:** Fixed "Couldn't keep access to the selected file" when choosing an external config file on iOS.
+- **Kubernetes Connections:** Fixed missing AWS EKS clusters and failed kubeconfig imports.
+- **Tailscale HTTP Access:** Custom AI providers and port previews can use plain HTTP on Tailscale ts.net hostnames.
+- **Screen Sharing Clipboard:** Fixed text clipboard exchange in Standard Screen Sharing sessions.
+- **tssh Output Stalls:** Fixed burst-output stalls in tssh over rootshell Only Tailscale connections.
+- **SSH Channel Switching:** Channel switches cap buffered output to prevent excessive memory use; failed switches leave the existing session active.
+- **Tailscale Update:** Updated to 1.104.5, fixing direct connection drops after "unreachable" network errors and reducing stalls on lossy networks.
+- **Standalone Mac Local Shells:** Fixed "Login incorrect" after a new login. The helper exits with the app and cleans up shells promptly.
+
+## 1.0.16-173 - October 31, 2026
+
+### Terminal Layout and iPhone Duo
+
+- **Hidden Top Tab Bar:** With Show Top Tab Bar off, scrollback fills behind the status bar while the first row stays clear. tmux and herdr panes resize to match.
+- **Duo Tab Layout:** Front-display portrait tabs get a full-width row below the status area. Inner-display tabs sit beside the status area, with the side rail still available.
+- **Side Rail Controls:** Fixed the side rail's tab button disappearing after folding or resizing. The front-display tab sidebar leaves the rail accessible so the button can close it.
+- **Tab Previews and Logos:** Side rail tab switching shows the tab-name overlay. The overlay, hover previews, and Tab Exposé now show app logos.
+- **Keyboard Heights:** The Terminal Keyboard remembers separate inner- and front-display heights, adjustable in Settings or by swiping.
+- **Laptop Pose:** The detached keyboard docks below the fold in laptop pose. Unfolding restores its saved placement and floating position.
+
+### Agent Inbox
+
+- **Agent Messages:** Coding-agent hook messages collect in an inbox with Needs You, Working, Done, Failed, and Archived sections. Select an actionable message to open its terminal pane and archive it.
+- **Inbox Access and Layout:** Open the inbox from the terminal menu, sidebar agent summary, or Ctrl+Command+I. Choose a sidebar, floating, or full-size panel; iPhone uses a sheet.
+- **Live Activity:** Agent Messages offers Off (default), Unread Count (a badge on an existing activity), or Inbox (unread statuses replacing sessions, without message text). Tap to open the inbox.
+- **History and Cleanup:** History survives relaunch. Inactive messages archive after an hour and expire two hours later. Opening the inbox dismisses the floating tab switcher.
+
+### Installed Fonts
+
+- **System Font Picker:** Choose Installed Font... under System Fonts to access monospace fonts installed by other apps. Synced font choices load more reliably and replace fallback fonts.
+
+### Keyboard and Dictation
+
+- **Toolbar Modifier Gestures:** Swipe across toolbar modifiers to combine them; pause to lock them. A quick swipe from an active modifier clears them. Works with system and Terminal Keyboard toolbars.
+- **Detached Keyboard Docking:** Dragging the detached keyboard to the bottom no longer docks it accidentally. Use Docked in its menu, double-tap the handle, or pinch.
+- **Keyboard Layout Fixes:** Fixed the iPhone landscape hide-keyboard button and unused keyboard space after switching apps in split view.
+- **Dictation Submission:** Fixed Hands-Free, Insert & Return, and spoken "send" inserting a newline instead of submitting in Claude Code and Codex. Return follows dictated text after a short pause; subsequent input stays in order.
+
+### SSH, SFTP, and Security
+
+- **SSH Certificates:** Fixed crashes with no-expiry SSH certificates and added RSA/SHA-512 certificate verification. CA trust rejects SHA-1 signatures and host certificates without hostnames. RSA key sizes are checked.
+- **SSH Connection Handling:** Refused forwards and unsupported channel types no longer tear down a working SSH connection or tunnel. Invalid transport data closes the connection; queued protocol replies are bounded.
+- **Agent Forwarding:** Forwarded-agent replies stay in order, unsupported requests get failure replies, and queued requests stop on disconnect. The Mac agent verifies session-binding signatures and retains the original destination across forwarding hops.
+- **File Transfer Safety:** File copies set metadata through open handles where available, update directory modes more safely, and strip setuid/setgid bits. SFTP handles malformed paths, early EOF, and extreme file sizes more safely.
+- **Terminal Output:** SSH errors and SFTP filenames printed in the terminal are stripped of terminal control sequences.
+
+### Reliability and Updates
+
+- **Local Shell Archive Tools:** Updated to libarchive 3.8.11, fixing crashes on crafted Joliet ISO images. Fixed tar, cpio, bsdcat, and unzip pipes/redirection and a possible exit hang with concurrent sessions.
+- **Agent Usage Labels:** Ultra and Max 20x plans are labeled Claude Ultra.
+- **Scrolling During ping:** Fixed scrolling stutter while ping waits for an unreachable host.
+- **Vim Update:** Updated Vim to 9.2.1252, fixing Vim9 tuple and clipboard-provider crashes.
+- **Tailscale Update:** Updated Tailscale to 1.104.4 for ping attribution fixes, plus a zstd decoder crash fix for malformed control-server data.
+
+## 1.0.15-172 - October 25, 2026
+
+### Detached Terminal Keyboard
+
+- **Floating Keyboard on iPhone:** The built-in Terminal Keyboard can now float over the terminal on iPhone and iPhone Duo. Long-press the keyboard switch key and choose Detached. Drag the ellipsis handle to move it.
+- **iPad Controls and Saved Position:** On iPad with Use System Detached Keyboard turned off, the same menu is available alongside pinch gestures. Detached placement and position are remembered on the device after relaunching rootshell.
+- **Layout and Appearance:** Detached keyboard previews and glass background settings are now available on iPhone. The floating layout has taller key rows, wider 123 and Return keys, and smaller, heavier capital letters. The Apple Keyboard switch key moves beside the handle at the bottom.
+
+### Keyboard Reliability
+
+- **iPad System Detached Keyboard:** Fixed the keyboard jumping back or becoming impossible to drag after resizing, switching apps, or detaching. The ellipsis handle now moves it using iPadOS's own keyboard handle.
+- **Drawer Resizing and Placement:** Opening and closing the toolbar drawer resizes the system detached keyboard without clipping keys or leaving a gap. The keyboard sits lower, matching Apple's floating keyboard placement.
+- **Keyboard Transitions:** Fixed a flash of the full-width keyboard before the detached keyboard appeared when focusing a terminal, returning to rootshell, or switching tabs.
+- **Menus, Joystick, and Backgrounds:** Fixed the detached keyboard's long-press menu also triggering a keyboard switch when lifting your finger. The arrow joystick accepts drag gestures in an overflow drawer row, and styled backgrounds cover swipe pages edge to edge.
+- **herdr Tab Restoration:** Fixed keyboard flicker and detached-keyboard dragging problems while herdr restores tabs at launch.
+
+### Custom Keys and Swipe Gestures
+
+- **Keyboard Protocol Support:** Fixed custom combinations such as Ctrl+Shift+[ and Ctrl+Shift+Space losing Shift in apps such as Neovim that use the kitty keyboard protocol. Custom toolbar keys and swipe bindings containing a single key combination now follow the terminal's keyboard protocol, matching hardware keyboard input. Multi-step sequences keep their existing ordering.
+
+### iPhone Duo
+
+- **Floating Keyboard Position:** The floating keyboard moves clear of the fold when released, where there is room. In iPhone landscape it can also move over the side controls.
+- **Focus Recovery:** Improved keyboard focus recovery when folding or unfolding. If focus is still lost, the floating keyboard stays visible and its next key press restores focus before typing.
+- **Status Bar:** Fixed the status bar stacking vertically under the camera when folding with the keyboard detached.
+
+### zmx Session Switching
+
+- **Switching and Restoration:** Switching zmx sessions in Exposé moves the selected pane's connection without moving other clients attached to the same session or typing attach commands into shell history. Reconnection and relaunch restore the session you switched to.
+- **Switch Readiness and Previews:** Session selections are ignored until switching is ready, preventing Exposé from closing without changing sessions. Switching again immediately after a local session switch is more reliable, and previews begin loading sooner.
+
+## 1.0.15-171 - October 22, 2026
+
+### tssh and Terminal Graphics
+
+- **Terminal Size Replies:** Fixed terminal window and character-cell size replies being dropped over tssh, including when running tssh from the local shell. Remote apps such as terminal-browser can now obtain the pixel measurements needed to size graphics, fixing corrupt or incomplete rendering. macOS local shells and regular SSH connections were not affected.
+
+### New Tab and Keyboard Focus
+
+- **Command+T:** Fixed opening a local shell behind the Connections panel and leaving it without keyboard focus, including after exiting the last shell. Creating the shell now closes the panel and focuses the new tab.
+- **Escape:** Escape now dismisses the Connections panel when a terminal is open, including on older iPadOS versions. Focused search fields retain their keyboard input.
+
+### Custom Keys and Swipe Gestures
+
+- **Symbol Picker:** Added a Symbols tab to the key-combination picker for custom toolbar keys and swipe gesture sequences. Choose punctuation and symbols directly and combine them with modifiers. Editing an existing symbol opens the Symbols tab.
+- **Shift and Ctrl Combinations:** Fixed combinations with digits and punctuation, including Shift+1, Ctrl+[, and Ctrl+Shift+-. These now send the corresponding shifted characters or terminal key sequences.
+
+### iPhone Duo Touch Keyboard
+
+- **Split Terminal Keyboard:** On iOS 27.1 and later, rootshell's docked terminal keyboard splits into two halves around the fold when iPhone Duo is half open, with a space bar on each side. This adds split mode to the terminal keyboard; the system keyboard already supported it.
+- **Fold-Aware Layout:** Toolbar buttons, drawer keys, and navigation and shortcut grids stay clear of the fold. The layout updates as the hinge moves and keeps the bottom row clear of rounded screen corners.
+
+### Local Shell (iOS/visionOS)
+
+- **Vim Update:** Updated bundled Vim to 9.2.1225, including upstream security fixes and refreshed syntax highlighting, filetype plugins, and completion support.
+- **Vim Runtime Files:** Restored missing runtime files that could cause errors when opening Rust, shell, TypeScript, PHP, and SQL files or using Python indentation. Trimmed unused documentation to reduce the runtime bundle size.
+
+## 1.0.15-170 - October 20, 2026
+
+### Security Updates
+
+- **Certificate Validation:** Rebuilt the tssh and VPN frameworks with Go 1.27.3, which rejects certificate chains containing the compromised eMudhra CA keys.
+- **Local Shell Certificates:** Updated the local shell's curl CA certificate bundle to remove the eMudhra roots. Existing installations now refresh their local copy when the bundled certificates change.
+
+### Remote Ports
+
+- **Port Discovery:** Enable Show Remote Ports in Settings -> Appearance -> Window to discover listening TCP ports on your remote host. Off by default. Tap or hover over the globe at the bottom-right of the terminal to see ports; long rows scroll sideways.
+- **Forward and Browse:** Choose a port to forward it to this device and open its page in a new rootshell tab. The editable address bar supports paths and switching between HTTP and HTTPS, including self-signed development servers on that forward. Page text follows the terminal font size.
+- **Supported Connections:** Works over SSH, tssh, and the retained SSH connection for Mosh/Roam, including tmux and herdr control-mode panes using those connections. Mosh/Roam sessions restored after an app relaunch need a fresh SSH bootstrap for this feature.
+- **Scanning:** Scans run only for visible terminals while the app is in the foreground, with one shared scan per connection. Where supported, results are limited to services started under that connection; multiplexer sessions fall back to a broader list.
+- **Forward Controls:** Port menus offer Copy Local URL and Stop Forward. Tunnels bind only to this device's loopback address, use another local port if the preferred one is occupied, and end with the connection.
+
+### Agent Push Notifications
+
+- **Pi, Oh My Pi, and Hermes:** Added native integrations with turn completion, failure, and supported requests for human input. Waiting reminders are delayed by two seconds and cancelled if answered first. Pi and Oh My Pi notifications include their agent logos.
+- **Sending Host:** Notification titles now include the sending hostname, making it easier to distinguish agents running on different computers.
+- **Completion Delivery:** Fixed completion notifications being lost when a one-shot Codex command exits. Pi and Oh My Pi also finish pending completion delivery during normal shutdown and avoid reporting intermediate continuations as finished turns.
+- **Hook Client Update:** Update rootshell-notify on each sending computer using Install or Upgrade the Hook Client in Push Notification settings, then restart the agents or reload extensions. Hermes also requires enabling the rootshell-push plugin with `hermes plugins enable rootshell-push`.
+
+### Mac Automation and Reconnection
+
+- **Pane Automation:** New AppleScript commands: `focus pane`, `current pane id`, and `list pane ids`. Scripts can identify and focus terminal panes across tabs and windows by UUID, including tmux and herdr control-mode panes.
+- **Dark Wake:** tssh pauses reconnection during macOS Dark Wake, preventing a sleeping Mac from reconnecting and resizing a shared tmux window.
+
+### Terminal and Theme Fixes
+
+- **tmux Pane Focus:** Fixed focus jumping back to an earlier tmux pane when switching panes quickly while selection commands were still in flight.
+- **Windows Launch Commands:** Fixed configured launch commands being typed without executing in Windows consoles. Launch commands now send Return, including between lines of multiline commands.
+- **Toolbar Modifiers:** Toolbar modifiers now apply to custom Page Up, Page Down, and other single special keys, so combinations such as Ctrl+Page Up work.
+- **System Theme Matching:** Fixed Match System Theme stopping after the window it was observing closed. Automatic light/dark themes now follow a remaining window and respond to changes in the app's Appearance setting.
+- **Revealing Focused Panes:** Focusing another pane through automation or a notification now reveals it when a sibling pane is zoomed or full-screen.
+
+### Local Shell (iOS/visionOS)
+
+- **Working Directory Recovery:** Fixed a crash opening a local shell after its working directory was deleted or became inaccessible, such as a bookmarked folder belonging to an uninstalled app. Falls back to the home directory.
+
+## 1.0.14-169 - October 17, 2026
+
+### Screen Sharing on Linux
+
+- **wayshare Support:** Connect to wayshare Screen Sharing servers on Linux, including Hyprland desktops, with Apple SRP login. Both Standard and High Performance modes are supported.
+- **Remote System:** Added Automatic, Mac, and Linux choices in Screen Sharing connections. Automatic recognizes wayshare and sends Option as Alt; choose Linux to force this behavior for other Linux desktops shared with Apple's protocol.
+- **Apple SRP:** Added Apple SRP to the security choices.
+
+### Screen Sharing Fixes
+
+- **Multiple Displays:** Fixed Standard mode getting stuck on "Waiting for first screen update" when connecting to a Mac with multiple displays, whether viewing one display or all displays together. Mixed display sizes, gaps between displays, and displays that send their first image later no longer prevent the picture from appearing.
+- **Display Positioning:** Fixed a selected display being cropped and clicks landing in the wrong place when it was not the leftmost display in the remote desktop layout.
+- **VeNCrypt TLS:** Fixed connections failing with "EOF during handshake" on servers such as WayVNC.
+
+### Startup and Tab Menus
+
+- **Folder Restoration:** Fixed launch hangs and crashes while restoring bookmarked folders, especially just after a reboot when the system Files service is slow. Folder restoration now runs in the background; local shells and local AI agent commands wait for folder access before starting.
+- **Tab Menu Freezes:** Fixed app freezes caused by keyboard or tab updates while the top tab bar's tab context menus or group/project menu were open.
+
+### Floating Panels
+
+- **Panel Positioning:** Floating panels such as HTTP Capture, File Manager, and Find can now be dragged over the pinned tab sidebar, giving you more room to position them. Full-size panels continue to fill the terminal area.
+
+## 1.0.14-168 - October 16, 2026
+
+### Theme Gradient Styles
+
+- **Theme-Based Styles:** Theme Gradient now previews eight styles: Theme, Glow, Contrast, Spectrum, Tonal, Warm, Cool, and Mist. Each uses the current theme's colors and changes with the theme.
+- **Custom Colors:** Choose Custom to set Base, Glow, and Blend colors. Start From a Style copies a preset's colors for editing; custom colors stay fixed when you change themes.
+- **Gradient Adjustments:** Vibrance and Brightness adjust every style, with Reset Adjustments to restore defaults. Available for the terminal effect and window backdrop in Settings -> Background Effect.
+- **Matching Colors:** Tab bar colors and terminal background-color reports follow the chosen backdrop colors.
+
+### Tabs and Rounded Panes
+
+- **Group Menu Size:** The top tab bar's group/project menu offers Small, Medium, Large, and Extra Large sizes. Right-click or two-finger tap it to choose, or use Group Menu Size in Settings or Quick Settings. Small keeps the original size.
+- **Menu Selection:** Group, project, and size menus show a checkmark beside the active choice.
+- **Pane Gaps:** With Rounded Panes enabled, effects no longer brighten split-pane gaps. Gaps match the surrounding backdrop, including during tab swipes.
+- **Closing Tabs:** Fixed a crash when closing the last tab with a translucent Integrated tab bar.
+
+### Live Weather
+
+- **Mid-Level Clouds:** Added a separate layer of altocumulus patches or altostratus sheets. Overcast mid-level clouds shade the sky and clouds below.
+- **Cloud Height and Shape:** Low-cloud height follows station observations when available, or an estimate from temperature and dew point. Forecast instability and reported storm clouds shape flat layers, heaped clouds, and taller formations.
+- **Smoother Gradients:** Reduced visible banding at low effect intensity.
+- **Weather Code Handling:** Fixed a crash from an out-of-range Open-Meteo weather code. Unusable codes fall back to cloud-cover data when available.
+
+### Terminal Theme Detection
+
+- **Light/Dark Reports:** Programs that query or follow the terminal's light/dark scheme receive the active theme's scheme correctly, including dark themes. Updates reach the terminal immediately.
+- **Background Appearance:** On iPhone and iPad, app-switcher snapshots no longer trigger spurious light/dark changes while rootshell is in the background. Real appearance changes apply when returning to the app.
+
+### Local Shell Commands (iOS/visionOS)
+
+- **curl Update:** Updated curl to 8.23.0, fixing an HTTP/2 upload use-after-free (CVE-2026-92392). Concurrent curl commands in separate sessions keep independent transfer lists and parallel-transfer counts.
+- **Archive Tools:** Updated to libarchive 3.8.10, fixing a ZIP-writing heap overflow with very long paths (CVE-2026-45308), hangs on crafted ISO images, and a use-after-free during unzip cleanup. Archive commands keep working buffers separate across sessions.
+- **unzip and tar:** unzip rejects unsafe parent-directory paths and symlink targets, and tries .zip and .ZIP when a filename without an extension is not found. tar gains `--mode` for setting archived file permissions.
+
+## 1.0.14-167 - October 13, 2026
+
+### Live Weather
+
+- **Weather Background:** Added Live Weather in Settings -> Background Effect: a sky that follows the day, with clouds, rain, snow, fog, wind, thunderstorms, sun, moon, and stars.
+- **Location and Privacy:** Use Device Location or choose a city. Location is rounded to about 1 km and sent directly to weather providers only to fetch weather data; rootshell servers never receive it. Without a location or city, the sky follows your time zone.
+- **Sidebar Forecast:** The vertical tab sidebar shows conditions and temperature while Live Weather is visible. Tap for details and a six-hour forecast; Show in Tab Sidebar controls the row.
+- **Weather Providers:** Forecasts use Open-Meteo with MET Norway backup. In the US, National Weather Service observations update current conditions, and NWS forecasts provide a fallback.
+- **Controls and Preview:** Adjust Reading Protection, stars, sun/moon, and lightning. Preview and Demo Mode show conditions and times of day without fetching weather.
+- **Motion and Battery:** Reduce Motion shows a still sky; it and Dim Flashing Lights disable lightning. Battery Saver lowers quality automatically.
+
+### Multiple SSH Jump Hosts and Config Import
+
+- **Jump Host Chains:** Connect through an ordered chain of jump hosts. Add, edit, remove, or reorder hops in connection and profile editors, with separate credentials per hop.
+- **Command-Line Support:** Comma-separated `-J` lists work with `ssh`, `tssh`, `scp`, and `sftp`, with per-hop users, ports, and bracketed IPv6.
+- **OpenSSH Route Import:** OpenSSH import resolves jump aliases and nested ProxyJump routes. Invalid or looping routes produce warnings.
+- **Import Precedence:** Fixed OpenSSH import precedence: matching Host blocks, wildcards, and Include files follow file order, with the first value winning. ProxyJump/ProxyCommand precedence follows their order. `IdentityFile none` suppresses default keys without discarding explicitly listed keys.
+- **Connections Through Chains:** Chains work for file transfers, Git over SSH, remote commands, and SSH VPNs. Mosh uses the chain to start its server; UDP still needs a reachable target.
+- **tssh UDP Relays:** tssh relays UDP through multiple hops for VPNs and resumed sessions. Each relay needs tsshd and reachable UDP ports; relays must run consecutively from hop one. `--jump-relay` applies to the whole `-J` chain.
+
+### Scrolling, Backgrounds, and Tabs
+
+- **Smoother Scrolling:** Optimized the rendering pipeline, especially when blending multiple layers, transparency, and background effects. Resolved upstream libghostty performance issues, improved flick-and-coast scrolling on ProMotion displays, and fixed glyph corruption while scrolling.
+- **Soft Scroll Edges:** Added Soft Scroll Edges in Appearance and Quick Settings to fade and blur lists under toolbars and the title bar on iOS/iPadOS and macOS 26+. Off by default.
+- **Text Above Effect:** Added Text Above Effect, on by default, to preserve text, cursor, and selection colors while effects tint the background, including Tab Expose and previews. Available in Background Effect settings and Quick Settings. Program-painted backgrounds cover the effect there.
+- **Background Framing:** Weather, Aquarium, Aurora, Theme Gradient, Solar Graph, photos, and videos fit above the docked keyboard and toolbar, keeping the scene's bottom visible as the keyboard opens or closes.
+- **Integrated Tab Backgrounds:** The selected Integrated tab uses the same background as the terminal beneath it, including animated effects, Tint by Host, and colors set by running programs. It stays matched during tab swipes and in full-size panels and Tab Expose. On Mac, the tab matches the terminal's transparency over the desktop.
+- **Theme Gradient:** Theme Gradient no longer darkens the band behind the status bar and tabs.
+
+### Program Icons
+
+- **Node.js Logo:** Tabs running `node`, `npm`, or `npx` now show the Node.js logo.
+
+### herdr Keyboard Fixes
+
+- **Fallback Key Encoding:** In fallback mode, toolbar Ctrl+C sends an interrupt instead of typing c. Ctrl, Alt, and Cmd chords encode correctly; Alt with Caps Lock preserves uppercase on press, repeat, and release.
+
+## 1.0.14-166 - October 11, 2026
+
+### Theme Gradient Backdrop
+
+- **Window-Wide Gradient:** Added Backdrop in Settings -> Background Effect for a window-wide Theme Gradient that shows around Rounded Panes and through transparent terminals. Adjust Drift speed or turn it off; motion respects Reduce Motion and pauses in inactive apps and windows.
+- **Backdrop Transparency:** On iPhone, iPad, and visionOS, backdrop transparency includes pinned sidebars; iPhone and iPad offer Clear and Regular Liquid Glass. On Mac, Transparent Backdrop shows the desktop at the window's opacity; turning it off keeps the gradient opaque.
+- **Matching Surfaces:** Tabs, sheets, sidebars, and keyboards match the backdrop.
+
+### Shell and Program Icons
+
+- **Program Logos:** Tab and sidebar icons follow focus, and agent badges cover the whole tab. Added logos for bash, zsh, fish, Nushell, Elvish, xonsh, Vim, Neovim, Helix, Emacs, htop, btop, tail, Git, Python, Ruby, Cargo, rustc, rustup, Deno, Homebrew, and tmux. Other shells, editors, monitors, pagers, file managers, SSH/Mosh sessions, and multiplexers use category icons; other programs get a Running icon.
+- **Automatic Detection:** Program icons work automatically in macOS local shells, tmux control mode, and herdr control mode with the latest rootshell fork (rootshell.0.1.9 or later on macOS/Linux). Save your work and restart herdr servers after updating. Elsewhere, shell integration is required; source the repository's bash/zsh or fish demo.
+- **Running Cards and Controls:** Running cards show elapsed time for longer commands without agent counts or notifications. Show Program Icons in Settings -> Tabs or Quick Settings hides program logos and Running cards; agent badges are controlled separately.
+
+### Rounded Panes and Tabs
+
+- **Lit Edges and Integrated Tabs:** Rounded panes and docked sidebars gain lit edges. Integrated tabs join the card and show progress, with edges tracking tab switches and swipes.
+- **Matching Panels:** Tab expose, the full-size file manager, and HTTP Capture match rounded cards and integrated tabs. Full-size panels follow Transparent Pinned Sidebar.
+- **Tab Layout and Swipes:** Tab swipes preserve pane gaps. Tabs stay above terminals past pinned sidebars, and selection stays visible in narrow tab bars. Tab transitions respect Disable Tab Bar Animations.
+- **iPhone Layout:** Tabs on Dynamic Island iPhones sit below the status bar. Hiding the keyboard no longer shifts the terminal's top edge.
+
+### iPad Keyboard and Sidebars
+
+- **Launch Crash:** Fixed a launch crash on iPadOS 27 with the custom touch keyboard enabled.
+- **Keyboard Position:** Detached keyboards keep their position across tabs. With a hardware keyboard connected, toggling the AI sidebar no longer flashes an empty keyboard card.
+- **Sidebar Layout:** Fixed floating-keyboard shifts and sidebar lists overlapping footers, transfers, or the AI composer. Rounded sidebars stay above docked keyboards.
+- **Side-Panel Navigation:** Fixed profile-folder, Settings, and captured-request pages escaping side panels or lingering after closure on iPadOS 27.1 or later.
+
+### herdr Control Mode
+
+- **Fallback Rendering:** Fixed CJK rendering, popup clipping, and wide-glyph selection in fallback mode with upstream herdr, without the rootshell fork. Selecting either half of a wide glyph highlights the whole glyph.
+- **Query Replies:** On protocol 2 servers, other clients' query replies no longer change program colors or leave stray replies at the prompt.
+
+### Tailscale
+
+- **rootshell Only Recovery:** Fixed rootshell Only hanging after backgrounding. Socket resets preserve sessions, and stalled recovery safely restarts the engine across Disconnect and mode changes.
+- **Startup Cancellation:** Turning off rootshell Only during startup stops the engine.
+- **Connection Logs:** VPN Connection logs now include rootshell Only state, interface changes, and recovery.
+
+### Terminal Rendering and Themes
+
+- **Consistent Colors:** iOS and macOS terminal colors match the app UI, and translucent fills blend consistently. TUI apps receive background-color reports that adapt as transparency changes over the gradient. Dark/light reports match the theme, and AI panels follow tab themes.
+- **Scroll Indicators:** Fixed oversized scroll indicators flashing white when returning to live output. Native scrolling uses one indicator, including for keyboard and action scrolling.
+
+### SSH and SFTP Security
+
+- **Malformed SSH Messages:** Hardened ECDSA parsing and SSH channels against malformed messages that could cause memory corruption, crashes, or stalled writes.
+- **Bounded Buffering:** Limited SFTP and forwarded SSH-agent buffering. Zero-length SFTP messages are rejected, and file reads use bounded chunks.
+
 ## 1.0.14-165 - October 9, 2026
 
 ### Program Status Protocol (OSC 7501)

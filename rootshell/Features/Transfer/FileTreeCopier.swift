@@ -22,6 +22,9 @@ enum FileTreeCopier {
         let size: Int64
         let mode: UInt32?
         let modified: Date?
+        /// Originating transfer root so move cleanup tracks errors directly rather
+        /// than matching child paths back to roots by string prefix.
+        var rootID: UUID? = nil
 
         var isFile: Bool {
             if case .file = kind { return true }
@@ -37,25 +40,33 @@ enum FileTreeCopier {
     /// The item plus, for a directory, everything beneath it in copy order.
     /// The selected item is dereferenced if it is a link; nested links are
     /// copied as links, so a link cycle can't recurse forever.
-    static func expand(_ path: String, into target: String, fs: FileSystemEndpoint) async throws -> [Item] {
+    /// On S3, `isDirectory` disambiguates when both a file and a folder share `path`.
+    static func expand(
+        _ path: String,
+        into target: String,
+        fs: FileSystemEndpoint,
+        isDirectory: Bool? = nil,
+        rootID: UUID? = nil
+    ) async throws -> [Item] {
         let info: FileSystemEndpoint.ItemInfo
-        if let followed = try? await fs.info(path) {
+        if let followed = try? await fs.info(path, isDirectory: isDirectory) {
             info = followed
         } else {
-            info = try await fs.info(path, followLinks: false)
+            info = try await fs.info(path, followLinks: false, isDirectory: isDirectory)
             if info.isSymlink {
-                return [Item(kind: .symlink(target: try await fs.readLink(path)), source: path, destination: target, size: 0, mode: nil, modified: nil)]
+                return [Item(kind: .symlink(target: try await fs.readLink(path)), source: path, destination: target, size: 0, mode: nil, modified: nil, rootID: rootID)]
             }
         }
         guard info.isDirectory else {
-            return [Item(kind: .file, source: path, destination: target, size: Int64(clamping: info.size), mode: info.permissions, modified: info.modified)]
+            return [Item(kind: .file, source: path, destination: target, size: Int64(clamping: info.size), mode: info.permissions, modified: info.modified, rootID: rootID)]
         }
-        var items = [Item(kind: .directory, source: path, destination: target, size: 0, mode: info.permissions, modified: info.modified)]
-        try await walk(path, into: target, fs: fs, items: &items)
+        var items = [Item(kind: .directory, source: path, destination: target, size: 0, mode: info.permissions, modified: info.modified, rootID: rootID)]
+        try await walk(path, into: target, fs: fs, rootID: rootID, items: &items)
         return items
     }
 
-    private static func walk(_ directory: String, into target: String, fs: FileSystemEndpoint, items: inout [Item]) async throws {
+    private static func walk(_ directory: String, into target: String, fs: FileSystemEndpoint, rootID: UUID?, depth: Int = 0, items: inout [Item]) async throws {
+        guard depth < FileTransferLogic.maxFolderDepth else { throw FileTransferLogic.FolderTooDeep(path: directory) }
         // Strict: a move deletes the source tree afterwards, so nothing may be skipped.
         for entry in try await fs.list(directory, strict: true) {
             try Task.checkCancellation()
@@ -69,12 +80,12 @@ enum FileTreeCopier {
                 } else {
                     linkTarget = try await fs.readLink(entry.path)
                 }
-                items.append(Item(kind: .symlink(target: linkTarget), source: entry.path, destination: destination, size: 0, mode: nil, modified: nil))
+                items.append(Item(kind: .symlink(target: linkTarget), source: entry.path, destination: destination, size: 0, mode: nil, modified: nil, rootID: rootID))
             } else if entry.isDirectory {
-                items.append(Item(kind: .directory, source: entry.path, destination: destination, size: 0, mode: entry.permissions, modified: entry.modifiedDate))
-                try await walk(entry.path, into: destination, fs: fs, items: &items)
+                items.append(Item(kind: .directory, source: entry.path, destination: destination, size: 0, mode: entry.permissions, modified: entry.modifiedDate, rootID: rootID))
+                try await walk(entry.path, into: destination, fs: fs, rootID: rootID, depth: depth + 1, items: &items)
             } else {
-                items.append(Item(kind: .file, source: entry.path, destination: destination, size: entry.size, mode: entry.permissions, modified: entry.modifiedDate))
+                items.append(Item(kind: .file, source: entry.path, destination: destination, size: entry.size, mode: entry.permissions, modified: entry.modifiedDate, rootID: rootID))
             }
         }
     }
@@ -97,10 +108,10 @@ enum FileTreeCopier {
             try await destination.createSymlink(at: item.destination, target: target)
         case .file:
             // openNewFile replaces a link in the way itself.
-            try await copyFile(item, from: source, to: destination, onBytes: onBytes)
-            if preserveAttributes {
+            let appliedOnHandle = try await copyFile(item, from: source, to: destination, preserveAttributes: preserveAttributes, onBytes: onBytes)
+            if preserveAttributes, !appliedOnHandle {
                 if let modified = item.modified { try? await destination.setModificationDate(item.destination, date: modified) }
-                if let mode = item.mode { try? await destination.setPermissions(item.destination, mode: mode) }
+                if let mode = item.mode { try? await destination.setPermissions(item.destination, mode: mode & 0o777) }
             }
         }
     }
@@ -110,20 +121,54 @@ enum FileTreeCopier {
     static func applyDirectoryModes(_ items: [Item], on destination: FileSystemEndpoint) async {
         for item in items.reversed() {
             guard case .directory = item.kind, let mode = item.mode else { continue }
-            try? await destination.setPermissions(item.destination, mode: mode)
+            try? await destination.restoreDirectoryMode(item.destination, mode: mode)
         }
     }
 
-    /// Copies a whole tree, stopping at the first failure.
+    /// Renames `path` over `target`, keeping the old target beside it until the rename lands,
+    /// so a rename the server refuses leaves both items in place. False means copy instead.
+    static func renameReplacing(
+        _ path: String,
+        to target: String,
+        on fs: FileSystemEndpoint,
+        targetIsDirectory: Bool?
+    ) async throws -> Bool {
+        let current = try await fs.info(target, followLinks: false)
+        if let targetIsDirectory, !current.isSymlink, current.isDirectory != targetIsDirectory {
+            throw FileTransferLogic.ItemTypeChanged(name: FileTransferLogic.lastComponent(of: target))
+        }
+        let backup = FileTransferLogic.join(FileTransferLogic.parent(of: target), ".rootshell-replaced-\(UUID().uuidString)")
+        // Unstructured so a cancelled job can't stop the swap halfway.
+        return try await Task {
+            guard (try? await fs.rename(target, to: backup)) != nil else { return false }
+            guard (try? await fs.rename(path, to: target)) != nil else {
+                do {
+                    try await fs.rename(backup, to: target)
+                } catch {
+                    throw FileTransferLogic.ReplacedItemMoved(name: FileTransferLogic.lastComponent(of: target), backup: backup)
+                }
+                return false
+            }
+            try? await fs.removeRecursively(backup)
+            return true
+        }.value
+    }
+
+    /// Copies a whole tree, stopping at the first failure. `replacing` clears the target,
+    /// but only after the source has been listed in full.
     static func copyTree(
         _ path: String,
         to target: String,
         from source: FileSystemEndpoint,
         to destination: FileSystemEndpoint,
         preserveAttributes: Bool = false,
+        replacing: Bool = false,
         onBytes: @escaping @MainActor (Int64) -> Void = { _ in }
     ) async throws {
         let items = try await expand(path, into: target, fs: source)
+        if replacing, try await destination.infoIfExists(target, followLinks: false) != nil {
+            try await destination.removeRecursively(target)
+        }
         try await copyItems(items, from: source, to: destination, preserveAttributes: preserveAttributes, onBytes: onBytes) { _, error in
             if let error { throw error }
         }
@@ -191,20 +236,18 @@ enum FileTreeCopier {
         var rest = items.filter { !$0.isDirectory }
         if destination.foldersAreImplicit {
             // A folder appears with the first file inside it; only empty ones need a marker.
-            var filled: Set<String> = []
-            for item in rest where item.isFile {
-                var parent = FileTransferLogic.parent(of: item.destination)
-                while parent != "/", parent != ".", filled.insert(parent).inserted {
-                    parent = FileTransferLogic.parent(of: parent)
-                }
-            }
-            for folder in folders where filled.contains(folder.destination) {
+            // Compare parent paths by exact UTF-8 bytes so an NFD sibling containing files
+            // never suppresses an empty NFC folder's marker.
+            let filled = FileTransferLogic.implicitPopulatedFolderBytes(
+                fileDestinations: rest.filter(\.isFile).map(\.destination)
+            )
+            for folder in folders where filled.contains(FileTransferLogic.folderBytesKey(folder.destination)) {
                 try onFinish(folder, nil)
             }
-            rest += folders.filter { !filled.contains($0.destination) }
+            rest += folders.filter { !filled.contains(FileTransferLogic.folderBytesKey($0.destination)) }
         } else {
             // One depth at a time, so every folder's parent exists before it.
-            let levels = Dictionary(grouping: folders) { $0.destination.split(separator: "/").count }
+            let levels = Dictionary(grouping: folders) { FileTransferLogic.pathComponents(of: $0.destination).count }
             for depth in levels.keys.sorted() {
                 try await pool(units(levels[depth] ?? []), runUnit)
             }
@@ -244,17 +287,20 @@ enum FileTreeCopier {
         }
     }
 
-    /// Copies one file; a folder at `path` is refused rather than walked.
+    /// Copies one file; a folder at `path` is refused rather than walked, and one
+    /// over `maxSize` bytes, reported or actually read, with EFBIG.
     static func copySingleFile(
         _ path: String,
         to target: String,
         from source: FileSystemEndpoint,
-        to destination: FileSystemEndpoint
+        to destination: FileSystemEndpoint,
+        maxSize: Int64? = nil
     ) async throws {
         let info = try await source.info(path)
         guard !info.isDirectory else { throw POSIXError(.EISDIR) }
+        if let maxSize, Int64(clamping: info.size) > maxSize { throw POSIXError(.EFBIG) }
         let item = Item(kind: .file, source: path, destination: target, size: Int64(clamping: info.size), mode: nil, modified: nil)
-        try await copyFile(item, from: source, to: destination) { _ in }
+        _ = try await copyFile(item, from: source, to: destination, preserveAttributes: false, maxSize: maxSize) { _ in }
     }
 
     /// Two source names that differ only in case or accents, which the destination
@@ -289,7 +335,14 @@ enum FileTreeCopier {
             let tag = ".rootshell-\(UUID().uuidString.prefix(8))-"
             let probe = FileTransferLogic.join(folder, tag + theirs)
             try await fs.openWriter(probe, exclusive: true).close()
-            let aliased = await fs.exists(FileTransferLogic.join(folder, tag + mine))
+            let aliased: Bool
+            do {
+                aliased = try await fs.infoIfExists(FileTransferLogic.join(folder, tag + mine), followLinks: false) != nil
+            } catch {
+                // Unstructured, so a cancelled job still cleans up.
+                await Task { try? await fs.removeFile(probe) }.value
+                throw error
+            }
             // Unstructured, so a cancelled job still cleans up.
             await Task { try? await fs.removeFile(probe) }.value
             if !aliased { return false }
@@ -319,10 +372,11 @@ enum FileTreeCopier {
         try await destination.removeFile(path)
     }
 
-    private static func copyFile(_ item: Item, from source: FileSystemEndpoint, to destination: FileSystemEndpoint, onBytes: @MainActor (Int64) -> Void) async throws {
+    /// Returns true when `preserveAttributes` was satisfied through the open handle.
+    private static func copyFile(_ item: Item, from source: FileSystemEndpoint, to destination: FileSystemEndpoint, preserveAttributes: Bool, maxSize: Int64? = nil, onBytes: @MainActor (Int64) -> Void) async throws -> Bool {
         if try await destination.copyOnServer(item.source, from: source, to: item.destination) {
             onBytes(item.size)
-            return
+            return false
         }
         let reader = try await source.openReader(item.source)
         let writer: any ChunkWriter
@@ -335,7 +389,10 @@ enum FileTreeCopier {
         var counted: Int64 = 0
         var failure: Error?
         do {
-            try await PipelinedTransfer.copy(from: reader, to: writer, size: item.size > 0 ? UInt64(item.size) : nil) { total in
+            try await PipelinedTransfer.copy(
+                from: reader, to: writer, size: item.size > 0 ? UInt64(item.size) : nil,
+                maxSize: maxSize.map { UInt64(max(0, $0)) }
+            ) { total in
                 onBytes(total - counted)
                 counted = total
             }
@@ -343,6 +400,11 @@ enum FileTreeCopier {
             failure = error
         }
         try? await reader.close()
+        var appliedOnHandle = false
+        if failure == nil, preserveAttributes, item.mode != nil || item.modified != nil {
+            // A refusal here is no better by path, so it isn't retried there.
+            appliedOnHandle = (try? await writer.applyAttributes(mode: item.mode, modified: item.modified)) ?? true
+        }
         // The item only counts as copied once the destination accepts the close.
         if failure == nil {
             do {
@@ -359,5 +421,6 @@ enum FileTreeCopier {
             if !writer.replacesAtomically { try? await destination.removeFile(item.destination) }
             throw failure
         }
+        return appliedOnHandle
     }
 }

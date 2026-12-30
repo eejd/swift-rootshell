@@ -8,11 +8,7 @@ extension Ghostty.Action {
         let needle: String?
 
         init(c: ghostty_action_start_search_s) {
-            if let cStr = c.needle {
-                self.needle = String(cString: cStr)
-            } else {
-                self.needle = nil
-            }
+            self.needle = String(cString: c.needle)
         }
     }
 }
@@ -34,8 +30,8 @@ extension Ghostty {
 }
 
 extension Ghostty.Action {
-    struct ProgressReport {
-        enum State: CustomStringConvertible {
+    struct ProgressReport: Equatable, Sendable {
+        enum State: Equatable, Sendable, CustomStringConvertible {
             case remove
             case set
             case error
@@ -120,10 +116,21 @@ extension Ghostty.Action {
             default: kind = .none
             }
             progress = c.progress >= 0 ? UInt8(c.progress) : nil
-            id = c.id.map { String(cString: $0) } ?? ""
-            app = c.app.map { String(cString: $0) } ?? ""
-            title = c.title.map { String(cString: $0) } ?? ""
-            msg = c.msg.map { String(cString: $0) } ?? ""
+            id = String(cString: c.id)
+            app = String(cString: c.app)
+            title = String(cString: c.title)
+            msg = String(cString: c.msg)
+        }
+
+        /// A report that did not come through this app's own parser.
+        init(id: String, state: State, kind: Kind, progress: UInt8?, app: String, title: String, msg: String) {
+            self.id = id
+            self.state = state
+            self.kind = kind
+            self.progress = progress
+            self.app = app
+            self.title = title
+            self.msg = msg
         }
 
         /// One line for ProgramStatusDebugLogger.

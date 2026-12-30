@@ -534,10 +534,24 @@
 		<string></string>
 		<string>file</string>
 	</array>
+	<key>rex</key>
+	<array>
+		<string>MAIN</string>
+		<string>rex_main</string>
+		<string></string>
+		<string>file</string>
+	</array>
 	<key>git</key>
 	<array>
 		<string>MAIN</string>
 		<string>git_main</string>
+		<string></string>
+		<string>file</string>
+	</array>
+	<key>git-pager</key>
+	<array>
+		<string>MAIN</string>
+		<string>git_pager_main</string>
 		<string></string>
 		<string>file</string>
 	</array>

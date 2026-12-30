@@ -26,6 +26,14 @@ nonisolated enum TerminalKeyboardGeometry {
         return intersection.isNull || intersection.isEmpty ? .zero : intersection
     }
 
+    /// Both frames are in screen coordinates. Allow rounding at the input
+    /// window boundary, but reject bars under the keys or on the old display.
+    static func barIsPlaced(_ actual: CGRect?, expected: CGRect) -> Bool {
+        guard let actual, !actual.isEmpty, !expected.isEmpty else { return false }
+        return abs(actual.minX - expected.minX) <= 2 && abs(actual.maxX - expected.maxX) <= 2
+            && abs(actual.minY - expected.minY) <= 2 && abs(actual.maxY - expected.maxY) <= 2
+    }
+
     static func includingAccessory(keyboard: CGRect, accessory: CGRect?, container: CGRect) -> CGRect {
         guard let accessory,
               !keyboard.isNull, !keyboard.isEmpty,
@@ -39,5 +47,45 @@ nonisolated enum TerminalKeyboardGeometry {
               accessory.maxY >= keyboard.minY - 2,
               accessory.minY <= keyboard.minY + 2 else { return keyboard }
         return keyboard.union(accessory)
+    }
+}
+
+/// Presentation evidence belongs to one terminal focus session.
+nonisolated struct TerminalKeyboardRecovery {
+    private(set) var pendingFrame: CGRect?
+    private var receivedShow = false
+    private(set) var isActive = false
+
+    mutating func observe(frame: CGRect, isShow: Bool) {
+        guard !isActive else { return }
+        if frame != pendingFrame { receivedShow = false }
+        pendingFrame = frame
+        receivedShow = receivedShow || isShow
+    }
+
+    /// Focus or overlay return can find keys already presented. Never replace
+    /// a fresh destination with the tracker's preserved (possibly old) frame.
+    mutating func considerVisibleFrame(_ frame: CGRect?) {
+        guard pendingFrame == nil, let frame else { return }
+        observe(frame: frame, isShow: false)
+    }
+
+    func canSchedule(preservingOverlay: Bool) -> Bool {
+        pendingFrame != nil && !preservingOverlay
+    }
+
+    mutating func cancelPending() {
+        pendingFrame = nil
+        receivedShow = false
+    }
+
+    /// A frame change alone can describe an accessory or an outgoing
+    /// responder. Require independent evidence from the window in that case.
+    mutating func confirm(frame: CGRect, layoutShowsKeys: Bool) -> Bool {
+        guard let pendingFrame else { return false }
+        defer { cancelPending() }
+        guard pendingFrame == frame, receivedShow || layoutShowsKeys else { return false }
+        isActive = true
+        return true
     }
 }

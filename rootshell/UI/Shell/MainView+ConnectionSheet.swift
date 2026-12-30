@@ -24,7 +24,10 @@ extension MainView {
     @ViewBuilder
     var connectionSheetContentForPhone: some View {
         SSHConnectionView(
-            initialConfig: reconnectConfig,
+            initialConfig: sshRetryRequest?.config ?? reconnectConfig,
+            retryFailure: sshRetryRequest?.failure,
+            retryProfile: retryProfile,
+            onRetryAutoStartEdit: { sshRetryRequest?.didEditAutoStart = true },
             initialBrowseSelection: pendingBrowseSelection,
             onConnect: { (config: SSHConfig?, splitOption: SSHConnectionView.SplitOption) in
                 pendingBrowseSelection = nil
@@ -42,6 +45,14 @@ extension MainView {
                 pendingBrowseSelection = nil
                 handleVNCConnection(config: vncConfig, splitOption: splitOption)
             },
+            onKVMConnect: { (kvmConfig: KVMConnectionConfig, splitOption: SSHConnectionView.SplitOption) in
+                pendingBrowseSelection = nil
+                handleKVMConnection(config: kvmConfig, splitOption: splitOption)
+            },
+            onRexConnect: { endpoint in
+                pendingBrowseSelection = nil
+                connectRex(endpoint: endpoint)
+            },
             onKubernetesConnect: { (k8sConfig: KubernetesNodeShellConfig, splitOption: SSHConnectionView.SplitOption) in
                 pendingBrowseSelection = nil
                 handleKubernetesConnection(config: k8sConfig, splitOption: splitOption)
@@ -58,19 +69,25 @@ extension MainView {
                 showConnectionSidebar = false
                 connectToProfile(profile, splitOption: splitOption)
             },
+            allowsNewWindow: allowsNewConnectionWindow,
             onFileManagerOpen: { endpoint, presentation in
                 openFileManagerFromConnectionView(endpoint, presentation: presentation)
             },
             preventDismissal: terminals.isEmpty && tabBarHidden,
-            initialTab: connectionSidebarInitialTab
+            initialTab: connectionSidebarInitialTab,
+            sectionRequest: connectionSectionRequest
         )
+        .id(sshRetryRequest?.terminalID)
     }
 
     /// iPad/Catalyst/visionOS variant: onClose set (shows "Done"), initialTab for starting tab
     @ViewBuilder
     var connectionSheetContent: some View {
         SSHConnectionView(
-            initialConfig: reconnectConfig,
+            initialConfig: sshRetryRequest?.config ?? reconnectConfig,
+            retryFailure: sshRetryRequest?.failure,
+            retryProfile: retryProfile,
+            onRetryAutoStartEdit: { sshRetryRequest?.didEditAutoStart = true },
             initialBrowseSelection: pendingBrowseSelection,
             onConnect: { (config: SSHConfig?, splitOption: SSHConnectionView.SplitOption) in
                 pendingBrowseSelection = nil  // Clear after use
@@ -88,6 +105,14 @@ extension MainView {
                 pendingBrowseSelection = nil  // Clear after use
                 handleVNCConnection(config: vncConfig, splitOption: splitOption)
             },
+            onKVMConnect: { (kvmConfig: KVMConnectionConfig, splitOption: SSHConnectionView.SplitOption) in
+                pendingBrowseSelection = nil  // Clear after use
+                handleKVMConnection(config: kvmConfig, splitOption: splitOption)
+            },
+            onRexConnect: { endpoint in
+                pendingBrowseSelection = nil
+                connectRex(endpoint: endpoint)
+            },
             onKubernetesConnect: { (k8sConfig: KubernetesNodeShellConfig, splitOption: SSHConnectionView.SplitOption) in
                 pendingBrowseSelection = nil  // Clear after use
                 handleKubernetesConnection(config: k8sConfig, splitOption: splitOption)
@@ -104,13 +129,21 @@ extension MainView {
                 showConnectionSidebar = false
                 connectToProfile(profile, splitOption: splitOption)
             },
+            allowsNewWindow: allowsNewConnectionWindow,
             onFileManagerOpen: { endpoint, presentation in
                 openFileManagerFromConnectionView(endpoint, presentation: presentation)
             },
             preventDismissal: terminals.isEmpty && tabBarHidden,
             onClose: { showConnectionSidebar = false },
-            initialTab: connectionSidebarInitialTab
+            initialTab: connectionSidebarInitialTab,
+            sectionRequest: connectionSectionRequest
         )
+        .id(sshRetryRequest?.terminalID)
+    }
+
+    private var allowsNewConnectionWindow: Bool {
+        // Duo advertises multiple scenes even when the front display rejects activation.
+        !terminals.isEmpty && !duoLayout.isFrontDisplay && UIApplication.shared.supportsMultipleScenes
     }
 
     /// iPhone and visionOS present the connection view as a sheet; iPad and Mac as a side panel.
@@ -135,89 +168,101 @@ extension MainView {
         openFileManager(at: pending.endpoint, presentation: pending.presentation)
     }
     
+    /// Resolve live attachments before requesting a scene so it won't be left empty.
+    func openConnectionWindow(_ config: ConnectionConfig, sourceProfileID: UUID? = nil,
+                              password: RemoteScreenPasswordHandoff? = nil) {
+        if let ssh = config.underlyingSSHConfig, focusLiveMuxAttachmentIfPresent(for: ssh) { return }
+        AppIntentCoordinator.shared.depositForNewWindow(
+            .openConnection(config, sourceProfileID: sourceProfileID, password: password))
+    }
+
+    private var retryProfile: SSHRetryProfileUpdate? {
+        guard let request = sshRetryRequest, let id = request.sourceProfileID else { return nil }
+        return SSHRetryProfileUpdate(profileID: id, original: request.config,
+                                     didEditAutoStart: request.didEditAutoStart, lookup: { profileID in
+            guard sshRetryRequest?.terminalID == request.terminalID,
+                  request.target(in: terminals) != nil, ghosttyApp.app != nil else { return nil }
+            return ConnectionProfileManager.shared.profile(for: profileID)
+        }) { editedProfile in
+            try ConnectionProfileManager.shared.updateProfile(editedProfile)
+        } didSave: { saved, edits in
+            sshRetryRequest?.savedProfileConfig = saved
+            DeviceKeyOverrideManager.shared.reconcile(edits, forProfile: id)
+        }
+    }
+
     private func handleSSHOrLocalConnection(config: SSHConfig?, splitOption: SSHConnectionView.SplitOption) {
         if let config = config {
             // SSH connection
-            if let request = authenticationRetryRequest {
+            if let request = sshRetryRequest {
                 // Resolve the failing pane, never the current selection/index.
                 reconnectTerminal(for: request, with: config)
             } else {
-                // Creating new connection - check split option
-                switch splitOption {
-                case .newTab:
-                    createSSHTab(with: config)
-                case .splitRight:
-                    createSSHSplit(with: config, direction: .right)
-                case .splitDown:
-                    createSSHSplit(with: config, direction: .down)
-                }
+                handleSSHConnection(config: config, splitOption: splitOption)
             }
         } else {
             // Local shell
-            switch splitOption {
-            case .newTab:
+            if splitOption == .newWindow {
+                AppIntentCoordinator.shared.depositForNewWindow(.openLocalShell(directory: nil, command: nil))
+            } else if let placement = splitOption.panePlacement {
+                createLocalShellConnectionPane(placement: placement)
+            } else {
                 createLocalShellTab()
-            case .splitRight:
-                createLocalShellSplit(direction: .right)
-            case .splitDown:
-                createLocalShellSplit(direction: .down)
             }
         }
         // Clear reconnection state
-        authenticationRetryRequest = nil
+        sshRetryRequest = nil
         reconnectConfig = nil
     }
 
-    private func handleMoshConnection(config: MoshConfig, splitOption: SSHConnectionView.SplitOption) {
-        switch splitOption {
-        case .newTab:
-            createMoshTab(with: config)
-        case .splitRight:
-            createMoshSplit(with: config, direction: .right)
-        case .splitDown:
-            createMoshSplit(with: config, direction: .down)
+    private func handleSSHConnection(config: SSHConfig, splitOption: ConnectionPlacement, sourceProfileID: UUID? = nil) {
+        if splitOption == .newWindow {
+            openConnectionWindow(.ssh(config), sourceProfileID: sourceProfileID)
+        } else if let placement = splitOption.panePlacement {
+            createSSHConnectionPane(with: config, placement: placement, sourceProfileID: sourceProfileID)
+        } else {
+            createSSHTab(with: config, sourceProfileID: sourceProfileID)
         }
     }
 
-    private func handleTrzszConnection(config: TrzszConfig, splitOption: SSHConnectionView.SplitOption) {
-        switch splitOption {
-        case .newTab:
-            createTrzszTab(with: config)
-        case .splitRight:
-            createTrzszSplit(with: config, direction: .right)
-        case .splitDown:
-            createTrzszSplit(with: config, direction: .down)
+    private func handleMoshConnection(config: MoshConfig, splitOption: ConnectionPlacement, sourceProfileID: UUID? = nil) {
+        if splitOption == .newWindow {
+            openConnectionWindow(.mosh(config), sourceProfileID: sourceProfileID)
+        } else if let placement = splitOption.panePlacement {
+            createMoshConnectionPane(with: config, placement: placement, sourceProfileID: sourceProfileID)
+        } else {
+            createMoshTab(with: config, sourceProfileID: sourceProfileID)
         }
     }
 
-    /// Route a Screen Sharing connect to the VNC pane creators. `password`
-    /// is a one-shot handoff from a profile password prompt.
+    private func handleTrzszConnection(config: TrzszConfig, splitOption: ConnectionPlacement, sourceProfileID: UUID? = nil) {
+        if splitOption == .newWindow {
+            openConnectionWindow(.trzsz(config), sourceProfileID: sourceProfileID)
+        } else if let placement = splitOption.panePlacement {
+            createTrzszConnectionPane(with: config, placement: placement, sourceProfileID: sourceProfileID)
+        } else {
+            createTrzszTab(with: config, sourceProfileID: sourceProfileID)
+        }
+    }
+
+    /// Route a Screen Sharing connect to the VNC pane creators. A password
+    /// the connect form typed for this route is claimed here and travels
+    /// with this attempt, through the transport warning, to its own pane.
     private func handleVNCConnection(
         config: VNCConnectionConfig,
         splitOption: SSHConnectionView.SplitOption,
         sourceProfileID: UUID? = nil,
-        password: String? = nil
+        passwordHandoff: RemoteScreenPasswordHandoff? = nil
     ) {
-        let network = NetworkReachabilityMonitor.shared
-        let supportsHighPerformance = network.isConnected
-            && (network.connectionType == .wifi || network.connectionType == .wired)
-        #if !CHINA_BUILD
-        // In-app Tailscale carries the media itself, so the mesh-VPN caveat is moot.
-        let routing = TailnetRouting.shared
-        let meshCaveat = config.usesMeshVPNHostname
-            && !(routing.state.enabled && routing.looksLikeTailnet(config.host))
-        #else
-        let meshCaveat = config.usesMeshVPNHostname
-        #endif
-
-        if config.quality == .adaptive,
-           !supportsHighPerformance || meshCaveat {
+        let handoff = passwordHandoff
+            ?? VNCPasswordManager.shared.takeEphemeralPassword(for: config.passwordKey)
+        if config.quality == .adaptive, config.usesUnreliableHighPerformancePath {
             alerts.handleVNCHighPerformanceTransportWarning(
                 MainAlertController.PendingVNCHighPerformanceConnection(
                     config: config,
                     splitOption: splitOption,
                     sourceProfileID: sourceProfileID,
-                    password: password
+                    passwordHandoff: handoff
                 )
             )
             return
@@ -227,7 +272,7 @@ extension MainView {
             config: config,
             splitOption: splitOption,
             sourceProfileID: sourceProfileID,
-            password: password
+            passwordHandoff: handoff
         )
     }
 
@@ -238,48 +283,45 @@ extension MainView {
         config: VNCConnectionConfig,
         splitOption: SSHConnectionView.SplitOption,
         sourceProfileID: UUID? = nil,
-        password: String? = nil
+        passwordHandoff: RemoteScreenPasswordHandoff? = nil
     ) {
-        switch splitOption {
-        case .newTab:
-            createVNCTab(with: config, sourceProfileID: sourceProfileID, password: password)
-        case .splitRight:
-            createVNCSplit(with: config, direction: .right, sourceProfileID: sourceProfileID, password: password)
-        case .splitDown:
-            createVNCSplit(with: config, direction: .down, sourceProfileID: sourceProfileID, password: password)
+        if splitOption == .newWindow {
+            openConnectionWindow(.vnc(config), sourceProfileID: sourceProfileID, password: passwordHandoff)
+        } else if let placement = splitOption.panePlacement {
+            createVNCConnectionPane(
+                with: config, placement: placement, sourceProfileID: sourceProfileID, passwordHandoff: passwordHandoff)
+        } else {
+            createVNCTab(with: config, sourceProfileID: sourceProfileID, passwordHandoff: passwordHandoff)
         }
     }
 
     private func handleKubernetesConnection(config: KubernetesNodeShellConfig, splitOption: SSHConnectionView.SplitOption) {
-        switch splitOption {
-        case .newTab:
+        if splitOption == .newWindow {
+            openConnectionWindow(.kubernetes(config))
+        } else if let placement = splitOption.panePlacement {
+            createKubernetesNodeShellConnectionPane(with: config, placement: placement)
+        } else {
             createKubernetesNodeShellTab(with: config)
-        case .splitRight:
-            createKubernetesNodeShellSplit(with: config, direction: .right)
-        case .splitDown:
-            createKubernetesNodeShellSplit(with: config, direction: .down)
         }
     }
     
     private func handleConsoleConnection(config: ConsoleConfig, splitOption: SSHConnectionView.SplitOption) {
-        switch splitOption {
-        case .newTab:
+        if splitOption == .newWindow {
+            openConnectionWindow(.console(config))
+        } else if let placement = splitOption.panePlacement {
+            createConsoleConnectionPane(with: config, placement: placement)
+        } else {
             createConsoleTab(with: config)
-        case .splitRight:
-            createConsoleSplit(with: config, direction: .right)
-        case .splitDown:
-            createConsoleSplit(with: config, direction: .down)
         }
     }
     
     private func handleEC2ConsoleConnection(config: EC2ConsoleConfig, splitOption: SSHConnectionView.SplitOption) {
-        switch splitOption {
-        case .newTab:
+        if splitOption == .newWindow {
+            openConnectionWindow(.ec2Console(config))
+        } else if let placement = splitOption.panePlacement {
+            createEC2ConsoleConnectionPane(with: config, placement: placement)
+        } else {
             createEC2ConsoleTab(with: config)
-        case .splitRight:
-            createEC2ConsoleSplit(with: config, direction: .right)
-        case .splitDown:
-            createEC2ConsoleSplit(with: config, direction: .down)
         }
     }
 
@@ -287,6 +329,11 @@ extension MainView {
         guard !profile.isDeleted, profile.isAvailableOnCurrentPlatform else {
             alerts.showProfileUnavailableAlert = true
             alerts.enqueue(.profileUnavailable)
+            return
+        }
+        if splitOption == .newWindow, profile.connectionProtocol == .local {
+            AppIntentCoordinator.shared.depositForNewWindow(.openProfile(
+                ProfileIntentRequest(profileID: profile.id, launchCommandOverride: nil)))
             return
         }
         if profile.connectionProtocol == .local {
@@ -301,6 +348,14 @@ extension MainView {
         // sshConfig is a display-only placeholder, never connectable.
         if profile.connectionProtocol == .vnc {
             connectToVNCProfile(profile, splitOption: splitOption)
+            return
+        }
+        if profile.connectionProtocol == .kvm {
+            connectToKVMProfile(profile, splitOption: splitOption)
+            return
+        }
+        if profile.connectionProtocol == .browser {
+            connectToBrowserProfile(profile, splitOption: splitOption)
             return
         }
 
@@ -409,13 +464,18 @@ extension MainView {
             return
         }
 
-        if let password = VNCPasswordManager.shared.takeEphemeralPassword(for: vncConfig.passwordKey) {
-            handleVNCConnection(config: vncConfig, splitOption: splitOption, sourceProfileID: profile.id, password: password)
-        } else if vncConfig.security == .none || VNCPasswordManager.shared.hasPassword(for: vncConfig) {
+        // A route whose jump profile hasn't synced goes straight to the pane,
+        // which reports it missing: no password belongs to that route yet.
+        let passwords = VNCPasswordManager.shared
+        if vncConfig.currentRoute.isUnresolved
+            || passwords.hasEphemeralPassword(for: vncConfig.passwordKey)
+            || vncConfig.security == .none
+            || passwords.savedState(for: vncConfig) != .notSaved {
             handleVNCConnection(config: vncConfig, splitOption: splitOption, sourceProfileID: profile.id)
         } else {
             passwordPromptProfile = profile
             passwordPromptSplitOption = splitOption
+            passwordPromptRouteKey = vncConfig.passwordKey
             showPasswordPromptSheet = true
         }
     }
@@ -442,21 +502,7 @@ extension MainView {
 
     #if !CHINA_BUILD
     func handleVPNIntent() {
-        // VPN intent notifications are global; with multiple windows only
-        // the key window should open Settings > VPN. The hidden visor never
-        // should, and its connected scene must not inflate the count.
-        guard !isVisorWindow else { return }
-        let connected = UIApplication.shared.connectedScenes
-            .compactMap { $0 as? UIWindowScene }
-        #if targetEnvironment(macCatalyst)
-        let windowScenes = connected.filter { !CatalystSceneDelegate.isVisorScene($0) }
-        #else
-        let windowScenes = connected
-        #endif
-        if windowScenes.count > 1 && !windowIsKeyWindow {
-            return
-        }
-        requestSettingsPresentation(destination: .vpn)
+        consumePendingVPNIntent()
     }
     #endif
 
@@ -500,15 +546,11 @@ extension MainView {
             }
         case .mosh:
             // Create Mosh connection
-            let moshConfig = MoshConfig(sshConfig: config)
-            switch splitOption {
-            case .newTab:
-                createMoshTab(with: moshConfig, sourceProfileID: sourceProfileID)
-            case .splitRight:
-                createMoshSplit(with: moshConfig, direction: .right, sourceProfileID: sourceProfileID)
-            case .splitDown:
-                createMoshSplit(with: moshConfig, direction: .down, sourceProfileID: sourceProfileID)
+            let ports = sourceProfileID.flatMap {
+                ConnectionProfileManager.shared.profile(for: $0)?.moshUDPPorts
             }
+            let moshConfig = MoshConfig(sshConfig: config, udpPorts: ports ?? MoshConfig.preferredUDPPorts)
+            handleMoshConnection(config: moshConfig, splitOption: splitOption, sourceProfileID: sourceProfileID)
         case .trzsz:
             // Create Trzsz connection with profile overrides
             let trzszConfig = TrzszConfig(
@@ -520,24 +562,10 @@ extension MainView {
                 mtu: trzszMTU ?? 0,
                 connectTimeoutSec: sourceProfileID.flatMap { ConnectionProfileManager.shared.profile(for: $0)?.trzszConnectTimeoutSec }
             )
-            switch splitOption {
-            case .newTab:
-                createTrzszTab(with: trzszConfig, sourceProfileID: sourceProfileID)
-            case .splitRight:
-                createTrzszSplit(with: trzszConfig, direction: .right, sourceProfileID: sourceProfileID)
-            case .splitDown:
-                createTrzszSplit(with: trzszConfig, direction: .down, sourceProfileID: sourceProfileID)
-            }
+            handleTrzszConnection(config: trzszConfig, splitOption: splitOption, sourceProfileID: sourceProfileID)
         case .ssh:
             // Create SSH connection
-            switch splitOption {
-            case .newTab:
-                createSSHTab(with: config, sourceProfileID: sourceProfileID)
-            case .splitRight:
-                createSSHSplit(with: config, direction: .right, sourceProfileID: sourceProfileID)
-            case .splitDown:
-                createSSHSplit(with: config, direction: .down, sourceProfileID: sourceProfileID)
-            }
+            handleSSHConnection(config: config, splitOption: splitOption, sourceProfileID: sourceProfileID)
         case .vnc:
             // VNC doesn't ride an SSHConfig; recover the profile's real
             // Screen Sharing config when a generic path lands here.
@@ -547,6 +575,18 @@ extension MainView {
             } else {
                 Ghostty.logger.warning("connectWithConfig called for a VNC profile without a source profile - ignoring")
             }
+        case .kvm:
+            if let sourceProfileID,
+               let profile = ConnectionProfileManager.shared.profile(for: sourceProfileID) {
+                connectToKVMProfile(profile, splitOption: splitOption)
+            } else {
+                Ghostty.logger.warning("connectWithConfig called for a KVM profile without a source profile - ignoring")
+            }
+        case .browser:
+            if let sourceProfileID,
+               let profile = ConnectionProfileManager.shared.profile(for: sourceProfileID) {
+                connectToBrowserProfile(profile, splitOption: splitOption)
+            }
         }
     }
 
@@ -554,18 +594,37 @@ extension MainView {
         showPasswordPromptSheet = false
         passwordPromptProfile = nil
 
-        // Screen Sharing profiles: persist to the VNC Keychain slot when
-        // requested and hand the typed password straight to the new pane.
+        let routeKey = passwordPromptRouteKey
+        passwordPromptRouteKey = nil
+
+        // KVM panes prompt for themselves; this sheet never opened for a
+        // KVM route, so the typed password isn't bound to one.
+        if profile.connectionProtocol == .kvm {
+            guard let kvmConfig = profile.kvmConfig else { return }
+            handleKVMConnection(
+                config: kvmConfig,
+                splitOption: passwordPromptSplitOption,
+                sourceProfileID: profile.id)
+            return
+        }
+
+        // The password goes to this attempt alone, and only while the route
+        // matches the one the sheet opened for. If it moved, the password is
+        // dropped and the pane asks for the new route itself.
         if profile.connectionProtocol == .vnc {
             guard let vncConfig = profile.vncConfig else { return }
-            if shouldSave {
-                try? VNCPasswordManager.shared.savePassword(password, for: vncConfig)
+            var handoff: RemoteScreenPasswordHandoff?
+            if let routeKey, routeKey == vncConfig.passwordKey {
+                handoff = RemoteScreenPasswordHandoff(password: password, passwordKey: routeKey)
+                if shouldSave {
+                    try? VNCPasswordManager.shared.savePassword(password, for: vncConfig)
+                }
             }
             handleVNCConnection(
                 config: vncConfig,
                 splitOption: passwordPromptSplitOption,
                 sourceProfileID: profile.id,
-                password: password
+                passwordHandoff: handoff
             )
             return
         }

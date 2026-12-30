@@ -82,6 +82,30 @@ nonisolated extension Settings {
             "tabExposeGestureEnabled", default: true, group: .gestures,
             configKey: "tab-expose-gesture-enabled",
             title: String(localized: "Pull Down for Tab Exposé", comment: "Setting title"))
+        static let equalizeFromDivider = SettingKey(
+            "equalizeFromDividerEnabled", default: true, group: .gestures,
+            configKey: "equalize-from-divider-enabled",
+            title: String(localized: "Equalize Panes from Divider", comment: "Setting title"))
+        static let mouseCaptureByDefault = SettingKey(
+            "mouseCaptureByDefault", default: true, group: .gestures, policy: .localByDefault,
+            configKey: "mouse-capture-by-default",
+            title: String(localized: "Let Apps Capture the Mouse", comment: "Setting title"))
+        static let trackpadCursorScrollStripWidth = SettingKey(
+            "trackpadCursorScrollStripWidth", default: 44.0, group: .gestures,
+            configKey: "trackpad-cursor-scroll-strip-width", range: 0...200,
+            title: String(localized: "Trackpad Scroll Strip", comment: "Setting title"))
+        static let trackpadCursorScrollStripNatural = SettingKey(
+            "trackpadCursorScrollStripNatural", default: true, group: .gestures,
+            configKey: "trackpad-cursor-scroll-strip-natural",
+            title: String(localized: "Natural Strip Scrolling", comment: "Setting title"))
+        static let touchScrollSpeed = SettingKey(
+            "touchScrollSpeed", default: 1.0, group: .gestures, policy: .localByDefault,
+            configKey: "touch-scroll-speed", range: 0.25...3,
+            title: String(localized: "Scroll Speed", comment: "Setting title"))
+        static let touchScrollAcceleration = SettingKey(
+            "touchScrollAcceleration", default: false, group: .gestures, policy: .localByDefault,
+            configKey: "touch-scroll-acceleration",
+            title: String(localized: "Scroll Acceleration", comment: "Setting title"))
         static let swipeBindings = SettingKey<Data?>(
             "swipeGestureBindings", default: nil, group: .gestures,
             title: String(localized: "Swipe Gestures", comment: "Setting title"))
@@ -91,8 +115,10 @@ nonisolated extension Settings {
 
         static let all: [AnySettingDefinition] = [
             scrollMode.erased, lineScrollback.erased, rubberBandScrollback.erased,
-            twoFingerLongPressDuration.erased, tabExposeGesture.erased, swipeBindings.erased,
-            touchScrollModeLegacy,
+            twoFingerLongPressDuration.erased, tabExposeGesture.erased, equalizeFromDivider.erased, mouseCaptureByDefault.erased,
+            trackpadCursorScrollStripWidth.erased, trackpadCursorScrollStripNatural.erased,
+            touchScrollSpeed.erased, touchScrollAcceleration.erased,
+            swipeBindings.erased, touchScrollModeLegacy,
         ]
     }
 
@@ -155,6 +181,9 @@ nonisolated extension Settings {
             "scrollbackPersistenceEnabled", default: true, group: .sessionRestore,
             configKey: "scrollback-persistence-enabled",
             title: String(localized: "Persist Scrollback History", comment: "Setting title"))
+        static let localShellHistory = SettingKey(
+            "localShellHistoryEnabled", default: true, group: .sessionRestore, policy: .deviceOnly,
+            title: String(localized: "Restore Local Shell History", comment: "Setting title"))
         static let restorationInProgress = SettingKey(
             "restoration.inProgress", default: false, group: .sessionRestore, policy: .deviceOnly,
             title: String(localized: "Restoration in Progress", comment: "Setting title"))
@@ -166,7 +195,8 @@ nonisolated extension Settings {
             title: String(localized: "Restoration Last Failure", comment: "Setting title"))
 
         static let all: [AnySettingDefinition] = [
-            sessionPersistence.erased, scrollbackPersistence.erased, restorationInProgress.erased,
+            sessionPersistence.erased, scrollbackPersistence.erased, localShellHistory.erased,
+            restorationInProgress.erased,
             restorationConsecutiveFailures.erased, restorationLastFailureTimestamp.erased,
         ]
     }

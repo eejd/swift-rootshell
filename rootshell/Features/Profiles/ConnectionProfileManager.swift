@@ -9,12 +9,27 @@ import Foundation
 import Observation
 import os.log
 
+/// Lightweight observable revision clock bumped whenever saved connection
+/// profiles change (create, rename, update, delete, reload, or sync).
+/// Kept separate from `ConnectionProfileManager.shared` so observers like
+/// `TabsModel` can track profile renames without triggering eager disk loads.
+@MainActor
+@Observable
+final class ConnectionProfileChangeClock {
+    static let shared = ConnectionProfileChangeClock()
+    private(set) var revision: UInt64 = 0
+
+    func bump() {
+        revision &+= 1
+    }
+}
+
 /// Manages persistent storage and organization of connection profiles
 @MainActor
 @Observable
 final class ConnectionProfileManager {
     static let shared = ConnectionProfileManager()
-    private static let logger = Logger(subsystem: "com.rootshell", category: "ConnectionProfiles")
+    private nonisolated static let logger = Logger(subsystem: "com.rootshell", category: "ConnectionProfiles")
 
     /// File store for sync-ready per-record storage
     private var store: SyncableFileStore<ConnectionProfile>
@@ -22,6 +37,12 @@ final class ConnectionProfileManager {
 
     /// Sorted profiles (by name), excluding deleted
     private(set) var profiles: [ConnectionProfile] = []
+
+    #if !CHINA_BUILD
+    @ObservationIgnored private var vpnMirrorTask: Task<Void, Never>?
+    @ObservationIgnored private var uncheckedVPNMirror: VPNMirrorContents?
+    private nonisolated static let vpnMirror = OSAllocatedUnfairLock(initialState: VPNMirror())
+    #endif
 
     /// All records including tombstones (for CloudKit sync)
     var allRecordsForSync: [ConnectionProfile] {
@@ -38,6 +59,7 @@ final class ConnectionProfileManager {
         themeStore.reload()
         store.reload()
         restoreProfileThemesFromDisk()
+        pruneRemoteScreenSnapshots()
         updateProfilesFromStore()
     }
 
@@ -60,37 +82,7 @@ final class ConnectionProfileManager {
 
     /// All unique folders extracted from profile paths
     var allFolders: [ProfileFolder] {
-        var folderCounts: [String: (direct: Int, total: Int)] = [:]
-
-        for profile in profiles {
-            guard !profile.folderPath.isEmpty else { continue }
-
-            // Count direct profiles in this folder
-            folderCounts[profile.folderPath, default: (0, 0)].direct += 1
-
-            // Also count in all parent folders for total count
-            var path = profile.folderPath
-            while !path.isEmpty {
-                folderCounts[path, default: (0, 0)].total += 1
-                if let lastSlash = path.lastIndex(of: "/") {
-                    path = String(path[..<lastSlash])
-                } else {
-                    break
-                }
-            }
-        }
-
-        // Build folder objects
-        var folders: [ProfileFolder] = []
-        for (path, counts) in folderCounts {
-            folders.append(ProfileFolder(
-                path: path,
-                profileCount: counts.direct,
-                totalProfileCount: counts.total
-            ))
-        }
-
-        return folders.sorted { $0.path.localizedCaseInsensitiveCompare($1.path) == .orderedAscending }
+        ProfileFolder.counted(in: profiles)
     }
 
     /// All unique tags with usage counts (including other platforms for editors).
@@ -125,9 +117,11 @@ final class ConnectionProfileManager {
 
     // MARK: - CRUD Operations
 
-    /// Create a new profile
+    /// Create a new profile. `id` lets a caller key Keychain items to the
+    /// profile before it exists.
     @discardableResult
     func createProfile(
+        id: UUID = UUID(),
         name: String,
         sshConfig: SSHConfig,
         connectionProtocol: ConnectionProtocol = .ssh,
@@ -148,6 +142,7 @@ final class ConnectionProfileManager {
         extensionPayload: ProfileExtensionPayload? = nil
     ) throws -> ConnectionProfile {
         let profile = ConnectionProfile(
+            id: id,
             name: name,
             sshConfig: sshConfig,
             connectionProtocol: connectionProtocol,
@@ -251,11 +246,15 @@ final class ConnectionProfileManager {
             agentConfig: historyEntry.agentConfig ?? .disabled,
             portForwardConfig: historyEntry.portForwardConfig ?? .none
         )
+        sshConfig.extraJumpHosts = jumpHostConfig == nil ? nil : historyEntry.extraJumpHostConfigs
         sshConfig.tmuxAutoEnable = historyEntry.tmuxAutoEnable ?? false
         sshConfig.tmuxAutoMode = historyEntry.tmuxAutoMode ?? .regular
         sshConfig.herdrAutoEnable = historyEntry.herdrAutoEnable ?? false
         sshConfig.herdrAutoMode = historyEntry.herdrAutoMode ?? .regular
         sshConfig.zmxAutoEnable = historyEntry.zmxAutoEnable ?? false
+        sshConfig.rexAutoEnable = historyEntry.rexAutoEnable ?? false
+        sshConfig.rexServerKind = historyEntry.rexServerKind
+        sshConfig.rexSessionJoinMode = historyEntry.rexSessionJoinMode
         sshConfig.launchCommand = historyEntry.launchCommand
         sshConfig.launchCommandMode = historyEntry.launchCommandMode ?? .afterConnect
         sshConfig.terminalType = historyEntry.terminalType
@@ -281,12 +280,19 @@ final class ConnectionProfileManager {
 
     /// Update an existing profile
     func updateProfile(_ profile: ConnectionProfile) throws {
-        guard store.record(for: profile.id) != nil else {
+        guard let previous = store.record(for: profile.id) else {
             Self.logger.warning("Attempted to update non-existent profile \(profile.id.uuidString)")
             return
         }
 
         try persistProfile(profile)
+        if previous.connectionProtocol == .kvm, profile.connectionProtocol != .kvm {
+            deleteKVMHostPassword(profileID: profile.id)
+        }
+        if previous.connectionProtocol == .browser, profile.connectionProtocol != .browser {
+            BrowserSessions.removeData(forProfile: profile.id)
+        }
+        pruneRemoteScreenSnapshots()
         updateProfilesFromStore()
 
         Self.logger.info("Updated profile '\(profile.name)'")
@@ -294,11 +300,47 @@ final class ConnectionProfileManager {
 
     /// Delete a profile (soft delete for sync)
     func deleteProfile(id: UUID) throws {
+        // The profile may have changed or disappeared while confirmation was open.
+        guard let profile = store.record(for: id), !profile.isDeleted else { return }
         try store.softDelete(id: id)
         KeybindManager.shared.clearProfileShortcut(profileID: id)
+        if profile.connectionProtocol == .kvm {
+            // Deleting here reaches every device through iCloud Keychain.
+            deleteKVMHostPassword(profileID: id)
+        }
+        // Only browser profiles own website data. Deleting an SSH route must
+        // not start WebKit, even if a browser used that route.
+        if profile.connectionProtocol == .browser {
+            BrowserSessions.removeData(forProfile: id)
+        }
+        pruneRemoteScreenSnapshots()
         updateProfilesFromStore()
 
         Self.logger.info("Deleted profile \(id.uuidString)")
+    }
+
+    /// Deletes saved screens whose profile was deleted or is no longer a
+    /// remote screen. Run after every change to the store, synced ones
+    /// included: a deletion or protocol change made on another device
+    /// arrives as an ordinary record. A profile repointed at another
+    /// computer keeps its file until its row finds the mismatch.
+    private func pruneRemoteScreenSnapshots() {
+        RemoteScreenSnapshotStore.shared.prune { id in
+            // Only a record that says so removes a screen. A missing one
+            // proves nothing: a file that failed to read or decode, or a
+            // directory that failed to list, looks the same from here.
+            guard let profile = store.record(for: id) else { return true }
+            return !profile.isDeleted
+                && (profile.connectionProtocol == .vnc || profile.connectionProtocol == .kvm)
+        }
+    }
+
+    private func deleteKVMHostPassword(profileID: UUID) {
+        do {
+            try VNCPasswordManager.kvmHost.deletePassword(for: KVMConnectionConfig.hostPasswordKey(profileID: profileID))
+        } catch {
+            Self.logger.error("Failed to delete KVM computer password: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     /// Move a profile to a different folder
@@ -315,44 +357,6 @@ final class ConnectionProfileManager {
         Self.logger.info("Moved profile '\(profile.name)' to folder '\(newPath)'")
     }
 
-    /// Duplicate a profile
-    @discardableResult
-    func duplicateProfile(id: UUID, newName: String? = nil) throws -> ConnectionProfile? {
-        guard let original = store.record(for: id), !original.isDeleted else {
-            Self.logger.warning("Attempted to duplicate non-existent profile \(id.uuidString)")
-            return nil
-        }
-
-        let duplicateName = newName ?? "\(original.name) (Copy)"
-
-        let duplicate = ConnectionProfile(
-            name: duplicateName,
-            sshConfig: original.sshConfig,
-            connectionProtocol: original.connectionProtocol,
-            trzszTransportMode: original.trzszTransportMode,
-            trzszMTU: original.trzszMTU,
-            trzszPortMin: original.trzszPortMin,
-            trzszPortMax: original.trzszPortMax,
-            trzszServerPath: original.trzszServerPath,
-            notes: original.notes,
-            iconName: original.iconName,
-            colorTag: original.colorTag,
-            folderPath: original.folderPath,
-            tags: original.tags,
-            vpnEnabled: original.vpnEnabled,
-            vpnDNSServers: original.vpnDNSServers,
-            vpnExcludedRoutes: original.vpnExcludedRoutes,
-            vpnBlockQUIC: original.vpnBlockQUIC,
-            extensionPayload: original.extensionPayload
-        )
-
-        try persistProfile(duplicate)
-        updateProfilesFromStore()
-
-        Self.logger.info("Duplicated profile '\(original.name)' as '\(duplicateName)'")
-        return store.record(for: duplicate.id) ?? sanitizeProfileForPersistence(duplicate)
-    }
-
     /// Record that a profile was used
     func recordUsage(id: UUID) {
         guard var profile = store.record(for: id) else { return }
@@ -360,7 +364,8 @@ final class ConnectionProfileManager {
         profile.lastUsedAt = Date()
         profile.useCount += 1
         try? persistProfile(profile, updateTimestamp: false, notifySync: false)
-        updateProfilesFromStore()
+        // The VPN mirror carries no usage data.
+        updateProfilesFromStore(refreshingVPNMirror: false)
     }
 
     // MARK: - Tag Operations
@@ -492,20 +497,6 @@ final class ConnectionProfileManager {
         profiles.contains { !$0.isAvailableOnCurrentPlatform }
     }
 
-    /// Folder counts must reflect the same platform filter as their rows.
-    func subfolders(of parentPath: String, showAllPlatforms: Bool) -> [ProfileFolder] {
-        let visible = showAllPlatforms ? profiles : availableProfiles
-        return subfolders(of: parentPath).compactMap { folder in
-            let descendants = visible.filter {
-                $0.folderPath == folder.path || $0.folderPath.hasPrefix(folder.path + "/")
-            }
-            guard !descendants.isEmpty else { return nil }
-            return ProfileFolder(path: folder.path,
-                                 profileCount: descendants.filter { $0.folderPath == folder.path }.count,
-                                 totalProfileCount: descendants.count)
-        }
-    }
-
     /// Get a profile by ID
     func profile(for id: UUID) -> ConnectionProfile? {
         store.record(for: id).map(profileWithTheme)
@@ -580,9 +571,17 @@ final class ConnectionProfileManager {
         try themeStore.save(current, updateTimestamp: false, notifySync: false)
     }
 
+    func applyRemoteThemes(_ themes: [ProfileThemeRecord]) throws {
+        guard !themes.isEmpty else { return }
+        // Also publishes the themes saved before a failure.
+        defer { updateProfilesFromStore() }
+        for theme in themes { try mergeRemoteTheme(theme) }
+    }
+
     /// A theme may arrive before its profile or after an old client's edit.
     /// Persist it independently, then join it to whichever profile is present.
-    func applyRemoteTheme(_ theme: ProfileThemeRecord) throws {
+    /// The caller refreshes `profiles` once its whole batch is merged.
+    private func mergeRemoteTheme(_ theme: ProfileThemeRecord) throws {
         let newest: ProfileThemeRecord
         if let existing = themeStore.record(for: theme.id), existing.modifiedAt >= theme.modifiedAt {
             if !theme.needsUpload {
@@ -595,7 +594,6 @@ final class ConnectionProfileManager {
         }
         if let profile = store.record(for: theme.id) {
             try store.save(newest.applying(to: profile), updateTimestamp: false, notifySync: false)
-            updateProfilesFromStore()
         }
     }
 
@@ -617,14 +615,14 @@ final class ConnectionProfileManager {
         for remote in remoteProfiles {
             do {
                 try TSSHRelayStore.shared.seed(owner: .profile, key: remote.id.uuidString,
-                    settings: remote.sshConfig.jumpHost?.tsshRelay, modifiedAt: remote.modifiedAt)
+                    relays: remote.sshConfig.relayChain, modifiedAt: remote.modifiedAt)
             } catch {
                 failures.append((id: remote.id, error: error))
                 continue
             }
             if let theme = ProfileThemeRecord(profile: remote) {
                 do {
-                    try applyRemoteTheme(theme)
+                    try mergeRemoteTheme(theme)
                 } catch {
                     failures.append((id: remote.id, error: error))
                     continue
@@ -655,6 +653,7 @@ final class ConnectionProfileManager {
 
         let failureCount = failures.count
         Self.logger.info("Applied \(applied) remote changes to profiles (\(failureCount) failures)")
+        pruneRemoteScreenSnapshots()
         updateProfilesFromStore()
         return (applied, failures)
     }
@@ -677,6 +676,7 @@ final class ConnectionProfileManager {
                 do {
                     try persistProfile(deleted, updateTimestamp: false, notifySync: false)
                     KeybindManager.shared.clearProfileShortcut(profileID: profile.id)
+                    if profile.connectionProtocol == .browser { BrowserSessions.removeData(forProfile: profile.id) }
                     deletedCount += 1
                 } catch {
                     let idString = profile.id.uuidString
@@ -688,6 +688,7 @@ final class ConnectionProfileManager {
 
         if deletedCount > 0 {
             Self.logger.info("Applied \(deletedCount) remote deletions to profiles")
+            pruneRemoteScreenSnapshots()
             updateProfilesFromStore()
         }
     }
@@ -702,20 +703,49 @@ final class ConnectionProfileManager {
         themeStore.reload()
         store.reload()
         restoreProfileThemesFromDisk()
+        pruneRemoteScreenSnapshots()
         updateProfilesFromStore()
     }
 
-    func refreshVPNSharedProfiles() {
-        syncVPNSharedProfiles()
+    /// Publishes profiles, host trust and key gates to the VPN mirror before
+    /// returning: widgets start tunnels from the mirror alone, so anything
+    /// revoked must be gone at once. Credentials the mirror does not already
+    /// list as usable stay unusable until a Keychain check off the main actor.
+    ///
+    /// `changedPasswords`: connection keys whose Keychain item was added or
+    /// removed. Nothing in a profile shows that, so they are checked afresh.
+    func refreshVPNSharedProfiles(changedPasswords: Set<String> = []) {
+        #if !CHINA_BUILD
+        var contents = makeVPNMirrorContents()
+        contents.revision = Self.vpnMirror.withLock { [contents] in
+            $0.publishUnchecked(contents, changedPasswords: changedPasswords)
+        }
+        uncheckedVPNMirror = contents
+        guard vpnMirrorTask == nil else { return }
+        vpnMirrorTask = Task {
+            // Refreshes made meanwhile share the next check.
+            while let contents = uncheckedVPNMirror {
+                uncheckedVPNMirror = nil
+                await Self.checkCredentials(of: contents)
+            }
+            vpnMirrorTask = nil
+        }
+        #endif
+    }
+
+    /// Refreshes the VPN mirror and waits for its Keychain check. Call before
+    /// starting a tunnel, which reads its profile and host keys from there.
+    func updateVPNSharedProfiles() async {
+        refreshVPNSharedProfiles()
+        #if !CHINA_BUILD
+        await vpnMirrorTask?.value
+        #endif
     }
 
     /// Removes any inline `.password(secret)` a profile still holds for the
     /// given connection (`host:port:username`), in both the main config and a
-    /// jump host. Called by `SSHPasswordManager.deletePassword` so that profile
-    /// sanitization can't later re-migrate the secret into the Keychain and
-    /// resurrect the password the user just deleted. Saved directly (bypassing
-    /// `sanitizeProfileForPersistence`, which would re-create the entry), and
-    /// the cleared profile is propagated to sync so peers drop the secret too.
+    /// jump host. Called by `SSHPasswordManager.deletePassword` to clear
+    /// any legacy copies and propagate the change to synced profiles.
     func stripInlinePassword(forConnectionKey connectionKey: String) {
         var changed = 0
 
@@ -802,11 +832,12 @@ final class ConnectionProfileManager {
     /// Update the profiles array from the store
     func refreshRelaySettings() { updateProfilesFromStore() }
 
-    private func updateProfilesFromStore() {
+    private func updateProfilesFromStore(refreshingVPNMirror: Bool = true) {
         profiles = store.activeRecords
             .map(profileWithTheme)
             .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-        syncVPNSharedProfiles()
+        ConnectionProfileChangeClock.shared.bump()
+        if refreshingVPNMirror { refreshVPNSharedProfiles() }
     }
 
     private func persistProfile(
@@ -816,11 +847,14 @@ final class ConnectionProfileManager {
     ) throws {
         var sanitized = sanitizeProfileForPersistence(profile)
         if notifySync {
-            var relay = sanitized.sshConfig.jumpHost?.tsshRelay
-            if let jump = sanitized.sshConfig.jumpHost, relay != nil, relay?.boundJump == nil {
-                relay?.boundJump = TSSHRelayIdentity(host: jump.host, port: jump.port, username: jump.username)
+            let relays = sanitized.sshConfig.relayHops.compactMap { hop -> TSSHRelaySettings? in
+                guard var relay = hop.tsshRelay else { return nil }
+                if relay.boundJump == nil {
+                    relay.boundJump = TSSHRelayIdentity(host: hop.host, port: hop.port, username: hop.username)
+                }
+                return relay
             }
-            try TSSHRelayStore.shared.update(owner: .profile, key: profile.id.uuidString, settings: relay)
+            try TSSHRelayStore.shared.update(owner: .profile, key: profile.id.uuidString, relays: relays)
         }
         sanitized = TSSHRelayStore.shared.applying(to: sanitized)
         if notifySync {
@@ -875,91 +909,114 @@ final class ConnectionProfileManager {
 
     private func sanitizeSSHConfigForPersistence(_ config: SSHConfig) -> SSHConfig {
         var sanitized = config
-        sanitized.authMethod = sanitizeAuthMethod(
-            sanitized.authMethod,
-            host: sanitized.host,
-            port: sanitized.port,
-            username: sanitized.username
+        let passwords = SSHPasswordManager.shared
+        sanitized.authMethod = config.authMethod.forProfile(
+            hasSavedPassword: passwords.hasPassword(host: config.host, port: config.port, username: config.username)
         )
-
-        if var jumpHost = sanitized.jumpHost {
-            jumpHost.authMethod = sanitizeAuthMethod(
-                jumpHost.authMethod,
-                host: jumpHost.host,
-                port: jumpHost.port,
-                username: jumpHost.username
+        sanitized.jumpChain = config.jumpChain.map { hop in
+            var sanitizedHop = hop
+            sanitizedHop.authMethod = hop.authMethod.forProfile(
+                hasSavedPassword: passwords.hasPassword(host: hop.host, port: hop.port, username: hop.username)
             )
-            sanitized.jumpHost = jumpHost
+            return sanitizedHop
         }
-
         return sanitized
     }
 
-    private func sanitizeAuthMethod(
-        _ authMethod: SSHConfig.AuthMethod,
-        host: String,
-        port: Int,
-        username: String
-    ) -> SSHConfig.AuthMethod {
-        guard case .password(let password) = authMethod else {
-            return authMethod
-        }
-
-        guard !password.isEmpty else {
-            return .password("")
-        }
-
-        let connectionKey = SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username)
-
-        // If a saved password already exists, just reference it — don't re-save
-        // the inline secret. A re-save re-touches the synchronizable Keychain
-        // item and can resurrect a password deleted on another device.
-        if SSHPasswordManager.shared.hasPassword(connectionKey: connectionKey) {
-            return .savedPassword
-        }
-
-        do {
-            try SSHPasswordManager.shared.savePassword(
-                password,
-                host: host,
-                port: port,
-                username: username,
-                refreshVPNProfiles: false
-            )
-            return .savedPassword
-        } catch {
-            Self.logger.error("Failed to migrate inline password for \(connectionKey): \(error.localizedDescription)")
-            return .password("")
-        }
-    }
-
-    private func syncVPNSharedProfiles() {
-        #if !CHINA_BUILD
-        let sharedProfiles = profiles
-            .filter(\.isVPNCapable)
-            .map(makeVPNSharedProfileSnapshot)
-        VPNSharedProfileStore.write(sharedProfiles)
-
+    #if !CHINA_BUILD
+    /// The mirror as in-memory state describes it, credentials unchecked.
+    private func makeVPNMirrorContents() -> VPNMirrorContents {
         // Tailscale's SSH egress host needs no VPN toggle of its own.
         let egressID = VPNTailnetProfile.settings().sshEgressProfileID
         let egress = egressID.flatMap { id in
             profiles.first { $0.id == id && !$0.isDeleted && ($0.connectionProtocol == .ssh || $0.connectionProtocol == .trzsz) }
         }
-        VPNTailnetProfile.storeEgress(egress.map(makeVPNSharedProfileSnapshot))
-        #endif
+        return VPNMirrorContents(
+            profiles: profiles.filter(\.isVPNCapable).map(makeVPNSharedProfileSnapshot),
+            egress: egress.map(makeVPNSharedProfileSnapshot)
+        )
     }
 
-    #if !CHINA_BUILD
-    private func makeVPNSharedProfileSnapshot(_ profile: ConnectionProfile) -> VPNSharedProfileSnapshot {
-        let auth = makeVPNSharedAuth(
-            from: profile.sshConfig.authMethod,
-            host: profile.sshConfig.host,
-            port: profile.sshConfig.port,
-            username: profile.sshConfig.username
-        )
+    @concurrent
+    private nonisolated static func checkCredentials(of contents: VPNMirrorContents) async {
+        var probe = VPNAuthProbe()
+        let checked = contents.mappingAuth { probe.resolve($0, host: $1, port: $2, username: $3) }
+        vpnMirror.withLock { $0.publishChecked(checked) }
+    }
 
-        let jumpHost = profile.sshConfig.jumpHost.map { jumpHost in
-            var relay = jumpHost.tsshRelay
+    /// Downgrades credentials the background VPN extension could not read
+    /// without user interaction. Lives for one rebuild, so profiles sharing a
+    /// key or password cost one Keychain check.
+    private nonisolated struct VPNAuthProbe {
+        private var passwords: [String: Bool] = [:]
+        private var keys: [UUID: Bool] = [:]
+
+        init() {}
+
+        mutating func resolve(
+            _ auth: VPNSharedProfileAuth,
+            host: String,
+            port: Int,
+            username: String
+        ) -> VPNSharedProfileAuth {
+            let usable: Bool
+            switch auth.method {
+            case .none, .passwordRequired:
+                return auth
+            case .savedPassword:
+                usable = passwordIsUsable(SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username))
+            case .key:
+                usable = auth.keyID.map { keyIsUsable($0) } ?? false
+            }
+            return usable ? auth : VPNSharedProfileAuth(method: .passwordRequired, keyID: nil)
+        }
+
+        /// Mirror exactly what the background VPN extension can do: read the
+        /// password Keychain item without user interaction. This is immune to
+        /// the in-memory `savedPasswords` metadata list being empty or stale
+        /// (e.g. the snapshot rebuilt before passwords load, or at a locked /
+        /// background launch), and correctly rejects biometric-gated items the
+        /// extension could never read. The secret stays in the Keychain.
+        private mutating func passwordIsUsable(_ connectionKey: String) -> Bool {
+            if let known = passwords[connectionKey] { return known }
+            let usable = KeychainManager.shared.sshPasswordIsBackgroundReadable(connectionKey: connectionKey)
+            logger.info("VPN auth probe \(connectionKey): savedPassword backgroundReadable=\(usable)")
+            passwords[connectionKey] = usable
+            return usable
+        }
+
+        private mutating func keyIsUsable(_ keyID: UUID) -> Bool {
+            if let known = keys[keyID] { return known }
+            let usable: Bool
+            switch KeychainManager.shared.readSSHPrivateKeyInBackground(keyID: keyID) {
+            case .requiresInteraction:
+                // A locally biometric-gated key passes a naive existence check
+                // but fails silently in the extension. Key metadata was checked
+                // already; this catches legacy items gated by their ACL.
+                usable = false
+            case .notFound:
+                // Not synced to this device yet, or an agent key.
+                usable = true
+            case .readable(let blob):
+                // Legacy-encrypted blob without its local passphrase (synced
+                // from another device) can't be decrypted in the extension.
+                // Check the blob header, not metadata: the two sync independently.
+                let isEncrypted = String(data: blob, encoding: .utf8).map(SSHKeyParser.isEncrypted(keyString:)) ?? false
+                usable = !isEncrypted || KeychainManager.shared.loadPassphrase(forKey: keyID.uuidString) != nil
+            }
+            keys[keyID] = usable
+            return usable
+        }
+    }
+
+    /// Credentials are provisional until `VPNAuthProbe` checks the Keychain.
+    private func makeVPNSharedProfileSnapshot(_ profile: ConnectionProfile) -> VPNSharedProfileSnapshot {
+        let auth = makeVPNSharedAuth(from: profile.sshConfig.authMethod)
+
+        // Only the unbroken run of relays from hop 1 is usable.
+        let relayCount = profile.sshConfig.relayHops.count
+        let jumpChain = profile.sshConfig.jumpChain.enumerated().map { index, jumpHost in
+            var relay = index < relayCount ? jumpHost.tsshRelay : nil
             if var resolved = relay {
                 resolved.udpPortMin = resolved.udpPortMin ?? TrzszConfig.preferredUDPPortMin
                 resolved.udpPortMax = resolved.udpPortMax ?? TrzszConfig.preferredUDPPortMax
@@ -970,18 +1027,15 @@ final class ConnectionProfileManager {
                 host: jumpHost.host,
                 port: jumpHost.port,
                 username: jumpHost.username,
-                auth: makeVPNSharedAuth(
-                    from: jumpHost.authMethod,
-                    host: jumpHost.host,
-                    port: jumpHost.port,
-                    username: jumpHost.username
-                ),
+                auth: makeVPNSharedAuth(from: jumpHost.authMethod),
                 hostKey: pinnedHostKey(host: jumpHost.host, port: jumpHost.port),
                 trustedCAKeys: trustedCAKeys(host: jumpHost.host)
             )
         }
 
-        let jumpStartable = jumpHost?.auth.isBackgroundStartable ?? true
+        let jumpHost = jumpChain.first
+        let extraJumpHosts = jumpChain.count > 1 ? Array(jumpChain.dropFirst()) : nil
+        let jumpStartable = jumpChain.allSatisfy(\.auth.isBackgroundStartable)
 
         return VPNSharedProfileSnapshot(
             id: profile.id,
@@ -993,6 +1047,7 @@ final class ConnectionProfileManager {
             transportType: profile.connectionProtocol == .trzsz ? .tssh : .ssh,
             auth: auth,
             jumpHost: jumpHost,
+            extraJumpHosts: extraJumpHosts,
             trzszMode: profile.connectionProtocol == .trzsz ? profile.trzszTransportMode.resolved.displayName : nil,
             trzszUDPPortMin: profile.connectionProtocol == .trzsz ? (profile.trzszPortMin ?? TrzszConfig.preferredUDPPortMin) : nil,
             trzszUDPPortMax: profile.connectionProtocol == .trzsz ? (profile.trzszPortMax ?? TrzszConfig.preferredUDPPortMax) : nil,
@@ -1022,26 +1077,12 @@ final class ConnectionProfileManager {
         return keys.isEmpty ? nil : keys
     }
 
-    private func makeVPNSharedAuth(
-        from authMethod: SSHConfig.AuthMethod,
-        host: String,
-        port: Int,
-        username: String
-    ) -> VPNSharedProfileAuth {
+    private func makeVPNSharedAuth(from authMethod: SSHConfig.AuthMethod) -> VPNSharedProfileAuth {
         switch authMethod {
         case .none:
             return VPNSharedProfileAuth(method: .none, keyID: nil)
         case .savedPassword:
-            // Mirror exactly what the background VPN extension can do: read the
-            // password Keychain item without user interaction. This is immune to
-            // the in-memory `savedPasswords` metadata list being empty or stale
-            // (e.g. the snapshot rebuilt before passwords load, or at a locked /
-            // background launch), and correctly rejects biometric-gated items the
-            // extension could never read. The secret stays in the Keychain.
-            let connectionKey = SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username)
-            let usable = KeychainManager.shared.sshPasswordIsBackgroundReadable(connectionKey: connectionKey)
-            Self.logger.info("VPN auth probe \(connectionKey): savedPassword backgroundReadable=\(usable)")
-            return VPNSharedProfileAuth(method: usable ? .savedPassword : .passwordRequired, keyID: nil)
+            return VPNSharedProfileAuth(method: .savedPassword, keyID: nil)
         case .key(let keyID):
             // The extension cannot enforce rootshell's device-local authentication
             // gate for synchronizable keys, even though their Keychain items are
@@ -1050,24 +1091,6 @@ final class ConnectionProfileManager {
             // SSHKeyManager has discovered it.
             guard let key = SSHKeyManager.shared.savedKeys.first(where: { $0.id == keyID }),
                   key.authRequirement == .none else {
-                return VPNSharedProfileAuth(method: .passwordRequired, keyID: nil)
-            }
-
-            // A locally biometric-gated key passes a naive existence check but
-            // fails silently in the extension's interaction-free Keychain read.
-            // Metadata is authoritative above; this probe additionally catches
-            // legacy/local items whose Keychain ACL requires interaction.
-            if KeychainManager.shared.sshPrivateKeyRequiresInteraction(keyID: keyID) {
-                return VPNSharedProfileAuth(method: .passwordRequired, keyID: nil)
-            }
-
-            // Legacy-encrypted blob without its local passphrase (synced from
-            // another device) can't be decrypted in the extension. Check the
-            // blob header, not metadata — the two sync independently.
-            if let blob = try? KeychainManager.shared.loadPrivateKey(identifier: keyID.uuidString),
-               let keyString = String(data: blob, encoding: .utf8),
-               SSHKeyParser.isEncrypted(keyString: keyString),
-               KeychainManager.shared.loadPassphrase(forKey: keyID.uuidString) == nil {
                 return VPNSharedProfileAuth(method: .passwordRequired, keyID: nil)
             }
             return VPNSharedProfileAuth(method: .key, keyID: keyID)
@@ -1083,6 +1106,118 @@ final class ConnectionProfileManager {
 }
 
 #if !CHINA_BUILD
+private nonisolated extension VPNSharedProfileSnapshot {
+    /// Replaces the auth of the host and every hop, given its host, port and
+    /// username, and updates whether the profile can start unattended.
+    func mappingAuth(
+        _ transform: (VPNSharedProfileAuth, String, Int, String) -> VPNSharedProfileAuth
+    ) -> VPNSharedProfileSnapshot {
+        var mapped = self
+        mapped.auth = transform(auth, host, port, username)
+        let chain = jumpChain.map { hop in
+            var hop = hop
+            hop.auth = transform(hop.auth, hop.host, hop.port, hop.username)
+            return hop
+        }
+        mapped.jumpHost = chain.first
+        mapped.extraJumpHosts = chain.count > 1 ? Array(chain.dropFirst()) : nil
+        mapped.isBackgroundStartable = mapped.auth.isBackgroundStartable
+            && chain.allSatisfy(\.auth.isBackgroundStartable)
+        return mapped
+    }
+
+}
+
+private nonisolated struct VPNMirrorContents: Sendable, Equatable {
+    var profiles: [VPNSharedProfileSnapshot]
+    var egress: VPNSharedProfileSnapshot?
+    var revision: UInt64 = 0
+
+    /// For telling whether anything a widget shows or needs has changed.
+    var withoutDates: VPNMirrorContents {
+        var copy = self
+        copy.revision = 0
+        for index in copy.profiles.indices { copy.profiles[index].modifiedAt = .distantPast }
+        copy.egress?.modifiedAt = .distantPast
+        return copy
+    }
+
+    func mappingAuth(
+        _ transform: (VPNSharedProfileAuth, String, Int, String) -> VPNSharedProfileAuth
+    ) -> VPNMirrorContents {
+        VPNMirrorContents(
+            profiles: profiles.map { $0.mappingAuth(transform) },
+            egress: egress.map { $0.mappingAuth(transform) },
+            revision: revision
+        )
+    }
+}
+
+/// What the app group files hold. Written only under its lock, and only when
+/// the contents change.
+private nonisolated struct VPNMirror: Sendable {
+    private struct Credential: Hashable {
+        let auth: VPNSharedProfileAuth
+        let host: String
+        let port: Int
+        let username: String
+    }
+
+    private var published: VPNMirrorContents
+    private var revision: UInt64 = 0
+    /// Also set at launch, when the files are from an earlier run.
+    private var needsWrite = true
+
+    init() {
+        published = VPNMirrorContents(
+            profiles: VPNSharedProfileStore.readAll(),
+            egress: VPNTailnetProfile.egressSnapshot()
+        )
+    }
+
+    /// Publishes everything except newly usable credentials, and returns the
+    /// revision their Keychain check must still match.
+    mutating func publishUnchecked(_ contents: VPNMirrorContents, changedPasswords: Set<String>) -> UInt64 {
+        revision &+= 1
+        var usable: Set<Credential> = []
+        for snapshot in published.profiles + [published.egress].compactMap({ $0 }) {
+            _ = snapshot.mappingAuth { auth, host, port, username in
+                let isChanged = auth.method == .savedPassword && changedPasswords.contains(
+                    SSHSavedPassword.makeConnectionKey(host: host, port: port, username: username))
+                if !isChanged {
+                    usable.insert(Credential(auth: auth, host: host, port: port, username: username))
+                }
+                return auth
+            }
+        }
+        publish(contents.mappingAuth { auth, host, port, username in
+            let credential = Credential(auth: auth, host: host, port: port, username: username)
+            guard auth.method != .none, !usable.contains(credential) else { return auth }
+            return VPNSharedProfileAuth(method: .passwordRequired, keyID: nil)
+        })
+        return revision
+    }
+
+    /// Ignores a check that a later refresh overtook; that refresh queued its own.
+    mutating func publishChecked(_ contents: VPNMirrorContents) {
+        guard contents.revision == revision else { return }
+        publish(contents)
+    }
+
+    private mutating func publish(_ contents: VPNMirrorContents) {
+        guard needsWrite || contents.profiles != published.profiles || contents.egress != published.egress else { return }
+        let changed = contents.withoutDates != published.withoutDates
+        published = contents
+        let wroteProfiles = VPNSharedProfileStore.write(contents.profiles)
+        let wroteEgress = VPNTailnetProfile.storeEgress(contents.egress)
+        needsWrite = !(wroteProfiles && wroteEgress)
+        // A password or host key saved in the app can make a widget usable.
+        if changed {
+            Task { @MainActor in VPNStartController.reloadWidgetTimelines() }
+        }
+    }
+}
+
 extension VPNPinnedHostKey {
     /// Main-app-side bridge; `KnownHost` isn't compiled into the extensions.
     init(_ known: KnownHost) {
@@ -1094,3 +1229,19 @@ extension VPNPinnedHostKey {
     }
 }
 #endif
+
+/// A failed atomic write can mention a temporary UUID instead of the
+/// profile. Explain common storage failures without exposing that path.
+enum ProfileWriteError {
+    static func message(for error: Error) -> String {
+        guard let error = error as? CocoaError else { return error.localizedDescription }
+        switch error.code {
+        case .fileWriteNoPermission, .fileWriteVolumeReadOnly:
+            return String(localized: "rootshell doesn’t have permission to write to the profiles folder.")
+        case .fileWriteOutOfSpace:
+            return String(localized: "Free up some storage and try again.")
+        default:
+            return error.localizedDescription
+        }
+    }
+}

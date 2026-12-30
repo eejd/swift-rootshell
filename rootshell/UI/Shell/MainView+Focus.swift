@@ -45,6 +45,14 @@ extension MainView {
         guard tabIndex < terminals.count else { return }
         let current = terminals[tabIndex].focusedPane
         if current == nil && pane == nil { return }
+        // Reconciliation updates TabModel.focusedPane directly. Count an
+        // explicit choice here, including a tap on the automatic fallback.
+        if pane != nil, terminals[tabIndex].id == tabsModel.selectedTabID {
+            tabsModel.userPaneFocusRevision &+= 1
+        }
+        // A local floating pane comes forward, out of a minimized group too,
+        // before it takes the keyboard.
+        if let pane { LocalFloatingPanes.shared.bringForward(pane, in: terminals[tabIndex]) }
         // Initialize the keyboard-ownership gate for the target pane up
         // front — BEFORE the same-pane early return below. A new tab is
         // created with its focused pane pre-populated
@@ -73,6 +81,8 @@ extension MainView {
                 terminal.requestTmuxSelectPane()
             } else if let terminal = pane.asTerminal, terminal.isHerdrPane {
                 terminal.requestHerdrSelectPane()
+            } else if let terminal = pane.asTerminal, terminal.isRexPane {
+                RexController.controller(for: terminal)?.requestFocus(of: terminal)
             }
             return
         }
@@ -97,6 +107,8 @@ extension MainView {
             terminal.requestTmuxSelectPane()
         } else if let terminal = pane?.asTerminal, terminal.isHerdrPane {
             terminal.requestHerdrSelectPane()
+        } else if let terminal = pane?.asTerminal, terminal.isRexPane {
+            RexController.controller(for: terminal)?.requestFocus(of: terminal)
         }
 
         // Unfocus old — only skip resignFirstResponder when the new pane
@@ -145,22 +157,14 @@ extension MainView {
     // skipped, and grouped mode narrows navigation to the active group.
     // (id=tmux-hidden-windows)
 
-    func previousTab() {
-        let visible = tabsModel.navigationTabs
-        guard !visible.isEmpty else { return }
-        let current = tabsModel.selectedTabID
-            .flatMap { id in visible.firstIndex(where: { $0.id == id }) } ?? 0
-        let target = current > 0 ? current - 1 : visible.count - 1
-        applyTabSwitch(toTabID: visible[target].id)
+    func previousTab(fromKeyboard: Bool = false) {
+        guard let id = tabsModel.adjacentTabID(forward: false) else { return }
+        applyTabSwitch(toTabID: id, fromKeyboard: fromKeyboard)
     }
 
-    func nextTab() {
-        let visible = tabsModel.navigationTabs
-        guard !visible.isEmpty else { return }
-        let current = tabsModel.selectedTabID
-            .flatMap { id in visible.firstIndex(where: { $0.id == id }) } ?? 0
-        let target = current < visible.count - 1 ? current + 1 : 0
-        applyTabSwitch(toTabID: visible[target].id)
+    func nextTab(fromKeyboard: Bool = false) {
+        guard let id = tabsModel.adjacentTabID(forward: true) else { return }
+        applyTabSwitch(toTabID: id, fromKeyboard: fromKeyboard)
     }
 
     func triggerWiggle(forTabId id: UUID) {
@@ -211,7 +215,8 @@ extension MainView {
     func handleAppTabSwipeBegan(_ notification: Notification) {
         guard let direction = notification.userInfo?["direction"] as? SwipeDirection else { return }
         let width = notification.userInfo?["width"] as? CGFloat ?? 0
-        let accepted = beginAppTabSwipe(direction: direction, width: width)
+        let preset = notification.userInfo?["preset"] as? SwipeGesturePreset
+        let accepted = beginAppTabSwipe(direction: direction, preset: preset, width: width)
         if let accept = notification.userInfo?["accept"] as? (Bool) -> Void {
             accept(accepted)
         }
@@ -221,9 +226,10 @@ extension MainView {
         guard let direction = notification.userInfo?["direction"] as? SwipeDirection else { return }
         let width = notification.userInfo?["width"] as? CGFloat ?? appTabSwipeState?.width ?? 0
         if appTabSwipeState == nil {
-            _ = beginAppTabSwipe(direction: direction, width: width)
+            let preset = notification.userInfo?["preset"] as? SwipeGesturePreset
+            _ = beginAppTabSwipe(direction: direction, preset: preset, width: width)
         }
-        guard var state = appTabSwipeState,
+        guard var state = appTabSwipeState, !state.isSettling,
               state.direction == direction else { return }
         state.translationX = notification.userInfo?["translationX"] as? CGFloat ?? 0
         if width > 0 { state.width = width }
@@ -232,7 +238,11 @@ extension MainView {
     }
 
     func handleAppTabSwipeEnded(_ notification: Notification) {
-        guard var state = appTabSwipeState else { return }
+        guard var state = appTabSwipeState, !state.isSettling else { return }
+        guard tabsModel.selectedTabID == state.sourceTabID else {
+            forceClearAppTabSwipe(reason: "selectionChanged")
+            return
+        }
         let translation = notification.userInfo?["translationX"] as? CGFloat ?? state.translationX
         let velocity = notification.userInfo?["velocityX"] as? CGFloat ?? 0
         if let width = notification.userInfo?["width"] as? CGFloat, width > 0 {
@@ -249,7 +259,8 @@ extension MainView {
         case .right: velocity > 900
         }
 
-        let commits = distance >= threshold || velocityCommits
+        let commits = (distance >= threshold || velocityCommits)
+            && tabsModel.navigationIndex(of: state.targetTabID) != nil
         LifecycleDebugLogger.shared.checkpoint("FG.appTabSwipe.end", ms: nil, [
             ("action", commits ? "commit" : "cancel"),
             ("translationX", Int(state.clampedTranslationX)),
@@ -262,10 +273,10 @@ extension MainView {
         }
     }
 
-    private func beginAppTabSwipe(direction: SwipeDirection, width: CGFloat) -> Bool {
+    private func beginAppTabSwipe(direction: SwipeDirection, preset: SwipeGesturePreset?, width: CGFloat) -> Bool {
         guard appTabSwipeState?.isSettling != true,
               let sourceID = tabsModel.selectedTabID,
-              let targetID = appTabSwipeTargetID(for: direction),
+              let targetID = appTabSwipeTargetID(for: direction, preset: preset),
               targetID != sourceID else { return false }
 
         // Snapshot this before the eventual selection commit transfers first
@@ -290,7 +301,6 @@ extension MainView {
                 setTabOcclusion(tabID: previous.targetTabID, visible: false)
             }
 
-            #if !targetEnvironment(macCatalyst)
             // Release swipe-suppression on any tab from the previous (non-settling)
             // swipe that THIS swipe won't re-suppress. Without this, if the
             // selected tab changed between swipes the previous source/target could
@@ -301,16 +311,13 @@ extension MainView {
             where !newSwipeTabs.contains(staleTab) {
                 setTabSelectionUISwipeSuppressed(staleTab, false)
             }
-            #endif
         }
 
         setTabOcclusion(tabID: targetID, visible: true)
-        #if !targetEnvironment(macCatalyst)
         // Hide selection handles on both sliding tabs for the duration of the
         // swipe; they're recreated at the settled position when finish() runs.
         setTabSelectionUISwipeSuppressed(sourceID, true)
         setTabSelectionUISwipeSuppressed(targetID, true)
-        #endif
         appTabSwipeState = AppTabSwipeState(
             sourceTabID: sourceID,
             targetTabID: targetID,
@@ -318,7 +325,8 @@ extension MainView {
             reservedBottomToolbarHeight: reservedBottomToolbarHeight,
             translationX: 0,
             width: max(width, 1),
-            lastEventAt: CACurrentMediaTime()
+            lastEventAt: CACurrentMediaTime(),
+            gap: roundedPanes ? PaneCardStyle.gap : 0
         )
         LifecycleDebugLogger.shared.checkpoint("FG.appTabSwipe.begin", ms: nil, [
             ("source", String(sourceID.uuidString.prefix(8))),
@@ -328,85 +336,50 @@ extension MainView {
         return true
     }
 
-    private func appTabSwipeTargetID(for direction: SwipeDirection) -> UUID? {
-        guard let preset = SwipeGestureManager.shared.binding(for: direction).appTabPreset else { return nil }
-        let visible = tabsModel.navigationTabs
-        guard visible.count > 1 else { return nil }
-        let current = tabsModel.selectedTabID
-            .flatMap { id in visible.firstIndex(where: { $0.id == id }) } ?? 0
+    /// `preset` is the poster's area-resolved binding; nil uses the shared one.
+    private func appTabSwipeTargetID(for direction: SwipeDirection, preset: SwipeGesturePreset?) -> UUID? {
+        guard let preset = preset ?? SwipeGestureManager.shared.binding(for: direction).appTabPreset else { return nil }
         switch preset {
-        case .nextTab:
-            return visible[current < visible.count - 1 ? current + 1 : 0].id
-        case .previousTab:
-            return visible[current > 0 ? current - 1 : visible.count - 1].id
-        default:
-            return nil
+        case .nextTab: return tabsModel.adjacentTabID(forward: true)
+        case .previousTab: return tabsModel.adjacentTabID(forward: false)
+        default: return nil
         }
     }
 
     private func commitAppTabSwipe(_ state: AppTabSwipeState) {
         var settling = state
-        settling.translationX = state.direction == .left ? -max(state.width, 1) : max(state.width, 1)
-        settling.isSettling = true
+        settling.phase = .committed
 
         let animationsDisabled = SettingsStore.shared.value(Settings.Tabs.barAnimationsDisabled)
             || UIAccessibility.isReduceMotionEnabled
 
-        // Commit the selection the instant the swipe is committed — not when the
-        // content-slide spring settles ~280ms later. Updating `selectedTabID` now
-        // lets the top tab-bar indicator slide to the new tab IN PARALLEL with the
-        // content sliding into place, instead of snapping over after the slide
-        // ends (the old behaviour: selection was deferred into `finish`).
-        //
-        // Safe to do mid-slide: the terminal content keeps rendering from
-        // `appTabSwipeState` (source + target sliding beside each other) until
-        // `finish` clears the state, so the early selection change is invisible to
-        // the slide. `displayedTabID` reconciles to the already-rendered target
-        // immediately — and doing it now gives that reveal a head start before the
-        // state is removed, so there's no jump when it clears.
-        //
-        // The indicator animation is back ON for this path (it used to be
-        // suppressed because the late selection would have snapped). Under reduced
-        // motion it must not spring, so suppress it there.
+        // Commit the selection the instant the swipe is committed so the tab-bar
+        // indicator slides IN PARALLEL with the content. The terminal content keeps
+        // rendering from `appTabSwipeState` until it clears, and `displayedTabID`
+        // reconciles to the already-rendered target now, so there's no jump then.
+        // Under reduced motion the indicator must not spring.
         if animationsDisabled {
             selectTabWithoutTabBarAnimation(id: state.targetTabID)
-        } else {
-            applyTabSwitch(toTabID: state.targetTabID)
+            appTabSwipeState = settling
+            finishAppTabSwipeCommit(state)
+            return
         }
+        applyTabSwitch(toTabID: state.targetTabID)
+        settling.awaitsLandingHandoff = true
 
-        // Guarded so it runs at most once: it nils the state, so a second caller
-        // (the fallback timer below, or a stale completion) no-ops. `beginAppTabSwipe`
-        // refuses while `isSettling`, so a never-cleared state would wedge all
-        // swiping — hence both the completion handler AND the fallback.
-        let finish = {
-            guard let current = self.appTabSwipeState,
+        // handleSelectedTabChange holds its focus handoff, occlusion sweep and tmux
+        // select until `land`: run at release they block the main thread and
+        // freeze the spring's first frames. This spring is within ~3pt of rest by
+        // 0.22s, so a stall then lands in its invisible tail. Keys typed before
+        // then still reach the source.
+        let land = {
+            guard var current = self.appTabSwipeState,
                   current.sourceTabID == state.sourceTabID,
                   current.targetTabID == state.targetTabID,
-                  current.isSettling else { return }
-            self.appTabSwipeState = nil
-            LifecycleDebugLogger.shared.checkpoint("FG.appTabSwipe.finish", ms: nil, [
-                ("path", "commit"),
-            ])
-            // A target that revealed mid-settle skipped the source's cleanup.
-            self.occludeTabIfNoLongerShown(state.sourceTabID)
-            #if !targetEnvironment(macCatalyst)
-            // Both tabs have settled at offset 0; recreate selection handles at
-            // their final position. The target (now selected) re-presents any
-            // touch selection's handles; the source is occluded, so its handles
-            // stay hidden — this just clears its swipe-suppressed flag.
-            self.setTabSelectionUISwipeSuppressed(state.sourceTabID, false)
-            self.setTabSelectionUISwipeSuppressed(state.targetTabID, false)
-            #endif
-            #if !os(visionOS) && !targetEnvironment(macCatalyst)
-            // Skip on Catalyst: a no-op on Macs without a Force Touch trackpad.
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            #endif
-        }
-
-        if animationsDisabled {
-            appTabSwipeState = settling
-            finish()
-            return
+                  current.awaitsLandingHandoff else { return }
+            current.awaitsLandingHandoff = false
+            self.appTabSwipeState = current
+            self.handleSelectedTabChange(oldValue: state.sourceTabID, newValue: state.targetTabID)
         }
 
         // Clear the swipe state on animation completion rather than on a fixed
@@ -418,20 +391,47 @@ extension MainView {
         withAnimation(.interactiveSpring(response: 0.28, dampingFraction: 0.86)) {
             appTabSwipeState = settling
         } completion: {
-            finish()
+            land()
+            self.finishAppTabSwipeCommit(state)
         }
-        // Safety net in case the completion handler is ever dropped (e.g. the
-        // animation is removed while backgrounded): well past the spring settle.
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(500))
-            finish()
+            try? await Task.sleep(for: .milliseconds(220))
+            land()
+            // Safety net in case the completion handler is ever dropped (e.g. the
+            // animation is removed while backgrounded): well past the spring settle.
+            try? await Task.sleep(for: .milliseconds(280))
+            self.finishAppTabSwipeCommit(state)
         }
+    }
+
+    /// Guarded so it runs at most once: it nils the state, so a later caller no-ops.
+    /// `beginAppTabSwipe` refuses while `isSettling`, so the state must clear.
+    private func finishAppTabSwipeCommit(_ state: AppTabSwipeState) {
+        guard let current = appTabSwipeState,
+              current.sourceTabID == state.sourceTabID,
+              current.targetTabID == state.targetTabID,
+              current.isSettling else { return }
+        appTabSwipeState = nil
+        LifecycleDebugLogger.shared.checkpoint("FG.appTabSwipe.finish", ms: nil, [
+            ("path", "commit"),
+        ])
+        // A target that revealed mid-settle skipped the source's cleanup.
+        occludeTabIfNoLongerShown(state.sourceTabID)
+        // Both tabs have settled at offset 0; recreate selection handles at
+        // their final position. The target (now selected) re-presents any
+        // touch selection's handles; the source is occluded, so its handles
+        // stay hidden — this just clears its swipe-suppressed flag.
+        setTabSelectionUISwipeSuppressed(state.sourceTabID, false)
+        setTabSelectionUISwipeSuppressed(state.targetTabID, false)
+        #if !os(visionOS) && !targetEnvironment(macCatalyst)
+        // Skip on Catalyst: a no-op on Macs without a Force Touch trackpad.
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        #endif
     }
 
     private func cancelAppTabSwipe(_ state: AppTabSwipeState) {
         var settling = state
-        settling.translationX = 0
-        settling.isSettling = true
+        settling.phase = .cancelled
 
         let animationsDisabled = SettingsStore.shared.value(Settings.Tabs.barAnimationsDisabled)
             || UIAccessibility.isReduceMotionEnabled
@@ -447,13 +447,11 @@ extension MainView {
             LifecycleDebugLogger.shared.checkpoint("FG.appTabSwipe.finish", ms: nil, [
                 ("path", "cancel"),
             ])
-            #if !targetEnvironment(macCatalyst)
             // The source tab has slid back to offset 0 and stays selected;
             // recreate its selection handles at the settled position. The target
             // is occluded, so clearing its flag leaves its handles hidden.
             self.setTabSelectionUISwipeSuppressed(state.sourceTabID, false)
             self.setTabSelectionUISwipeSuppressed(state.targetTabID, false)
-            #endif
         }
 
         if animationsDisabled {
@@ -499,10 +497,8 @@ extension MainView {
         if tabsModel.selectedTabID != state.targetTabID {
             setTabOcclusion(tabID: state.targetTabID, visible: false)
         }
-        #if !targetEnvironment(macCatalyst)
         setTabSelectionUISwipeSuppressed(state.sourceTabID, false)
         setTabSelectionUISwipeSuppressed(state.targetTabID, false)
-        #endif
         LifecycleDebugLogger.shared.checkpoint("FG.appTabSwipe.forceClear", ms: nil, [
             ("reason", reason),
             ("source", String(state.sourceTabID.uuidString.prefix(8))),
@@ -514,12 +510,9 @@ extension MainView {
 
     func setTabOcclusion(tabID: UUID, visible: Bool) {
         guard let tab = tabsModel.tab(withID: tabID) else { return }
-        for terminal in tab.splitTree {
-            terminal.setOcclusion(visible)
-        }
+        tab.splitTree.setOcclusion(visible: visible)
     }
 
-    #if !targetEnvironment(macCatalyst)
     /// Suppress (or restore) touch-selection handles on a tab's terminals for
     /// the duration of an app-tab swipe slide. The handles are window-anchored
     /// and can't follow the SwiftUI `.offset(x:)` slide, so presenting them
@@ -532,7 +525,6 @@ extension MainView {
             terminal.setSelectionUISwipeSuppressed(suppressed)
         }
     }
-    #endif
 
     /// Drives a tab-bar selection change. The mutation is unanimated globally
     /// so the terminal-content opacity flip in `MainViewTerminalContent`'s
@@ -540,9 +532,24 @@ extension MainView {
     /// driven by a scoped `.animation(value: selectedTabID)` modifier inside
     /// `TabBar`, so the indicator still animates without leaking a transaction
     /// into the rest of the view tree.
-    private func applyTabSwitch(toTabID id: UUID) {
-        guard tabsModel.selectedTabID != id else { return }
-        tabsModel.selectedTabID = id
+    func applyTabSwitch(toTabID id: UUID, fromKeyboard: Bool = false) {
+        guard tabsModel.selectedTabID != id else {
+            tabsModel.userDidInteractWithGateway(tabID: id)
+            return
+        }
+        if fromKeyboard {
+            let isScrubbing = tabsModel.noteKeyboardTabSwitch(from: tabsModel.selectedTabID)
+            if !isScrubbing {
+                // Eagerly un-occlude the target tab before SwiftUI's onChange
+                // turn so cold renderers start waking immediately.
+                setTabOcclusion(tabID: id, visible: true)
+            }
+            tabsModel.selectedTabID = id
+        } else {
+            tabsModel.flushRapidTabSwitchIfNeeded()
+            setTabOcclusion(tabID: id, visible: true)
+            tabsModel.selectedTabID = id
+        }
     }
 }
 
@@ -561,9 +568,7 @@ extension MainView {
         if isAnySheetPresented {
             setOverlayOwnsKeyboardForAllTerminals(true)
         }
-        #if !targetEnvironment(macCatalyst)
         setSelectionUIOccludedByPresentation(true)
-        #endif
         UIApplication.shared.sendAction(
             #selector(UIResponder.resignFirstResponder),
             to: nil,
@@ -572,7 +577,6 @@ extension MainView {
         )
     }
 
-    #if !targetEnvironment(macCatalyst)
     func setSelectionUIOccludedByPresentation(_ occluded: Bool) {
         for tab in terminals {
             for terminal in tab.splitTree.terminalLeaves {
@@ -580,7 +584,6 @@ extension MainView {
             }
         }
     }
-    #endif
 
     /// Push the per-window keyboard-ownership gate to every terminal in this
     /// window. While an overlay (tab sidebar, connection sidebar, any sheet)
@@ -630,7 +633,11 @@ extension MainView {
 
     /// Restore first responder to the terminal after a sheet is dismissed
     func restoreFirstResponderAfterSheetDismissal(includeCatalystDismissalRetry: Bool = false) {
-        restoreTerminalFirstResponderIfPossible()
+        // Next turn: a swipe-dismiss binding setter runs inside SheetBridge's
+        // interactive dismissal, and raising the keyboard there re-enters it.
+        DispatchQueue.main.async {
+            restoreTerminalFirstResponderIfPossible()
+        }
 
         #if targetEnvironment(macCatalyst)
         if includeCatalystDismissalRetry {
@@ -682,7 +689,6 @@ extension MainView {
     }
 
     func resyncSelectionHandlesAfterTransientOcclusion() {
-        #if !targetEnvironment(macCatalyst)
         // Settings uses a fullScreenCover on iPad, and UIKit can keep the
         // presented controller attached past the first few run-loop turns.
         let delays: [TimeInterval] = [0, 0.1, 0.35, 0.7, 1.0]
@@ -697,7 +703,6 @@ extension MainView {
                 }
             }
         }
-        #endif
     }
 
     func refreshSelectionAfterExternalTabMutation(allowFocus: Bool) {
@@ -713,14 +718,16 @@ extension MainView {
         // Exposé mirrors keep their renderers awake.
         let exposeLiveIDs = tabExpose.isActive ? tabExpose.liveTabIDs : []
         for (index, tab) in terminals.enumerated() {
-            let isSelected = index == selectedIndex
-            if !isSelected, exposeLiveIDs.contains(tab.id) { continue }
+            if index == selectedIndex {
+                tab.splitTree.setOcclusion(visible: true)
+                continue
+            }
+            if exposeLiveIDs.contains(tab.id) { continue }
             for terminal in tab.splitTree {
                 // Re-occluding a hidden pane is a no-op, but with hundreds of
                 // multiplexer panes the per-call hops add up.
-                if !isSelected, let view = terminal.asTerminal,
-                   view.hasExplicitTabVisibility, !view.isTabVisible { continue }
-                terminal.setOcclusion(isSelected)
+                if let view = terminal.asTerminal, view.hasExplicitTabVisibility, !view.isTabVisible { continue }
+                terminal.setOcclusion(false)
             }
         }
 

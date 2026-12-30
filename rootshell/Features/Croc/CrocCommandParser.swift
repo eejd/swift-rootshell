@@ -18,8 +18,26 @@ nonisolated enum CrocCommandParser {
     /// Parse a croc command string.
     /// Global flags may appear before the subcommand, e.g.:
     /// `croc --relay 1.2.3.4:9009 send file.txt`
-    static func parse(command: String) -> ParseResult {
-        let tokens = tokenize(command)
+    /// Local paths come back absolute, resolved against `workingDirectory`.
+    static func parse(command: String, workingDirectory: String) -> ParseResult {
+        func absolute(_ path: String) -> String {
+            if path.hasPrefix("/") { return path }
+            return path == "." ? workingDirectory : (workingDirectory as NSString).appendingPathComponent(path)
+        }
+        switch parseTokens(tokenize(command)) {
+        case .send(var options, let paths):
+            options.workingDirectory = workingDirectory
+            return .send(options, paths: paths.map(absolute))
+        case .receive(var options):
+            options.workingDirectory = workingDirectory
+            options.outputFolder = absolute(options.outputFolder)
+            return .receive(options)
+        case let other:
+            return other
+        }
+    }
+
+    private static func parseTokens(_ tokens: [String]) -> ParseResult {
         guard !tokens.isEmpty else { return .help }
 
         // Skip the "croc" command name
@@ -109,7 +127,9 @@ nonisolated enum CrocCommandParser {
                 i += 1
                 options.port = port
             case "--transfers":
-                guard i + 1 < args.count, let t = Int(args[i + 1]) else { return .error("--transfers requires a number") }
+                guard i + 1 < args.count, let t = Int(args[i + 1]), (1..<CrocConstants.portSearchWindow).contains(t) else {
+                    return .error("--transfers requires a number from 1 to \(CrocConstants.portSearchWindow - 1)")
+                }
                 i += 1
                 options.transfers = t
             case "--exclude":
@@ -210,7 +230,9 @@ nonisolated enum CrocCommandParser {
                 i += 1
                 options.port = port
             case "--transfers":
-                guard i + 1 < args.count, let t = Int(args[i + 1]) else { return .error("--transfers requires a number") }
+                guard i + 1 < args.count, let t = Int(args[i + 1]), (1...CrocConstants.portSearchWindow).contains(t) else {
+                    return .error("--transfers requires a number from 1 to \(CrocConstants.portSearchWindow)")
+                }
                 i += 1
                 options.transfers = t
             default:

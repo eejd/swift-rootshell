@@ -9,6 +9,68 @@ import Citadel
 import Observation
 import os.log
 
+/// One connection's session-bind@openssh.com records, checked as OpenSSH's ssh-agent does
+/// (process_ext_session_bind): the host key must have signed the session ID, nothing may
+/// follow an authentication bind, and at most 16 are kept.
+nonisolated struct LocalAgentSessionBinds: Sendable {
+    private struct Bind: Sendable {
+        var hostKeyBlob: Data
+        var sessionID: Data
+        var isForwarding: Bool
+    }
+
+    private var binds: [Bind] = []
+
+    /// A failed bind is final, as in OpenSSH: the hop it described is missing, so a later bind
+    /// (which a hostile hop can replay from another host) can't be trusted to name the first one.
+    private(set) var failed = false
+
+    /// The first hop: the host the connecting client itself reached. Later hops, sent through a
+    /// forwarded agent, can't replace it.
+    var first: (hostKeyBlob: Data, isForwarding: Bool)? {
+        failed ? nil : binds.first.map { ($0.hostKeyBlob, $0.isForwarding) }
+    }
+
+    mutating func markFailed() {
+        failed = true
+    }
+
+    mutating func record(hostKeyBlob: Data, sessionID: Data, signature: Data, isForwarding: Bool) -> Bool {
+        let recorded = append(hostKeyBlob: hostKeyBlob, sessionID: sessionID, signature: signature, isForwarding: isForwarding)
+        if !recorded { markFailed() }
+        return recorded
+    }
+
+    private mutating func append(hostKeyBlob: Data, sessionID: Data, signature: Data, isForwarding: Bool) -> Bool {
+        guard !failed, Self.signatureIsValid(hostKeyBlob: hostKeyBlob, sessionID: sessionID, signature: signature) else {
+            return false
+        }
+        for bind in binds {
+            // A socket bound for authentication takes no further binds.
+            guard bind.isForwarding else { return false }
+            if bind.sessionID == sessionID {
+                return bind.hostKeyBlob == hostKeyBlob
+            }
+        }
+        guard binds.count < SSHAgentWireCodec.maxSessionBinds else { return false }
+        binds.append(Bind(hostKeyBlob: hostKeyBlob, sessionID: sessionID, isForwarding: isForwarding))
+        return true
+    }
+
+    private static func signatureIsValid(hostKeyBlob: Data, sessionID: Data, signature: Data) -> Bool {
+        // RSA host keys parse through Citadel's types, which a Citadel connection may not have registered yet.
+        NIOSSHAlgorithms.register(
+            publicKey: Insecure.RSA.PublicKey.self,
+            // OpenSSH clients usually sign their KEX (hence the bind) with rsa-sha2-512.
+            signatures: [Insecure.RSA.Signature.self, Insecure.RSA.SHA1Signature.self, Insecure.RSA.SHA512Signature.self]
+        )
+        guard let hostKey = try? NIOSSHPublicKey(sshWireBlob: ByteBuffer(data: hostKeyBlob)) else {
+            return false
+        }
+        return hostKey.isValidSignature(sshWireSignature: ByteBuffer(data: signature), for: ByteBuffer(data: sessionID))
+    }
+}
+
 nonisolated struct LocalAgentBoundDestination: Sendable, Equatable {
     var hostKeyBlob: Data
     var isForwarding: Bool
@@ -223,7 +285,7 @@ final class LocalSSHAgentManager {
             audit(peer: peer, action: .unlock, outcome: .allowed)
             return LocalAgentHandleResult(frame: SSHAgentWireCodec.successFrame, clientGate: gate)
 
-        case .unsupported:
+        case .invalidSessionBind, .unsupported:
             return LocalAgentHandleResult(frame: SSHAgentWireCodec.failureFrame, clientGate: gate)
 
         case .sessionBind:
@@ -343,12 +405,12 @@ final class LocalSSHAgentManager {
         var identities: [SSHAgentWireCodec.Identity] = []
         for key in keyManager.savedKeys where allowedIDs == nil || allowedIDs?.contains(key.id) == true {
             var includeCertificate = true
-            if key.isOpenPubkey {
+            if key.hasManagedCertificate {
                 do {
                     if destination != nil {
-                        try await OpenPubkeyManager.shared.ensureFreshCertificate(forKeyID: key.id)
+                        try await ManagedCertificateIdentities.ensureFreshCertificate(forKeyID: key.id)
                     } else {
-                        includeCertificate = try await OpenPubkeyManager.shared.certificateAvailableForPassiveAgentListing(forKeyID: key.id)
+                        includeCertificate = try await ManagedCertificateIdentities.certificateAvailableForPassiveAgentListing(forKeyID: key.id)
                     }
                 } catch {
                     includeCertificate = false
@@ -403,9 +465,9 @@ final class LocalSSHAgentManager {
             return SSHAgentWireCodec.failureFrame
         }
 
-        if keyMeta.isOpenPubkey {
+        if keyMeta.hasManagedCertificate {
             do {
-                try await OpenPubkeyManager.shared.ensureFreshCertificate(forKeyID: keyMeta.id)
+                try await ManagedCertificateIdentities.ensureFreshCertificate(forKeyID: keyMeta.id)
             } catch {
                 audit(peer: peer, action: .sign, keyName: keyMeta.name, destination: destination, outcome: .failed, detail: error.localizedDescription)
                 return SSHAgentWireCodec.failureFrame
@@ -536,6 +598,12 @@ final class LocalSSHAgentManager {
     ) async -> Data {
         guard lockDigest == nil else { return SSHAgentWireCodec.failureFrame }
 
+        // Refuse what we can't enforce (ssh-add -h), or the key would be added without its limits.
+        guard SSHAgentWireCodec.canEnforce(constraints) else {
+            audit(peer: peer, action: .add, keyName: identity.comment, outcome: .failed, detail: "unsupported constraint")
+            return SSHAgentWireCodec.failureFrame
+        }
+
         let decision = await requestApproval(
             subject: .addIdentity(comment: identity.comment),
             peer: peer,
@@ -630,6 +698,13 @@ final class LocalSSHAgentManager {
                 }
                 keyVariant = .nioSSH(NIOSSHPrivateKey(custom: key))
                 sshKeyType = .mldsa44Ed25519
+            case MLDSA87P384SSH.algorithmName:
+                let key = try MLDSA87P384SSH.PrivateKey(secretRepresentation: seeds)
+                guard key.compositePublicKey.rawRepresentation == publicKey else {
+                    throw LocalAgentError.unsupportedIdentity
+                }
+                keyVariant = .nioSSH(NIOSSHPrivateKey(custom: key))
+                sshKeyType = .mldsa87P384
             case "ssh-mldsa44":
                 let key = try MLDSA44SSH.PrivateKey(seedRepresentation: seeds)
                 guard key.mldsaPublicKey.rawRepresentation == publicKey else {
@@ -777,7 +852,7 @@ final class LocalSSHAgentManager {
         case .removeIdentity, .removeAll: return .remove
         case .lock: return .lock
         case .unlock: return .unlock
-        case .sessionBind: return .sessionBind
+        case .sessionBind, .invalidSessionBind: return .sessionBind
         case .unsupported: return .deny
         }
     }

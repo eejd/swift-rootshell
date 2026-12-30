@@ -1,3 +1,5 @@
+#if ENABLE_WASM || (ENABLE_DEVTOOLS && os(iOS) && !targetEnvironment(macCatalyst))
+
 import Foundation
 
 /// One in-flight `.wasm` invocation. Held by `WasmRuntime` and exposed to
@@ -71,8 +73,9 @@ final class WasmProcess {
         let isDirectory: Bool
         let isPreopen: Bool
         let preopenName: String?
-        /// For directories opened via fd_readdir, the cached entry listing.
-        var dirEntries: [URL]?
+        /// Snapshot taken at cookie 0 so fd_readdir pages stay stable while
+        /// the program deletes entries mid-listing.
+        var dirEntries: [(name: String, isDir: Bool)]?
 
         init(url: URL,
              handle: FileHandle?,
@@ -101,9 +104,15 @@ final class WasmProcess {
         /// already captured the original instance.
         var kind: Kind
         /// Type-erased to keep this header dependency-free. The broker casts
-        /// back to `NWConnection` / `NWListener`.
+        /// back to `NWConnection` / `NWListener` / `WasmUDPSocket`.
         var primitive: AnyObject?
         var pendingReads: Data = Data()
+        /// UDP only: whole datagrams with their real sender, oldest first.
+        var datagrams: [(data: Data, host: String, port: UInt16)] = []
+        /// UDP only: a receive error (WASI errno) held for the next recv.
+        var pendingError: Int32 = 0
+        /// `SO_RCVTIMEO` equivalent; nil waits forever.
+        var recvTimeout: Duration?
         var pendingAccepts: [(AnyObject, String, UInt16)] = []
         var lastError: Int32 = 0
         var localPort: UInt16 = 0
@@ -120,3 +129,5 @@ final class WasmProcess {
         }
     }
 }
+
+#endif

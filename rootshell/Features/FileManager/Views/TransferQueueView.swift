@@ -2,8 +2,8 @@
 //  TransferQueueView.swift
 //  rootshell
 //
-//  Transfer progress: a one-line strip that expands into the queue, and a
-//  pill shown over the terminal while the file manager is hidden.
+//  Transfer progress: a one-line strip in the file manager that expands into
+//  the queue.
 //
 
 import SwiftUI
@@ -43,11 +43,11 @@ struct TransferQueueView: View {
                 ProgressView().controlSize(.small)
             } else {
                 Image(systemName: failedCount > 0 ? "exclamationmark.circle.fill" : "checkmark.circle.fill")
-                    .foregroundStyle(failedCount > 0 ? .orange : .green)
+                    .themedForeground(failedCount > 0 ? .orange : .green)
             }
             Text(summary)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .themedDetail()
                 .monospacedDigit()
                 .lineLimit(1)
             Spacer(minLength: 4)
@@ -98,7 +98,17 @@ struct TransferQueueView: View {
             .frame(maxHeight: 220)
             // Same floating-keyboard safe area as the file list: stay above the hint bar.
             .clipped()
-            .onChange(of: manager.queueCursor) { _, id in if let id { proxy.scrollTo(id) } }
+            .onScrollGeometryChange(for: Int.self) { geometry in
+                let rowHeight = geometry.contentSize.height / CGFloat(max(1, center.jobs.count))
+                guard rowHeight > 0 else { return 1 }
+                return max(1, Int(geometry.containerSize.height / rowHeight) - 1)
+            } action: { _, rows in
+                manager.queuePageRows = rows
+            }
+            // Also on taking focus: Return acts on this row, so it must be in view.
+            .onChange(of: manager.queueFocused ? manager.queueCursor : nil, initial: true) { _, id in
+                if let id { proxy.scrollTo(id) }
+            }
         }
     }
 
@@ -126,7 +136,7 @@ private struct TransferJobRow: View {
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             Image(systemName: symbol)
-                .foregroundStyle(tint)
+                .themedForeground(tint)
                 .frame(width: 18)
             VStack(alignment: .leading, spacing: 3) {
                 HStack {
@@ -141,7 +151,7 @@ private struct TransferJobRow: View {
                 }
                 Text(detail)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .themedDetail()
                     .monospacedDigit()
                     .lineLimit(2)
                     .truncationMode(.middle)
@@ -149,6 +159,7 @@ private struct TransferJobRow: View {
             }
         }
         .padding(8)
+        .themedSurface(isCursor ? Color.accentColor.opacity(0.12) : .clear)
         .background(isCursor ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .contain)
     }
@@ -170,7 +181,7 @@ private struct TransferJobRow: View {
             }
         }
         .buttonStyle(.borderless)
-        .foregroundStyle(.secondary)
+        .themedDetail()
     }
 
     private var symbol: String {
@@ -223,42 +234,5 @@ private struct TransferJobRow: View {
         case .cancelled:
             return String(localized: "Cancelled", comment: "File manager: cancelled transfer")
         }
-    }
-}
-
-/// Floating progress over the terminal while the file manager is hidden.
-struct TransferPill: View {
-    let onOpen: () -> Void
-    private var center: FileTransferCenter { .shared }
-
-    var body: some View {
-        if center.hasActiveJobs {
-            Button(action: onOpen) {
-                HStack(spacing: 8) {
-                    ZStack {
-                        Circle().stroke(.secondary.opacity(0.3), lineWidth: 3)
-                        Circle()
-                            .trim(from: 0, to: center.aggregateFraction ?? 0.05)
-                            .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                            .rotationEffect(.degrees(-90))
-                    }
-                    .frame(width: 16, height: 16)
-                    Text(pillText).font(.caption.weight(.medium)).monospacedDigit()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 7)
-                .background(.regularMaterial, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(String(localized: "File transfers in progress. Open file manager.", comment: "Transfer pill accessibility"))
-            .transition(.move(edge: .bottom).combined(with: .opacity))
-        }
-    }
-
-    private var pillText: String {
-        let active = center.activeJobs.count
-        let rate = center.aggregateBytesPerSecond
-        let count = String(localized: "\(active) transferring", comment: "Transfer pill: active job count")
-        return rate > 0 ? "\(count) · \(TransferQueueView.rateText(rate))" : count
     }
 }

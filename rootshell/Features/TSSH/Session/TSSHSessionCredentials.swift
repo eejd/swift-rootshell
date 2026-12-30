@@ -33,6 +33,9 @@ struct TrzszSessionCredentials: Codable, Sendable {
     /// tsshd server version (for resume validation)
     var serverVersion: String?
 
+    /// tsshd protocol version; absent in records written before it was saved.
+    var protoVersion: Int? = nil
+
     // MARK: - QUIC Credentials (hex-encoded for JSON storage)
 
     /// Server certificate (hex-encoded)
@@ -87,8 +90,21 @@ struct TrzszSessionCredentials: Codable, Sendable {
     /// next run ends them by id. Absent in records written before this.
     var auxiliarySessionIDs: [UInt64]?
 
+    /// First relay hop. Kept as its own field so older builds still read single-relay records.
     var relay: TrzszRelayCredentials? = nil
+    /// Relay hops after `relay`, in order.
+    var extraRelays: [TrzszRelayCredentials]? = nil
     var transportMTU: Int? = nil
+
+    /// Every relay hop in order; the target connects through the last.
+    var relayChain: [TrzszRelayCredentials] {
+        get { relay.map { [$0] + (extraRelays ?? []) } ?? [] }
+        set {
+            relay = newValue.first
+            let rest = Array(newValue.dropFirst())
+            extraRelays = rest.isEmpty ? nil : rest
+        }
+    }
 
     // MARK: - TTL Configuration
 
@@ -144,6 +160,7 @@ struct TrzszSessionCredentials: Codable, Sendable {
         self.displayName = displayName
         self.mode = serverInfo.mode
         self.serverVersion = serverInfo.serverVersion
+        self.protoVersion = serverInfo.protoVersion
         self.clientId = serverInfo.clientId
         self.serverId = serverInfo.serverId
 
@@ -243,6 +260,7 @@ extension TrzszSessionCredentials {
     func toServerInfo() -> TrzszServerInfo {
         TrzszServerInfo(
             serverVersion: serverVersion ?? "0.1.6",
+            protoVersion: protoVersion,
             port: udpPort,
             mode: mode,
             serverCert: serverCert,

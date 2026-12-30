@@ -29,6 +29,10 @@ final class NetworkReachabilityMonitor: ObservableObject {
     /// Whether the device currently has network connectivity
     @Published private(set) var isConnected: Bool = true
 
+    /// The system has no usable network at all. Narrower than `!isConnected`,
+    /// which also covers a path that a connection attempt could bring up.
+    @Published private(set) var isOffline: Bool = false
+
     /// The type of network connection (wifi, cellular, wired, etc.)
     @Published private(set) var connectionType: ConnectionType = .unknown
 
@@ -37,6 +41,25 @@ final class NetworkReachabilityMonitor: ObservableObject {
 
     /// Whether the connection is constrained (Low Data Mode)
     @Published private(set) var isConstrained: Bool = false
+
+    /// Interfaces the current path can use, for per-connection pinning.
+    @Published private(set) var availableInterfaces: [AvailableInterface] = []
+
+    struct AvailableInterface: Hashable, Sendable {
+        let name: String
+        let type: NWInterface.InterfaceType
+    }
+
+    /// The live interface objects, readable off the main actor by dialers.
+    private nonisolated static let interfaceCache = OSAllocatedUnfairLock<[NWInterface]>(initialState: [])
+
+    nonisolated static func interface(named name: String) -> NWInterface? {
+        interfaceCache.withLock { $0.first { $0.name == name } }
+    }
+
+    nonisolated static func hasInterface(of type: NWInterface.InterfaceType) -> Bool {
+        interfaceCache.withLock { $0.contains { $0.type == type } }
+    }
 
     /// Whether the current network path supports IPv4
     @Published private(set) var supportsIPv4: Bool = true
@@ -81,11 +104,27 @@ final class NetworkReachabilityMonitor: ObservableObject {
 
     // MARK: - Private Properties
 
+    private struct PathFingerprint: Equatable {
+        let interfaceNames: Set<String>
+        let gatewayDescriptions: Set<String>
+        let supportsIPv4: Bool
+        let supportsIPv6: Bool
+        let supportsDNS: Bool
+
+        init(path: NWPath) {
+            self.interfaceNames = Set(path.availableInterfaces.map { $0.name })
+            self.gatewayDescriptions = Set(path.gateways.map { $0.debugDescription })
+            self.supportsIPv4 = path.supportsIPv4
+            self.supportsIPv6 = path.supportsIPv6
+            self.supportsDNS = path.supportsDNS
+        }
+    }
+
     private var pathMonitor: NWPathMonitor?
     private let monitorQueue = DispatchQueue(label: "com.rootshell.network-monitor", qos: .utility)
     private var isMonitoring = false
     private var previouslyConnected: Bool = true
-    private var previousInterfaceNames: Set<String> = []
+    private var previousPathFingerprint: PathFingerprint?
     private let latestPathLock = NSLock()
     private nonisolated(unsafe) var _latestPath: NWPath?
 
@@ -456,6 +495,7 @@ final class NetworkReachabilityMonitor: ObservableObject {
     // MARK: - Private Methods
 
     private func handlePathUpdate(_ path: NWPath, synthesizeConnectivityRestored: Bool = false) {
+        Self.interfaceCache.withLock { $0 = path.availableInterfaces }
         // During the foreground resume quiet window, path-change @Published
         // mutations (`isConnected`, `connectionType`, `isExpensive`, …) +
         // PassthroughSubject sends are exactly the kind of cascade that
@@ -478,6 +518,8 @@ final class NetworkReachabilityMonitor: ObservableObject {
         // Same for the synthetic flag: if the prior payload's path was
         // overwritten by this fresh fire, its synthesis is no longer valid.
         deferredPath = nil
+        let interfaces = path.availableInterfaces.map { AvailableInterface(name: $0.name, type: $0.type) }
+        if availableInterfaces != interfaces { availableInterfaces = interfaces }
         deferredPathSynthesizesConnectivityRestored = false
 
         let wasConnected = isConnected
@@ -501,6 +543,8 @@ final class NetworkReachabilityMonitor: ObservableObject {
         // anything and the cascade dies at the source.
         let nowConnected = path.status == .satisfied
         if isConnected != nowConnected { isConnected = nowConnected }
+        let nowOffline = path.status == .unsatisfied
+        if isOffline != nowOffline { isOffline = nowOffline }
 
         let newType = determineConnectionType(from: path)
         if connectionType != newType { connectionType = newType }
@@ -535,16 +579,15 @@ final class NetworkReachabilityMonitor: ObservableObject {
         }
 
         // Catch path changes that don't change connection type while staying connected
-        // (e.g., VPN connect/disconnect, route changes). Only fire when the
-        // interface set genuinely changed; previously this also fired on
-        // every same-type same-interface path event, which during instability
-        // arrives many times per second and drives the same invalidation
-        // storm the @Published guards above defuse.
-        let currentInterfaceNames = Set(path.availableInterfaces.map { $0.name })
-        let interfacesChanged = currentInterfaceNames != previousInterfaceNames
-        previousInterfaceNames = currentInterfaceNames
+        // (e.g., VPN connect/disconnect, gateway/route changes, DNS or IPv4/IPv6 family
+        // shifts on persistent utun interfaces). Comparing a structural fingerprint
+        // catches enterprise/pseudo-VPN route changes while still suppressing identical
+        // path-update bursts during network instability.
+        let currentFingerprint = PathFingerprint(path: path)
+        let pathFingerprintChanged = previousPathFingerprint != nil && currentFingerprint != previousPathFingerprint
+        previousPathFingerprint = currentFingerprint
 
-        if interfacesChanged && nowConnected {
+        if pathFingerprintChanged && nowConnected {
             networkPathUpdated.send()
         }
 

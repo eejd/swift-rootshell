@@ -78,7 +78,19 @@ extension UIApplication {
 
     @MainActor
     private func ghostty_activeWindowSceneSessionID() -> String? {
-        let scenes = connectedScenes.compactMap { $0 as? UIWindowScene }
+        let windowScenes = connectedScenes.compactMap { $0 as? UIWindowScene }
+        #if targetEnvironment(macCatalyst)
+        // With Settings in front, commands act on the terminal window behind
+        // it: the one that was key last.
+        let scenes = windowScenes.filter { !SettingsWindowController.shared.owns($0) }
+        if scenes.count != windowScenes.count,
+           let recent = WindowFocusRegistry.shared.mostRecentKeySceneSessionId(),
+           scenes.contains(where: { $0.session.persistentIdentifier == recent }) {
+            return recent
+        }
+        #else
+        let scenes = windowScenes
+        #endif
         if let activeSceneId = WindowFocusRegistry.shared.activeSceneSessionId() {
             if scenes.contains(where: { $0.session.persistentIdentifier == activeSceneId }) {
                 return activeSceneId
@@ -114,6 +126,29 @@ extension UIApplication {
 
     @objc func menuToggleHTTPCapture(_ sender: Any?) {
         ghostty_postNotification(.toggleHTTPCapture)
+    }
+
+    #if targetEnvironment(macCatalyst)
+    /// From the Settings window: show the panel in the terminal window behind
+    /// it, and bring that window forward.
+    @objc func menuOpenHTTPCapture(_ sender: Any?) {
+        ghostty_postNotification(.toggleHTTPCapture, userInfo: [GhosttyCommandRouting.opensOnlyKey: true])
+        let target = ghostty_activeWindowSceneSessionID()
+        let scene = connectedScenes.first { $0.session.persistentIdentifier == target } as? UIWindowScene
+        CatalystSceneDelegate.activateMainWindowForExternalEvent(scene: scene)
+    }
+    #endif
+
+    @objc func menuToggleAgentInbox(_ sender: Any?) {
+        ghostty_postNotification(.toggleAgentInbox)
+    }
+
+    @objc func menuToggleGitDiff(_ sender: Any?) {
+        ghostty_postNotification(.toggleGitDiff)
+    }
+
+    @objc func menuToggleImageGallery(_ sender: Any?) {
+        ghostty_postNotification(.toggleImageGallery)
     }
 
     @objc func menuToggleThemePicker(_ sender: Any?) {
@@ -170,10 +205,13 @@ extension UIApplication {
     /// window directly instead. The Standalone visor counts only while it's
     /// shown: a tab added to the hidden visor would be invisible.
     @MainActor
-    private func ghostty_openWindowIfNoneVisible() -> Bool {
+    private func ghostty_openWindowIfNoneVisible(
+        reopening: Bool = false,
+        initialContent: AppIntentCoordinator.IntentRequest? = nil
+    ) -> Bool {
         #if targetEnvironment(macCatalyst)
         let hasWindow = connectedScenes.contains { scene in
-            guard scene is UIWindowScene else { return false }
+            guard scene is UIWindowScene, !SettingsWindowController.shared.owns(scene) else { return false }
             if CatalystSceneDelegate.isVisorScene(scene) {
                 #if STANDALONE
                 return VisorController.shared.isVisible
@@ -184,8 +222,13 @@ extension UIApplication {
             return scene.activationState != .background && scene.activationState != .unattached
         }
         guard !hasWindow else { return false }
-        Ghostty.logger.info("No open window: opening a new one for a new-tab/new-window command")
+        if let initialContent {
+            AppIntentCoordinator.shared.requestNewWindow(for: initialContent)
+            return true
+        }
+        let request = reopening ? ClosedLocalTabs.shared.requestWindow() : nil
         requestSceneSessionActivation(nil, userActivity: nil, options: nil) { error in
+            if let request { ClosedLocalTabs.shared.cancelWindowRequest(request) }
             Ghostty.logger.error("Failed to create new window: \(error.localizedDescription)")
         }
         return true
@@ -193,6 +236,14 @@ extension UIApplication {
         return false
         #endif
     }
+
+    #if targetEnvironment(macCatalyst)
+    @objc func menuReopenClosedTab(_ sender: Any?) {
+        guard ClosedLocalTabs.shared.canReopen else { return }
+        if ghostty_openWindowIfNoneVisible(reopening: true) { return }
+        ghostty_postNotification(.reopenClosedTab)
+    }
+    #endif
 
     @objc func menuCreateLocalShell(_ sender: Any?) {
         if ghostty_openWindowIfNoneVisible() { return }
@@ -202,6 +253,21 @@ extension UIApplication {
     @objc func menuNewTab(_ sender: Any?) {
         if ghostty_openWindowIfNoneVisible() { return }
         ghostty_postNotification(.newTab)
+    }
+
+    @objc func menuNewBrowserTab(_ sender: Any?) {
+        if ghostty_openWindowIfNoneVisible() { return }
+        ghostty_postNotification(.newBrowserPage, userInfo: [BrowserPageRequest.userInfoKey: BrowserPageRequest(kind: .tab)])
+    }
+
+    @objc func menuNewPrivateBrowserTab(_ sender: Any?) {
+        if ghostty_openWindowIfNoneVisible() { return }
+        ghostty_postNotification(.newBrowserPage, userInfo: [BrowserPageRequest.userInfoKey: BrowserPageRequest(kind: .privateTab)])
+    }
+
+    @objc func menuNewFloatingBrowser(_ sender: Any?) {
+        if ghostty_openWindowIfNoneVisible() { return }
+        ghostty_postNotification(.newBrowserPage, userInfo: [BrowserPageRequest.userInfoKey: BrowserPageRequest(kind: .floating)])
     }
 
     @objc func menuNewWindow(_ sender: Any?) {
@@ -261,6 +327,16 @@ extension UIApplication {
     }
 
     @objc func menuOpenSettings(_ sender: Any?) {
+        #if targetEnvironment(macCatalyst)
+        // Nothing to route through: Settings is already in front, or no
+        // terminal window is open to take the notification.
+        let target = ghostty_activeWindowSceneSessionID()
+        if SettingsWindowController.shared.isKey
+            || target.map(WindowFocusRegistry.shared.hasMainView(in:)) != true {
+            SettingsWindowController.shared.show()
+            return
+        }
+        #endif
         ghostty_postNotification(
             .openSettings,
             userInfo: reservedVNCShortcutUserInfo(from: sender)
@@ -272,6 +348,7 @@ extension UIApplication {
     }
 
     @objc func menuBrowseProfiles(_ sender: Any?) {
+        if ghostty_openWindowIfNoneVisible(initialContent: .browseProfiles) { return }
         ghostty_postNotification(.browseProfiles)
     }
 

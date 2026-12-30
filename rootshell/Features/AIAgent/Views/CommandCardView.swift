@@ -158,7 +158,7 @@ struct CommandCardView: View {
         }
         .background(Color(uiColor: .secondarySystemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .contextMenu {
+        .contextMenuWithIcons {
             Button(action: { UIPasteboard.general.string = command.command }) {
                 Label("Copy Command", systemImage: "doc.on.doc")
             }
@@ -190,7 +190,7 @@ struct CommandCardView: View {
                     onEdit(editedCommand)
                     isEditing = false
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(.readableProminent)
                 .disabled(editedCommand.isEmpty || editedCommand == command.command)
             }
         }
@@ -238,7 +238,7 @@ struct CommandCardView: View {
                         Label("Always Allow Folder", systemImage: "folder.badge.plus")
                             .font(AIAgentFonts.button)
                     }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.readableProminent(tint: approveButtonColor))
                 }
             } else {
                 // Approve button
@@ -246,8 +246,7 @@ struct CommandCardView: View {
                     Label("Run Command", systemImage: "play.circle.fill")
                         .font(AIAgentFonts.button)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(approveButtonColor)
+                .buttonStyle(.readableProminent(tint: approveButtonColor))
             }
         }
         .padding(.top, 4)

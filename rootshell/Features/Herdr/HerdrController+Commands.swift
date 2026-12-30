@@ -206,9 +206,10 @@ extension HerdrController {
                     )
                 } catch HerdrChannelError.remote(let code, _) where code == "workspace_not_found" {
                     let statusRevision = self.agentStatusRevision
+                    let directoryToken = self.beginPaneDirectorySnapshotRequest()
                     let snapshot = try await self.creationSnapshot(channel: channel)
                     guard self.creationIsCurrent(generation) else { return }
-                    self.applySnapshot(snapshot, preservingAgentUpdatesAfter: statusRevision)
+                    self.applySnapshot(snapshot, preservingAgentUpdatesAfter: statusRevision, directoryToken: directoryToken)
                     created = try await self.createTab(
                         workspaceID: self.newTabWorkspace(preferred: preferredWorkspaceID), channel: channel, cwd: cwd
                     )
@@ -391,9 +392,15 @@ extension HerdrController {
     }
 
     func canChoosePaneToZoom(tabID: String) -> Bool {
+        tabs[tabID]?.focusedTerminal != nil && canZoomPane(tabID: tabID)
+    }
+
+    /// A zoom request can start now, even while a local pane has the focus:
+    /// the request hands it to the pane it zooms.
+    func canZoomPane(tabID: String) -> Bool {
         guard isActive, !didEnd, !management.isBusy,
               let tab = tabs[tabID], tabsModel.selectedTabID == tab.id,
-              !tab.paneMove.isPending, tab.splitTree.count > 1,
+              !tab.paneMove.isPending, tab.splitTree.terminalLeaves.count > 1,
               !tabIsControlledElsewhere(tab) else { return false }
         return true
     }
@@ -401,15 +408,20 @@ extension HerdrController {
     /// Focus and ensure zoom through the same transport selection as other
     /// management actions (control stream, endpoint, or upstream socket API).
     /// Never toggle: choosing the current zoomed pane must leave it zoomed.
-    func requestZoomPane(binding: Ghostty.TerminalView.HerdrPaneBinding, expectedPaneIDs: Set<String>) {
+    /// False when it was turned down on the spot.
+    func requestZoomPane(binding: Ghostty.TerminalView.HerdrPaneBinding, expectedPaneIDs: Set<String>) -> Bool {
         guard binding.gatewayUUID == gatewayUUID,
-              canChoosePaneToZoom(tabID: binding.tabId),
+              canZoomPane(tabID: binding.tabId),
               let tab = tabs[binding.tabId],
               let pane = paneViews[binding.terminalId], pane.herdrPaneBinding == binding,
               expectedPaneIDs.contains(binding.paneId),
-              let topology = tab.splitTree.root?.structuralIdentity else { return }
+              let topology = tab.splitTree.root?.structuralIdentity else { return false }
         let generation = streamGeneration
         let selectionRevision = tabsModel.selectionRevision
+        let focusRevision = tabsModel.userPaneFocusRevision
+        // A local pane gives up the focus now, so that going back to it before
+        // the answer counts as a newer choice.
+        if tab.hasFocusedLocalPane { focusPane(pane, in: tab) }
         runManagement { [self, weak tab, weak pane] in
             guard let tab, let pane else { throw CancellationError() }
             @MainActor func validate() throws {
@@ -449,8 +461,11 @@ extension HerdrController {
                 as: HerdrControl.OKResult.self
             )
             try validate()
+            // A pane chosen while this was on its way keeps the focus.
+            guard tabsModel.userPaneFocusRevision == focusRevision else { return }
             focusPane(pane, in: tab)
         }
+        return true
     }
 
     func requestToggleZoom(_ view: Ghostty.TerminalView) {

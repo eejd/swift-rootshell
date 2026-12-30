@@ -21,7 +21,7 @@ struct ThemeUIOverridesEditorView: View {
     }
 
     private var derived: DerivedThemeUIColors? {
-        ThemeUIColorDerivation.derive(from: theme.colors)
+        ThemeUIColorDerivation.derive(from: theme.colors, effective: false)
     }
 
     var body: some View {
@@ -65,12 +65,15 @@ struct ThemeUIOverridesEditorView: View {
                     }
                 }
             }
+            #if !os(visionOS)
+            .scrollDismissesKeyboard(.interactively)
+            #endif
             .themedList()
             .navigationTitle(theme.displayName)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.confirm("Done") { dismiss() }
                 }
             }
         }
@@ -92,13 +95,24 @@ struct ThemeUIOverridesEditorView: View {
 
     @ViewBuilder
     private func overrideRow(_ field: ThemeUIOverrideField, derived: DerivedThemeUIColors) -> some View {
-        let hasOverride = manager.overrides(for: theme.name)[field] != nil
-        HStack(spacing: 12) {
+        let overrideHex = manager.overrides(for: theme.name)[field]
+        let hasOverride = overrideHex != nil
+        let displayHex = (overrideHex ?? derived.color(for: field)?.hexString ?? "").uppercased()
+        HStack(spacing: 8) {
             ColorPicker(
-                field.displayName,
                 selection: binding(for: field, derived: derived),
                 supportsOpacity: false
-            )
+            ) {
+                HStack(spacing: 8) {
+                    Text(field.displayName)
+                    Spacer(minLength: 8)
+                    if !displayHex.isEmpty {
+                        Text(displayHex)
+                            .font(.caption.monospaced())
+                            .foregroundStyle(hasOverride ? Color.accentColor : Color.secondary)
+                    }
+                }
+            }
             if hasOverride {
                 Button {
                     manager.clearField(field, for: theme.name)
@@ -106,6 +120,7 @@ struct ThemeUIOverridesEditorView: View {
                     Image(systemName: "arrow.uturn.backward.circle.fill")
                         .foregroundStyle(.secondary)
                         .imageScale(.medium)
+                        .panelTouchTarget(PanelTouch.isTouchPlatform, minWidth: 36, minHeight: 36)
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Reset \(field.displayName) to default")

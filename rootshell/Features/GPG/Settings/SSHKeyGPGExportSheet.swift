@@ -41,22 +41,8 @@ struct SSHKeyGPGExportSheet: View {
     @State private var copied = false
     @State private var showingShareSheet = false
 
-    // YubiKey PIN prompt — when the export's self-signature triggers
-    // a PIV signing operation on a hardware key, YubiKeyConnectionManager
-    // publishes a `pendingPINRequest`. Every view that drives YubiKey
-    // signing has to present the prompt itself; without this the
-    // request fires but the prompt UI never appears, leaving the
-    // export's progress spinner hanging and an open NFC session
-    // dangling. Pattern mirrors YubiKeyManagementView.
-    @State private var showingPINPrompt = false
-    // YubiKeyConnectionManager uses the @Observable macro (not
-    // ObservableObject) so SwiftUI tracks property reads via the
-    // Observation framework — no property wrapper needed.
-    private var yubiKeyConnectionManager: YubiKeyConnectionManager {
-        YubiKeyConnectionManager.shared
-    }
-
     var body: some View {
+        let copyTint: Color = copied ? .green : .blue
         NavigationStack {
             List {
                 Section {
@@ -95,7 +81,7 @@ struct SSHKeyGPGExportSheet: View {
                                 }
                             }
                             .buttonStyle(.bordered)
-                            .tint(copied ? .green : .blue)
+                            .tint(sheetThemeColors?.rowLabels?.adjusted(copyTint) ?? copyTint)
 
                             Button(action: { showingShareSheet = true }) {
                                 Label("Share", systemImage: "square.and.arrow.up")
@@ -113,7 +99,7 @@ struct SSHKeyGPGExportSheet: View {
                 if let errorMessage {
                     Section {
                         Label(errorMessage, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundColor(.orange)
+                            .themedForeground(.orange)
                             .themedRow()
                     }
                 }
@@ -121,7 +107,7 @@ struct SSHKeyGPGExportSheet: View {
                 Section {
                     Text("Generating the public key produces a self-signature, so the same authentication you use for signing with this key will be required (Face ID, passcode, or YubiKey tap/PIN).")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .themedForeground(.secondary)
                         .themedRow()
                 }
             }
@@ -133,7 +119,7 @@ struct SSHKeyGPGExportSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .navigationBarLeading) {
-                    Button("Done") { dismiss() }
+                    PanelBarButton.close("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button {
@@ -151,21 +137,7 @@ struct SSHKeyGPGExportSheet: View {
             .sheet(isPresented: $showingShareSheet) {
                 ActivityShareSheet(items: [armoredOutput])
             }
-            .sheet(isPresented: $showingPINPrompt) {
-                if let request = yubiKeyConnectionManager.pendingPINRequest {
-                    YubiKeyPINPromptView(request: request) { pin in
-                        yubiKeyConnectionManager.completePINRequest(with: pin)
-                        showingPINPrompt = false
-                    } onCancel: {
-                        yubiKeyConnectionManager.completePINRequest(with: nil)
-                        showingPINPrompt = false
-                    }
-                    .themedSubSheet(sheetThemeColors)
-                }
-            }
-            .onChange(of: yubiKeyConnectionManager.pendingPINRequest) { _, newValue in
-                showingPINPrompt = newValue != nil
-            }
+            .modifier(YubiKeyPINSubSheet())
             .onAppear {
                 if name.isEmpty {
                     name = key.name

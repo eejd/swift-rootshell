@@ -27,14 +27,18 @@ enum TabSidebarCollapseStore {
     }
 }
 
+@MainActor
 enum TabSidebarGroupCollapseStore {
     static func load() -> Set<String> {
         Set(SettingsStore.shared.get(Settings.Sidebar.collapsedGroups))
     }
 
-    static func save(_ collapsed: Set<String>, knownGroups: Set<String>) {
-        let pruned = collapsed.intersection(knownGroups)
-        SettingsStore.shared.set(Settings.Sidebar.collapsedGroups, pruned.sorted())
+    static func update(_ change: (inout Set<String>) -> Void) {
+        let saved = load()
+        var collapsed = saved
+        change(&collapsed)
+        guard collapsed != saved else { return }
+        SettingsStore.shared.set(Settings.Sidebar.collapsedGroups, collapsed.sorted())
     }
 }
 
@@ -95,7 +99,7 @@ private struct TabGroupHeaderIcon: View {
         switch groupID.kind {
         case .remoteDomain, .remoteHost:
             return domainCandidate(groupID.value)
-        case .local, .remoteNetwork, .tmux, .herdr, .other:
+        case .local, .browser, .remoteNetwork, .tmux, .herdr, .herdrCore, .rex, .other:
             return nil
         }
     }
@@ -112,13 +116,14 @@ private struct TabGroupHeaderIcon: View {
     }
 }
 
-// MARK: - Control Density
+// MARK: - Sidebar Metrics
 
-/// All sidebar sizes. Equatable so a density change defeats the rows' `==`
+/// All sidebar sizes. Equatable so a size change defeats the rows' `==`
 /// short-circuit and repaints them.
 struct SidebarMetrics: Equatable {
     /// Uniform across rows; section headers ignore it.
     var titleLineLimit: Int = 1
+    var agentRowStyle: SidebarAgentRowStyle = .card
 
     let rowHeight: CGFloat
     let rowSpacing: CGFloat
@@ -134,41 +139,52 @@ struct SidebarMetrics: Equatable {
     let searchFieldHeight: CGFloat
     let searchFontSize: CGFloat
 
-    static let compact = SidebarMetrics(
-        rowHeight: 44,
-        rowSpacing: 2,
-        titleSize: 14,
-        subtitleSize: 11,
-        hintSize: 12,
-        headerButtonTarget: 28,
-        headerIconSize: 14,
-        rowButtonTarget: 24,
-        rowIconSize: 12,
-        closeIconSize: 10,
-        searchBarHeight: 32,
-        searchFieldHeight: 20,
-        searchFontSize: 14
-    )
+    /// Every size runs on the line through the two original presets
+    /// (`SidebarTextSize.standard` and `.large`), held to a legible range.
+    init(textSize: Double, density: SidebarDensity = .comfortable) {
+        let range = SidebarTextSize.range
+        let size = CGFloat(textSize.isFinite ? min(max(textSize, range.lowerBound), range.upperBound) : SidebarTextSize.standard)
+        let t = (size - CGFloat(SidebarTextSize.standard)) / CGFloat(SidebarTextSize.large - SidebarTextSize.standard)
+        func scaled(_ standard: CGFloat, _ large: CGFloat, _ limits: ClosedRange<CGFloat>) -> CGFloat {
+            min(max((standard + (large - standard) * t).rounded(), limits.lowerBound), limits.upperBound)
+        }
 
-    static let large = SidebarMetrics(
-        rowHeight: 56,
-        rowSpacing: 4,
-        titleSize: 17,
-        subtitleSize: 13,
-        hintSize: 14,
-        headerButtonTarget: 44,
-        headerIconSize: 17,
-        rowButtonTarget: 40,
-        rowIconSize: 15,
-        closeIconSize: 13,
-        searchBarHeight: 44,
-        searchFieldHeight: 24,
-        searchFontSize: 17
-    )
+        titleSize = size
+        subtitleSize = scaled(11, 13, 9...16)
+        hintSize = scaled(12, 14, 9...17)
+        headerButtonTarget = scaled(28, 44, 26...44)
+        headerIconSize = scaled(14, 17, 12...20)
+        rowIconSize = scaled(12, 15, 9...18)
+        closeIconSize = scaled(10, 13, 8...16)
+        searchBarHeight = scaled(32, 44, 26...48)
+        searchFieldHeight = scaled(20, 24, 16...28)
+        searchFontSize = size
+
+        // A row never gets tighter than its title line plus a little air.
+        let titleLine = ceil(UIFont.systemFont(ofSize: size).lineHeight)
+        let height: CGFloat
+        switch density {
+        case .comfortable:
+            height = scaled(44, 56, 0...80)
+            rowSpacing = scaled(2, 4, 1...6)
+        case .compact:
+            height = scaled(36, 46, 0...80)
+            rowSpacing = scaled(1, 2, 1...4)
+        case .dense:
+            height = scaled(28, 36, 0...80)
+            rowSpacing = 1
+        }
+        rowHeight = max(height, titleLine + 6)
+        rowButtonTarget = min(scaled(24, 40, 20...40), rowHeight)
+    }
+
+    private func lineHeight(_ size: CGFloat) -> CGFloat {
+        ceil(UIFont.systemFont(ofSize: size).lineHeight)
+    }
 
     /// Base height plus a line-height per extra title line.
     var tabRowHeight: CGFloat {
-        rowHeight + CGFloat(titleLineLimit - 1) * ceil(UIFont.systemFont(ofSize: titleSize).lineHeight)
+        rowHeight + CGFloat(titleLineLimit - 1) * lineHeight(titleSize)
     }
 
     /// Clamped so a stray UserDefaults value can't blow up the layout.
@@ -178,9 +194,31 @@ struct SidebarMetrics: Equatable {
         return copy
     }
 
-    /// Tab row plus a status line above and a context line below.
-    var agentCardRowHeight: CGFloat {
-        tabRowHeight + 2 * (ceil(UIFont.systemFont(ofSize: subtitleSize).lineHeight) + 2)
+    func withAgentRowStyle(_ style: SidebarAgentRowStyle) -> SidebarMetrics {
+        var copy = self
+        copy.agentRowStyle = style
+        return copy
+    }
+
+    /// Tab row plus the style's detail lines: a status line above and a
+    /// context line below for a card, one merged line for two lines.
+    var agentRowHeight: CGFloat {
+        let detailLines: CGFloat = switch agentRowStyle {
+        case .oneLine: 0
+        case .twoLines: 1
+        case .card: 2
+        }
+        return tabRowHeight + detailLines * (lineHeight(subtitleSize) + 2)
+    }
+
+    /// A gateway header stacks a detail line under its title.
+    var gatewayRowHeight: CGFloat {
+        max(tabRowHeight, CGFloat(titleLineLimit) * lineHeight(titleSize) + lineHeight(subtitleSize) + 7)
+    }
+
+    /// Section headers sit `inset` shorter than a row, while a row has that to give.
+    func sectionHeaderHeight(inset: CGFloat) -> CGFloat {
+        max(rowHeight - inset, lineHeight(subtitleSize + 2) + 8)
     }
 
     /// Shared trailing rail so every accessory centers on one line.
@@ -189,11 +227,28 @@ struct SidebarMetrics: Equatable {
 
 // MARK: - Vertical Tab Sidebar
 
+private final class SidebarScrollActivityBox: @unchecked Sendable {
+    func setScrolling(_ active: Bool) {
+        let id = ObjectIdentifier(self)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { TerminalScrollActivity.setScrolling(active, id) }
+        } else {
+            Task { @MainActor in TerminalScrollActivity.setScrolling(active, id) }
+        }
+    }
+
+    deinit {
+        setScrolling(false)
+    }
+}
+
 struct VerticalTabSidebar: View {
     #if !os(visionOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
+    @Environment(\.duoLayout) private var duoLayout
     @State private var panelHeight: CGFloat = 0
+    @State private var scrollActivityBox = SidebarScrollActivityBox()
     let tabsModel: TabsModel
     let windowId: String
     @Binding var collapsedGateways: Set<UUID>
@@ -203,7 +258,10 @@ struct VerticalTabSidebar: View {
     let isDocked: Bool
     /// Docked only: clearance for the keyboard or toolbar, since the sidebar
     /// ignores the keyboard safe area (see MainView.dockedSidebarBottomClearance).
-    var dockedBottomClearance: CGFloat = 0
+    var dockedBottomClearance = DockedClearance()
+    /// What the window's side rail (iPhone Duo) already offers; the header leaves it out.
+    enum RailActions { case none, newTabAndSettings, all }
+    var railActions = RailActions.none
     /// iPad/Catalyst only.
     let canPin: Bool
     let isPinned: Bool
@@ -211,6 +269,12 @@ struct VerticalTabSidebar: View {
     let onSelectTab: (UUID) -> Void
     /// Selects the containing tab and focuses one exact split pane.
     let onSelectPane: (UUID, UUID) -> Void
+    enum PaneAction {
+        case focus, split(TabModel.PaneTree.NewDirection), zoom(Bool), close
+        case move(PaneTabMove.Destination), rearrange(SplitPaneView, PaneDropZone)
+    }
+    let onPaneAction: (TabModel, SplitPaneView, PaneAction) -> Void
+    let paneTabMove: (TabModel) -> PaneTabMove
     let onCloseTab: (UUID) -> Void
     /// Live reorder of tmux/herdr siblings within their slots; local-only until
     /// `onReorderEnded` commits to the server.
@@ -236,7 +300,8 @@ struct VerticalTabSidebar: View {
     let sheetAccentColor: Color?
     let sheetColorScheme: ColorScheme?
     var onExposeRequested: () -> Void = {}
-    var onTabHover: ((UUID, Bool) -> Void)? = nil
+    var onOpenAgentInbox: () -> Void = {}
+    var onTabHover: ((UUID, TabHoverPreviewSource, Bool) -> Void)? = nil
     /// Nil disables hover previews.
     var previewAnchors: TabHoverPreviewAnchorRegistry? = nil
 
@@ -255,7 +320,10 @@ struct VerticalTabSidebar: View {
     @State private var collapsedGroups: Set<String> = TabSidebarGroupCollapseStore.load()
 
     @State private var tmuxDialogs = TmuxTabDialogCoordinator()
+    @State private var renameTarget: SplitPaneView?
+    @State private var paneName = ""
     @State private var herdrDialogs = HerdrTabDialogCoordinator()
+    @State private var herdrCoreDialogs = HerdrCoreTabDialogCoordinator()
 
     // Keys route through the UIKit-backed `SidebarSearchField`, not `.onKeyPress`.
     @State private var highlightedRowID: String?
@@ -275,23 +343,44 @@ struct VerticalTabSidebar: View {
 
     // System drag and drop; a custom drag gesture blocked scrolling.
     @State private var draggingRowID: UUID? = nil
-    @State private var draggingSectionID: String? = nil
+    @State private var draggingSectionID: TabGroupID? = nil
+    private struct RexSessionDrag {
+        let owner: UUID
+        let source: String
+        let original: [String]
+        var preview: [String]
+    }
+    @State private var rexSessionDrag: RexSessionDrag?
     @State private var dragAssignedGroup = false
     @State private var dragStateGeneration = 0
     @State private var dragStateExpirationTask: Task<Void, Never>?
     @State private var dragPreviewWidth = TabSidebarLayout.defaultWidth - 24
 
-    @Setting(Settings.Sidebar.largeControls) private var largeControls
+    /// A newer selection cancels the pending reveal, so only the latest scrolls.
+    @State private var selectionRevealTask: Task<Void, Never>?
+    /// Consumed by the next selection change; a pane card's tab row can sit in
+    /// another section, so revealing it would scroll the tapped card away.
+    @State private var selectionRevealSkipID: UUID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Setting(Settings.Tabs.barAnimationsDisabled) private var tabAnimationsDisabled
 
+    @Setting(Settings.Sidebar.textSize) private var textSize
+    @Setting(Settings.Sidebar.buttonSize) private var buttonSize
+    @Setting(Settings.Sidebar.density) private var density
+    @Setting(Settings.Sidebar.agentRowStyle) private var agentRowStyle
     @Setting(Settings.Sidebar.rowLines) private var titleLines
 
-    /// Duplicates the top bar's actions only when it is hidden or obscured (iPhone).
+    @State private var showingAppearance = false
+
+    /// Duplicates the top bar's actions only when it is hidden or obscured (iPhone),
+    /// unless the side rail carries them.
     private var showsHeaderActionButtons: Bool {
-        tabBarHidden || usesCompactLayout
+        railActions != .all && (tabBarHidden || usesCompactLayout)
     }
 
     /// Rendering only; detection has its own toggle. (id=agent-attention)
     @Setting(Settings.CodingAgents.attentionBadges) private var attentionBadgesEnabled
+    @Setting(Settings.Tabs.programIcons) private var programIconsEnabled
 
     /// "static", "priority", or "project". Visual-only; the tabs array never moves.
     @Setting(Settings.CodingAgents.inboxSort) private var agentSortRaw
@@ -322,8 +411,9 @@ struct VerticalTabSidebar: View {
     @State private var collapsedProjects: Set<String> = []
 
     private var metrics: SidebarMetrics {
-        let base: SidebarMetrics = largeControls ? .large : .compact
-        return base.withTitleLines(titleLines)
+        SidebarMetrics(textSize: textSize, density: density)
+            .withTitleLines(titleLines)
+            .withAgentRowStyle(agentRowStyle)
     }
 
     /// Explicit because `.tint` doesn't reach `Color.accentColor` in this
@@ -332,10 +422,18 @@ struct VerticalTabSidebar: View {
         sheetAccentColor ?? .accentColor
     }
 
+    // All sessions on a server share one top-level sidebar position.
+    private func sectionFamily(_ id: TabGroupID) -> String {
+        guard id.kind == .rex else { return id.rawValue }
+        return String(id.rawValue.prefix { $0 != "/" })
+    }
+
     private var canReorderSections: Bool {
-        tabsModel.isGroupedModeEnabled
-            && searchText.isEmpty
-            && tabsModel.availableGroups.count > 1
+        guard tabsModel.isGroupedModeEnabled, searchText.isEmpty else { return false }
+        let groups = tabsModel.availableGroups
+        guard let first = groups.first else { return false }
+        let family = sectionFamily(first.id)
+        return groups.dropFirst().contains { sectionFamily($0.id) != family }
     }
 
     // MARK: Row Model
@@ -345,13 +443,16 @@ struct VerticalTabSidebar: View {
         case flat
         case gatewayHeader(collapsed: Bool, windowCount: Int, ownerID: UUID)
         case windowRow
-        /// A pane-scoped agent card nested beneath a multi-pane tab.
-        case agentPane(paneID: UUID)
+        /// A split leaf, including idle shells with no agent or foreground program.
+        case pane(paneID: UUID)
         /// `tab` is the gateway tab, so the row id is kind-disambiguated.
         /// (id=tmux-hidden-windows)
         case hiddenHeader(ownerID: UUID, count: Int, expanded: Bool)
         case hiddenWindowRow
-        /// Only when the session has several workspaces; `tab` is the first one's.
+        /// A herdr-core terminal that is not open as a tab; `tab` is the gateway.
+        case herdrCoreTerminal(ownerID: UUID, address: String)
+        /// A herdr workspace, only when the session has several (`tab` is the
+        /// first one's), or a Herdr space of a herdr-core gateway (`tab`).
         case herdrWorkspaceHeader(ownerID: UUID, workspaceId: String, title: String, count: Int, collapsed: Bool)
         /// `rollup` is the worst attention state, shown while collapsed.
         /// (id=agent-project)
@@ -377,7 +478,11 @@ struct VerticalTabSidebar: View {
         let flatIndex: Int
         let indentLevel: Int
 
-        init(tab: TabModel, kind: RowKind, flatIndex: Int, indentLevel: Int = 0) {
+        /// The sidebar can order projects independently of the top bar.
+        let inProject: Bool
+
+        init(tab: TabModel, kind: RowKind, flatIndex: Int, indentLevel: Int = 0, inProject: Bool = false) {
+            self.inProject = inProject
             self.tab = tab
             self.kind = kind
             self.flatIndex = flatIndex
@@ -385,19 +490,27 @@ struct VerticalTabSidebar: View {
         }
 
         func indented(by levels: Int = 1) -> SidebarRow {
-            SidebarRow(tab: tab, kind: kind, flatIndex: flatIndex, indentLevel: indentLevel + levels)
+            SidebarRow(tab: tab, kind: kind, flatIndex: flatIndex, indentLevel: indentLevel + levels, inProject: inProject)
         }
 
         /// Kind-prefixed, since several row kinds reuse the same tab.
         var id: String {
             if case .groupHeader(let groupID, _, _, _, _) = kind { return "group-\(groupID.rawValue)" }
             if case .hiddenHeader = kind { return "hidden-\(tab.id.uuidString)" }
+            if case .herdrCoreTerminal(let ownerID, let address) = kind {
+                return "herdr-core-\(ownerID.uuidString)-\(address)"
+            }
             if case .projectHeader(let key, _, _, _, _) = kind { return "project-\(key)" }
             if case .herdrWorkspaceHeader(let ownerID, let workspaceId, _, _, _) = kind {
                 return "herdr-ws-\(ownerID.uuidString)-\(workspaceId)"
             }
-            if case .agentPane(let paneID) = kind {
+            if case .pane(let paneID) = kind {
                 return "pane-\(tab.id.uuidString)-\(paneID.uuidString)"
+            }
+            // A Rex server's header can share its tab with that tab's own
+            // row (the shell whose connection carries the server).
+            if case .gatewayHeader(_, _, let ownerID) = kind, RexController.controller(forGateway: ownerID) != nil {
+                return "rex-server-\(ownerID.uuidString)"
             }
             return tab.id.uuidString
         }
@@ -407,9 +520,12 @@ struct VerticalTabSidebar: View {
             case .groupHeader:
                 return .none
             case .flat:
-                return .local
-            case .gatewayHeader, .agentPane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
-                    .herdrWorkspaceHeader:
+                // Herdr arranges the tabs of its spaces.
+                if !tab.allowsLocalReorder(inProject: inProject) { return .none }
+                // A hidden Rex server has no place among the visible tabs.
+                return tab.isHiddenTmuxWindow && tab.rexGatewayUUID != nil ? .none : .local
+            case .gatewayHeader, .pane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
+                    .herdrWorkspaceHeader, .herdrCoreTerminal:
                 return .none
             case .windowRow:
                 // Placeholders have no server window to move yet.
@@ -422,14 +538,27 @@ struct VerticalTabSidebar: View {
 
         var isDraggable: Bool { dragClass != .none }
 
+        // A nested row's raw slot need not be near its visible gateway.
+        var isFlatReorderTarget: Bool {
+            guard indentLevel == 0 else { return false }
+            switch kind {
+            case .flat, .gatewayHeader: return true
+            default: return false
+            }
+        }
+
         var sectionID: TabGroupID? {
             switch kind {
             case .groupHeader(let groupID, _, _, _, _):
                 return groupID
             case .gatewayHeader(_, _, let ownerID):
+                if RexController.controller(forGateway: ownerID) != nil {
+                    return .rex(ownerID: ownerID, sessionID: "")
+                }
+                if tab.isHerdrCoreGateway { return .herdrCore(ownerID: ownerID) }
                 return tab.isHerdrGateway ? .herdr(ownerID: ownerID) : .tmux(ownerID: ownerID)
-            case .flat, .windowRow, .agentPane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
-                    .herdrWorkspaceHeader:
+            case .flat, .windowRow, .pane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
+                    .herdrWorkspaceHeader, .herdrCoreTerminal:
                 return nil
             }
         }
@@ -455,13 +584,24 @@ struct VerticalTabSidebar: View {
 
     var body: some View {
         let rows = buildRows()
-        // Once per render; per-row resolution is O(n^2) and observes every split tree.
-        let gatewayOwnerIDs = TmuxTabBadgeResolver.activeGatewayOwnerIDs(in: tabsModel.tabs)
+        // Shared cached gateway ordering on TabsModel (reused by top TabBar too).
+        let gatewayOwnerIDs = tabsModel.activeGatewayOwnerIDs
 
         ScrollViewReader { proxy in
             VStack(spacing: 0) {
-                header
-                searchField(rows: rows, proxy: proxy)
+                if searchRowHoldsHeader {
+                    HStack(spacing: 4) {
+                        searchField(rows: rows, proxy: proxy)
+                        headerToggleButtons
+                    }
+                    .padding(.trailing, 16)
+                    .padding(.top, 8)
+                    .contentShape(Rectangle())
+                    .gesture(dismissDragGesture(minimumDistance: 10))
+                } else {
+                    header
+                    searchField(rows: rows, proxy: proxy)
+                }
                 agentSummaryBar
 
                 Divider()
@@ -471,7 +611,7 @@ struct VerticalTabSidebar: View {
                     Spacer()
                     Text("No matching tabs")
                         .font(.system(size: metrics.titleSize))
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                     Spacer()
                 } else {
                     rowList(rows, gatewayOwnerIDs: gatewayOwnerIDs)
@@ -484,19 +624,28 @@ struct VerticalTabSidebar: View {
                     isDocked: isDocked
                 )
             }
-            .padding(.bottom, dockedBottomClearance)
+            .environment(\.sheetThemeColors, sheetThemeColors)
+            .environment(\.themeLabels, sheetThemeColors?.labels)
+            .modifier(dockedBottomClearance)
             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { panelHeight = $0 }
             // Projects resolve asynchronously, so sync on value change, not events.
             .onChange(of: projectGroupingActive, initial: true) { _, active in
                 tabsModel.projectScopedInboxEnabled = active
             }
+            // Isolated child observer so `tabsModel.selectedTabID` changes never
+            // invalidate `VerticalTabSidebar.body` or trigger a full `buildRows()`.
+            .background {
+                SidebarSelectionRevealObserver(tabsModel: tabsModel) { id in
+                    revealSelection(id, proxy: proxy)
+                }
+            }
             .onAppear {
                 loadGroupOrder()
                 // @State survives presentations; onAppear fires on each open.
                 isPanelVisible = true
-                highlightedRowID = tabsModel.selectedTabID?.uuidString
-                if let selectedID = tabsModel.selectedTabID {
-                    proxy.scrollTo(selectedID.uuidString, anchor: .center)
+                highlightedRowID = selectedRowID(in: rows)
+                if let highlightedRowID {
+                    proxy.scrollTo(highlightedRowID, anchor: .center)
                 }
                 if !isDocked {
                     requestSearchFocus()
@@ -509,6 +658,8 @@ struct VerticalTabSidebar: View {
             .onDisappear {
                 arrowKeyRepeatManager.stop()
                 clearLocalDragState()
+                selectionRevealTask?.cancel()
+                selectionRevealTask = nil
             }
             // Docked: tapping empty space focuses search for arrow-key navigation.
             .contentShape(Rectangle())
@@ -516,10 +667,26 @@ struct VerticalTabSidebar: View {
                 if isDocked { requestSearchFocus() }
             }
         }
-        .ignoresSafeArea(.keyboard)
+        // Docked sidebars already sit inside MainView's `.ignoresSafeArea(.keyboard)`
+        // and `terminalAndSidebarContent`'s outer `.ignoresSafeArea` + card padding.
+        // Applying a nested `.ignoresSafeArea(.keyboard)` inside the card padding
+        // lets transient iPadOS responder-handoff keyboard regions expand the
+        // sidebar content past the card's bottom gap, bouncing the usage footer.
+        .ignoresSafeArea(.keyboard, edges: isDocked ? [] : .all)
         .background(sidebarShortcutCatchers)
         .tmuxTabDialogs(coordinator: tmuxDialogs, controller: tmuxController)
         .herdrTabDialogs(coordinator: herdrDialogs)
+        .herdrCoreTabDialogs(coordinator: herdrCoreDialogs)
+        .alert("Rename Pane", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        ), presenting: renameTarget) { pane in
+            TextField("Pane title", text: $paneName)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") { renamePane(pane) }
+        } message: { _ in
+            Text("Leave blank to restore the automatic title.")
+        }
         .sheet(item: $dashboardRequest) { request in
             TmuxSessionDashboardView(controller: request.controller)
                 .themedSheet(
@@ -533,28 +700,28 @@ struct VerticalTabSidebar: View {
                 if tab.isTmuxGateway || tab.isTmuxWindow {
                     return TmuxTabBadgeResolver.ownerID(for: tab)
                 }
-                return TmuxTabBadgeResolver.herdrOwnerID(for: tab)
+                return TmuxTabBadgeResolver.herdrOwnerID(for: tab) ?? TabsModel.herdrCoreOwnerID(for: tab) ?? tab.rexGatewayUUID
             })
             TabSidebarCollapseStore.save(newValue, knownGateways: known)
         }
-        .onChange(of: collapsedGroups) { _, newValue in
-            // herdr workspace headers have their own keys.
-            var known = Set(tabsModel.availableGroups.map { $0.id.rawValue })
-            for tab in tabsModel.tabs where tab.isHerdrWindow {
-                guard let ownerID = tab.owningGatewayTerminalUUID, let workspaceId = tab.herdrWorkspaceId else { continue }
-                known.insert(Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: workspaceId))
-            }
-            TabSidebarGroupCollapseStore.save(newValue, knownGroups: known)
+        .onChange(of: collapsedGroups) { previous, current in
+            saveCollapsedGroups(from: previous, to: current)
         }
-        .onChange(of: tabsModel.availableGroups.map { $0.id.rawValue }) { _, _ in
-            if !canReorderSections {
+        .onChange(of: tabsModel.groupingInputsRevision) { _, _ in
+            if !canReorderSections && draggingSectionID?.kind != .rex {
                 draggingSectionID = nil
             }
         }
         .onChange(of: searchText) { _, _ in
-            if !canReorderSections {
+            if !searchText.isEmpty {
+                rexSessionDrag = nil
                 draggingSectionID = nil
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .rexSessionDisclosureChanged)) { note in
+            guard let change = note.object as? RexSessionDisclosureChange,
+                  RexController.controller(forGateway: change.gateway)?.tabsModel === tabsModel else { return }
+            change.apply(to: &collapsedGroups)
         }
         .onReceive(NotificationCenter.default.publisher(for: .tabSwitcherVisibilityChanged)) { note in
             guard let visible = note.userInfo?["visible"] as? Bool else { return }
@@ -689,11 +856,20 @@ struct VerticalTabSidebar: View {
         help: LocalizedStringKey? = nil,
         action: @escaping () -> Void
     ) -> some View {
+        // The toolbar scales independently of the list and its accessories.
+        let range = SidebarButtonSize.range
+        let size = buttonSize.isFinite ? buttonSize : Settings.Sidebar.buttonSize.defaultValue
+        let target = CGFloat(min(max(size, range.lowerBound), range.upperBound))
+        // Below 28 pt, keep symbols at half the button size. Above it, grow to 18 pt.
+        let standard = CGFloat(SidebarButtonSize.standard)
+        let iconSize = (target <= standard ? target / 2 : 14 + (target - standard) / 4).rounded()
         let button = Button(action: action) {
             Image(systemName: systemImage)
-                .font(.system(size: metrics.headerIconSize, weight: .medium))
+                .font(.system(size: iconSize, weight: .medium))
                 .foregroundColor(accentTint)
-                .frame(width: metrics.headerButtonTarget, height: metrics.headerButtonTarget)
+                // Narrows before the row can outgrow a slim docked column.
+                .frame(minWidth: iconSize + 2, maxWidth: target)
+                .frame(height: target)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -706,17 +882,30 @@ struct VerticalTabSidebar: View {
         }
     }
 
+    /// The phone panel's Close is in the side rail, so the grabber and the
+    /// header's own row go; its toggles join the search row.
+    private var searchRowHoldsHeader: Bool {
+        usesCompactLayout && !isDocked && railActions == .all
+    }
+
+    @ViewBuilder
+    private var headerToggleButtons: some View {
+        headerButton(tabBarHidden ? "eye.slash" : "eye", help: "Show or hide the top tab bar") {
+            NotificationCenter.default.post(name: .toggleTabBar, object: nil)
+        }
+
+        headerButton("textformat.size", help: "Text size, button size and row layout") {
+            showingAppearance = true
+        }
+        // UIKit-presented for the reason `AnchoredUsagePopover` gives.
+        .background(AnchoredUsagePopover(isPresented: $showingAppearance) {
+            SidebarAppearancePopover()
+        })
+    }
+
     private var headerRow: some View {
         HStack(spacing: 4) {
-            headerButton(tabBarHidden ? "eye.slash" : "eye", help: "Show or hide the top tab bar") {
-                NotificationCenter.default.post(name: .toggleTabBar, object: nil)
-            }
-
-            headerButton("textformat.size", help: "Switch between compact and large controls") {
-                withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                    largeControls.toggle()
-                }
-            }
+            headerToggleButtons
 
             if canPin {
                 headerButton(
@@ -727,53 +916,66 @@ struct VerticalTabSidebar: View {
                 }
             }
 
-            Spacer()
+            // Lower priority, so the buttons keep their full targets while there is room.
+            Spacer(minLength: 0)
+                .layoutPriority(-1)
 
             if showsHeaderActionButtons {
-                headerButton("gearshape", action: onOpenSettings)
+                if railActions == .none {
+                    headerButton("gearshape", action: onOpenSettings)
+                }
 
                 // Vertical-tabs-only users have no tab bar band to pull down.
                 headerButton("rectangle.grid.2x2", help: "Tab Exposé", action: onExposeRequested)
 
-                headerButton("plus", action: onNewTab)
+                if railActions == .none {
+                    headerButton("plus", action: onNewTab)
+                        .background {
+                            if let previewAnchors {
+                                TabHoverPreviewAnchor(tabID: nil, source: .sidebar, registry: previewAnchors)
+                            }
+                        }
+                }
             }
 
-            headerButton("xmark", action: onDismiss)
+            if railActions != .all {
+                headerButton("xmark", action: onDismiss)
+            }
         }
         .padding(.leading, 16)
         // List inset + row inset, to share the rows' trailing rail.
         .padding(.trailing, 16)
-        .padding(.top, 12)
+        // The grabber already separates the buttons from the display edge.
+        .padding(.top, usesCompactLayout && !isDocked && duoLayout.extendsTerminalToVerticalEdges ? 0 : 12)
         .padding(.bottom, 4)
     }
 
     // MARK: Agent Summary
 
-    /// Shown for project shells even with badges off. (id=agent-attention)
-    @ViewBuilder
+    /// Shown for project shells even with badges off, and while the agent
+    /// inbox has unread messages. (id=agent-attention)
     private var agentSummaryBar: some View {
-        if attentionBadgesEnabled || hasAnyProject {
-            SidebarAgentSummaryBar(
-                metrics: metrics,
-                accentTint: accentTint,
-                hasProjects: hasAnyProject,
-                showsAttention: attentionBadgesEnabled,
-                sortIconName: agentInboxSortIcon,
-                sortHelp: agentInboxSortHelp,
-                sortIsActive: attentionSortActive || projectGroupingActive,
-                onCycleSort: {
-                    // Cycles tab order -> attention -> project.
-                    switch agentSortRaw {
-                    case "priority":
-                        agentSortRaw = "project"
-                    case "project":
-                        agentSortRaw = "static"
-                    default:
-                        agentSortRaw = attentionBadgesEnabled ? "priority" : "project"
-                    }
+        SidebarAgentSummaryBar(
+            metrics: metrics,
+            accentTint: accentTint,
+            hasProjects: hasAnyProject,
+            showsAttention: attentionBadgesEnabled,
+            sortIconName: agentInboxSortIcon,
+            sortHelp: agentInboxSortHelp,
+            sortIsActive: attentionSortActive || projectGroupingActive,
+            onCycleSort: {
+                // Cycles tab order -> attention -> project.
+                switch agentSortRaw {
+                case "priority":
+                    agentSortRaw = "project"
+                case "project":
+                    agentSortRaw = "static"
+                default:
+                    agentSortRaw = attentionBadgesEnabled ? "priority" : "project"
                 }
-            )
-        }
+            },
+            onOpenInbox: onOpenAgentInbox
+        )
     }
 
     // MARK: Search
@@ -782,7 +984,7 @@ struct VerticalTabSidebar: View {
         HStack(spacing: 6) {
             Image(systemName: "magnifyingglass")
                 .font(.system(size: metrics.searchFontSize - 1))
-                .foregroundColor(.secondary)
+                .themedDetail()
 
             // Escape clears the filter first, then dismisses.
             SidebarSearchField(
@@ -822,7 +1024,7 @@ struct VerticalTabSidebar: View {
                     DispatchQueue.main.async {
                         searchFieldFocused = focused
                         if focused {
-                            highlightedRowID = tabsModel.selectedTabID?.uuidString
+                            highlightedRowID = selectedRowID(in: rows)
                         }
                     }
                 }
@@ -837,7 +1039,7 @@ struct VerticalTabSidebar: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: metrics.searchFontSize - 1))
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                         .frame(
                             width: max(22, metrics.rowButtonTarget - 8),
                             height: max(22, metrics.rowButtonTarget - 8)
@@ -854,7 +1056,7 @@ struct VerticalTabSidebar: View {
             } label: {
                 Image(systemName: tabsModel.isGroupedModeEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
                     .font(.system(size: metrics.searchFontSize - 1, weight: .medium))
-                    .foregroundColor(tabsModel.isGroupedModeEnabled ? accentTint : .secondary)
+                    .themedForeground(tabsModel.isGroupedModeEnabled ? accentTint : .secondary)
                     .frame(
                         width: max(22, metrics.rowButtonTarget - 8),
                         height: max(22, metrics.rowButtonTarget - 8)
@@ -869,6 +1071,7 @@ struct VerticalTabSidebar: View {
         .padding(.leading, 14)
         .padding(.trailing, 4)
         .frame(height: metrics.searchBarHeight)
+        .themedSurface(Color.primary.opacity(0.06))
         .background(
             Capsule()
                 .fill(Color.primary.opacity(0.06))
@@ -897,6 +1100,16 @@ struct VerticalTabSidebar: View {
             .padding(.horizontal, 8)
             .padding(.vertical, 6)
         }
+        .onScrollPhaseChange { _, newPhase in
+            let userScrolling = newPhase == .interacting || newPhase == .decelerating
+            scrollActivityBox.setScrolling(userScrolling)
+            if userScrolling {
+                AgentAttentionCenter.shared.noteUserScrolling()
+            }
+        }
+        .onDisappear {
+            scrollActivityBox.setScrolling(false)
+        }
         // A floating keyboard gives the docked column a bottom safe area, and
         // the scroll view extends into it, drawing rows over the usage footer.
         return Group {
@@ -913,16 +1126,59 @@ struct VerticalTabSidebar: View {
         ))
     }
 
+    private func selectedRowID(in rows: [SidebarRow]) -> String? {
+        guard let tab = tabsModel.selectedTab else { return nil }
+        if let pane = tab.focusedPane,
+           let row = rows.first(where: { $0.tab === tab && $0.kind == .pane(paneID: pane.uuid) }) {
+            return row.id
+        }
+        return tab.id.uuidString
+    }
+
     private func moveHighlight(by delta: Int, rows: [SidebarRow], proxy: ScrollViewProxy) {
         guard !rows.isEmpty else { return }
         let currentIndex = highlightedRowID.flatMap { id in rows.firstIndex(where: { $0.id == id }) }
-            ?? tabsModel.selectedTabID.flatMap { id in
-                rows.firstIndex(where: { $0.id == id.uuidString })
+            ?? selectedRowID(in: rows).flatMap { id in
+                rows.firstIndex(where: { $0.id == id })
             }
             ?? (delta > 0 ? -1 : rows.count)
         let next = max(0, min(rows.count - 1, currentIndex + delta))
         highlightedRowID = rows[next].id
         proxy.scrollTo(rows[next].id, anchor: nil)
+    }
+
+    /// Scrolls just far enough to show a selection made elsewhere (keyboard,
+    /// top bar, new tab); an already visible row stays put.
+    private func revealSelection(_ id: UUID?, proxy: ScrollViewProxy) {
+        let skipID = selectionRevealSkipID
+        if skipID != nil { selectionRevealSkipID = nil }
+        selectionRevealTask?.cancel()
+        selectionRevealTask = nil
+        // Docked skips isPanelVisible: any window's floating toggle posts it.
+        guard let id, id != skipID,
+              isDocked || isPanelVisible,
+              searchText.isEmpty,
+              draggingRowID == nil, draggingSectionID == nil else { return }
+        let isRapid = tabsModel.isRapidTabSwitching
+        let animation: Animation? = (tabAnimationsDisabled || reduceMotion || isRapid)
+            ? nil
+            : .spring(response: 0.3, dampingFraction: 0.85)
+        // Next main-actor turn, after a just-inserted row has been laid out.
+        // Unknown ids (collapsed sections) are a no-op.
+        selectionRevealTask = Task { @MainActor in
+            guard !Task.isCancelled, tabsModel.selectedTabID == id else { return }
+            if isRapid || animation == nil {
+                var transaction = Transaction()
+                transaction.disablesAnimations = true
+                withTransaction(transaction) {
+                    proxy.scrollTo(id.uuidString, anchor: nil)
+                }
+            } else {
+                withAnimation(animation) {
+                    proxy.scrollTo(id.uuidString, anchor: nil)
+                }
+            }
+        }
     }
 
     /// Falls back to the first row, e.g. the top filter match.
@@ -946,7 +1202,7 @@ struct VerticalTabSidebar: View {
         case .groupHeader(let groupID, _, _, _, _):
             toggleGroupCollapse(groupID)
         case .gatewayHeader(_, _, let ownerID):
-            if row.tab.isHiddenTmuxWindow {
+            if row.tab.isHiddenTmuxWindow || row.tab.isHerdrCoreGateway || RexController.controller(forGateway: ownerID) != nil {
                 activateRow(row)
             } else {
                 toggleGatewayCollapse(ownerID)
@@ -974,9 +1230,17 @@ struct VerticalTabSidebar: View {
             showHiddenWindow(row.tab)
         case .herdrWorkspaceHeader(let ownerID, let workspaceId, _, _, _):
             toggleHerdrWorkspaceCollapse(ownerID: ownerID, workspaceId: workspaceId)
-        case .gatewayHeader:
-            // (id=tmux-hidden-gateway)
-            if row.tab.isHiddenTmuxWindow {
+        case .gatewayHeader(_, _, let ownerID):
+            // Reveal before selecting. The sidebar's normal callbacks handle
+            // auto-hide, keyboard ownership and focus inside a split tab.
+            if let gateway = row.tab.serverGateway, gateway.gatewayUUID == ownerID {
+                gateway.revealGatewayTab()
+                if row.tab.splitTree.count > 1 {
+                    onSelectPane(row.tab.id, ownerID)
+                } else {
+                    onSelectTab(row.tab.id)
+                }
+            } else if row.tab.isHiddenTmuxWindow {
                 showHiddenGateway(row.tab)
             } else {
                 onSelectTab(row.tab.id)
@@ -990,10 +1254,47 @@ struct VerticalTabSidebar: View {
                     collapsedProjects.insert(key)
                 }
             }
-        case .agentPane(let paneID):
+        case .pane(let paneID):
+            selectionRevealSkipID = row.tab.id
             onSelectPane(row.tab.id, paneID)
+        case .herdrCoreTerminal(let ownerID, let address):
+            // The normal selection path, so the switcher closes as for any tab.
+            if let tabID = HerdrCoreController.controller(forGateway: ownerID)?.open(address) {
+                onSelectTab(tabID)
+            }
         case .flat, .windowRow:
             onSelectTab(row.tab.id)
+        }
+    }
+
+    private func saveCollapsedGroups(from previous: Set<String>, to current: Set<String>) {
+        // Another window may have saved a change since this sidebar opened.
+        // Merge only our edits and prune groups absent from every live window.
+        let others = TerminalWindowRegistry.allTabsModels().filter { $0 !== tabsModel }
+        var known = Set<String>()
+        for model in [tabsModel] + others {
+            known.formUnion(model.availableGroups.map { $0.id.rawValue })
+            for tab in model.tabs where tab.isHerdrWindow {
+                guard let ownerID = tab.owningGatewayTerminalUUID, let workspaceId = tab.herdrWorkspaceId else { continue }
+                known.insert(Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: workspaceId))
+            }
+        }
+        // A Herdr space can have no terminal open as a tab.
+        for controller in HerdrCoreController.all {
+            for space in controller.outline.spaces {
+                known.insert(Self.herdrWorkspaceCollapseKey(ownerID: controller.gatewayUUID, workspaceId: space.id))
+            }
+        }
+        // An attached Rex session can temporarily have no tab.
+        for controller in RexController.all {
+            for id in controller.attachedSessionIDs {
+                known.insert(TabGroupID.rex(ownerID: controller.gatewayUUID, sessionID: id).rawValue)
+            }
+        }
+        TabSidebarGroupCollapseStore.update { saved in
+            saved.subtract(previous.subtracting(current))
+            saved.formUnion(current.subtracting(previous))
+            saved.formIntersection(known)
         }
     }
 
@@ -1117,10 +1418,9 @@ struct VerticalTabSidebar: View {
     @ViewBuilder
     private func rowView(row: SidebarRow, rows: [SidebarRow], gatewayOwnerIDs: [UUID]) -> some View {
         let isDraggingTab = draggingRowID == row.tab.id && row.isDraggable
-        let isDraggingSection = draggingSectionID != nil && row.sectionID?.rawValue == draggingSectionID
+        let isDraggingSection = draggingSectionID != nil && row.sectionID == draggingSectionID
         let isDragging = isDraggingTab || isDraggingSection
         let hidesSourceDuringDrag = usesHiddenSourceDragPreview
-        let isSelected = tabsModel.selectedTabID == row.tab.id && !row.isHiddenKind
         // Only while the sidebar owns the keyboard, or docked shows two highlights.
         let isHighlighted = highlightedRowID == row.id
             && KeyboardTracker.shared.isHardwareKeyboard
@@ -1129,7 +1429,7 @@ struct VerticalTabSidebar: View {
         Group {
             switch row.kind {
             case .groupHeader(let groupID, let title, let count, let isActive, let collapsed):
-                SidebarContextMenuRow(
+                TabContextMenuRow(
                     identity: menuRowIdentity(for: row, presentation: SidebarHeaderMenuPresentation(
                         indentLevel: row.visualIndentLevel,
                         isHighlighted: isHighlighted,
@@ -1148,22 +1448,26 @@ struct VerticalTabSidebar: View {
                     )
                 } menu: {
                     moveGroupToWindowItems(for: groupID, isGateway: false)
+                    rexGroupHeaderMenu(for: groupID)
                 }
                 .equatable()
             case .gatewayHeader(let collapsed, let windowCount, let ownerID):
                 let header = gatewayHeaderRow(
                     row: row,
-                    isSelected: isSelected,
                     isHighlighted: isHighlighted,
                     collapsed: collapsed,
                     windowCount: windowCount,
                     ownerID: ownerID,
                     gatewayOwnerIDs: gatewayOwnerIDs
                 )
-                SidebarContextMenuRow(identity: menuRowIdentity(for: row, presentation: header)) {
+                TabContextMenuRow(identity: menuRowIdentity(for: row, presentation: header)) {
                     header
                 } menu: {
-                    if row.tab.isHerdrGateway {
+                    if let controller = RexController.controller(forGateway: ownerID) {
+                        RexServerMenuItems(controller: controller)
+                    } else if row.tab.isHerdrCoreGateway {
+                        flatRowMenu(for: row.tab)
+                    } else if row.tab.isHerdrGateway {
                         herdrGatewayHeaderMenu(for: row.tab)
                     } else {
                         gatewayHeaderMenu(for: row.tab, ownerID: ownerID)
@@ -1171,7 +1475,7 @@ struct VerticalTabSidebar: View {
                 }
                 .equatable()
             case .herdrWorkspaceHeader(let ownerID, let workspaceID, let title, let count, let collapsed):
-                SidebarContextMenuRow(
+                TabContextMenuRow(
                     identity: menuRowIdentity(for: row, presentation: SidebarHeaderMenuPresentation(
                         indentLevel: row.visualIndentLevel,
                         isHighlighted: isHighlighted,
@@ -1189,9 +1493,15 @@ struct VerticalTabSidebar: View {
                 } menu: {
                     if let controller = HerdrController.controller(forGateway: ownerID) {
                         HerdrWorkspaceMenuItems(controller: controller, workspaceID: workspaceID, onAction: { herdrDialogs.showWorkspaces(controller, action: $0) })
+                    } else if let controller = HerdrCoreController.controller(forGateway: ownerID) {
+                        HerdrCoreNewTerminalButton(controller: controller, target: controller.launchTarget(in: workspaceID))
                     }
                 }
                 .equatable()
+            case .herdrCoreTerminal(let ownerID, let address):
+                herdrCoreTerminalRow(
+                    row: row, ownerID: ownerID, address: address, isHighlighted: isHighlighted
+                )
             case .hiddenHeader(let ownerID, let count, let expanded):
                 hiddenGroupHeaderRow(
                     isHighlighted: isHighlighted,
@@ -1209,17 +1519,25 @@ struct VerticalTabSidebar: View {
                     rollup: rollup,
                     isHighlighted: isHighlighted
                 )
-            case .agentPane(let paneID):
-                SidebarPaneRowItem(
+            case .pane(let paneID):
+                let item = SidebarPaneRowItem(
                     tab: row.tab,
                     paneID: paneID,
+                    onHoverChange: onTabHover.map { hover in { hover(row.tab.id, .sidebarPane(paneID), $0) } },
+                    previewAnchors: previewAnchors,
                     attentionBadgesEnabled: attentionBadgesEnabled,
-                    isSelected: isSelected && row.tab.focusedPane?.uuid == paneID,
+                    programIconsEnabled: programIconsEnabled,
+                    isHiddenKind: row.isHiddenKind,
                     isHighlighted: isHighlighted,
                     indentLevel: row.visualIndentLevel,
                     metrics: metrics,
                     accentTint: accentTint
                 )
+                TabContextMenuRow(identity: menuRowIdentity(for: row, presentation: item)) {
+                    item
+                } menu: {
+                    paneRowMenu(for: row.tab, paneID: paneID)
+                }
                 .equatable()
                 .onTapGesture {
                     highlightedRowID = row.id
@@ -1233,17 +1551,18 @@ struct VerticalTabSidebar: View {
                     tab: row.tab,
                     tmuxBadge: TmuxTabBadgeResolver.badge(for: row.tab, gatewayOwnerIDs: gatewayOwnerIDs),
                     attentionBadgesEnabled: attentionBadgesEnabled,
-                    isSelected: isSelected,
+                    programIconsEnabled: programIconsEnabled,
+                    isHiddenKind: row.isHiddenKind,
                     isHighlighted: isHighlighted,
                     indentLevel: row.visualIndentLevel,
                     shortcutHint: shortcutHint(for: row),
                     metrics: metrics,
                     accentTint: accentTint,
                     onClose: { onCloseTab(row.tab.id) },
-                    onHoverChange: onTabHover.map { hover in { hover(row.tab.id, $0) } },
+                    onHoverChange: onTabHover.map { hover in { hover(row.tab.id, .sidebar, $0) } },
                     previewAnchors: previewAnchors
                 )
-                SidebarContextMenuRow(identity: menuRowIdentity(for: row, presentation: item)) {
+                TabContextMenuRow(identity: menuRowIdentity(for: row, presentation: item)) {
                     item
                 } menu: {
                     switch row.kind {
@@ -1279,6 +1598,7 @@ struct VerticalTabSidebar: View {
             isDraggable: rowIsDraggable(row),
             usesCustomPreview: hidesSourceDuringDrag,
             onDragStarted: {
+                rexSessionDrag = nil
                 if let projectID = draggableProjectSectionID(for: row) {
                     tabsModel.draggingProjectGroupID = projectID
                     draggingSectionID = nil
@@ -1288,7 +1608,13 @@ struct VerticalTabSidebar: View {
                     return NSItemProvider(object: projectID.rawValue as NSString)
                 }
                 if let sectionID = draggableSectionID(for: row) {
-                    draggingSectionID = sectionID.rawValue
+                    if case .groupHeader = row.kind, sectionID.kind == .rex, let session = row.tab.rexSessionId,
+                       let controller = RexController.controller(forTab: row.tab) {
+                        let ids = rexSessionsWithTabs(controller)
+                        rexSessionDrag = RexSessionDrag(owner: controller.gatewayUUID, source: session,
+                                                        original: ids, preview: ids)
+                    }
+                    draggingSectionID = sectionID
                     draggingRowID = nil
                     dragAssignedGroup = false
                     scheduleDragStateExpiration(rowID: nil, sectionID: sectionID.rawValue)
@@ -1333,6 +1659,7 @@ struct VerticalTabSidebar: View {
 
     private func clearLocalDragState() {
         cancelDragStateExpiration()
+        rexSessionDrag = nil
         draggingRowID = nil
         draggingSectionID = nil
         tabsModel.draggingProjectGroupID = nil
@@ -1356,7 +1683,8 @@ struct VerticalTabSidebar: View {
                 draggingRowID = nil
                 dragAssignedGroup = false
             }
-            if let sectionID, draggingSectionID == sectionID {
+            if let sectionID, draggingSectionID?.rawValue == sectionID {
+                rexSessionDrag = nil
                 draggingSectionID = nil
                 dragAssignedGroup = false
             }
@@ -1397,8 +1725,6 @@ struct VerticalTabSidebar: View {
     @ViewBuilder
     /// Same `SidebarTabRowItem` as the live row; no `.equatable()` for a one-off render.
     private func dragPreview(for row: SidebarRow, gatewayOwnerIDs: [UUID]) -> some View {
-        let isSelected = tabsModel.selectedTabID == row.tab.id && !row.isHiddenKind
-
         Group {
             switch row.kind {
             case .groupHeader(let groupID, let title, let count, let isActive, let collapsed):
@@ -1414,7 +1740,6 @@ struct VerticalTabSidebar: View {
             case .gatewayHeader(let collapsed, let windowCount, let ownerID):
                 gatewayHeaderRow(
                     row: row,
-                    isSelected: isSelected,
                     isHighlighted: false,
                     collapsed: collapsed,
                     windowCount: windowCount,
@@ -1426,7 +1751,8 @@ struct VerticalTabSidebar: View {
                     tab: row.tab,
                     tmuxBadge: TmuxTabBadgeResolver.badge(for: row.tab, gatewayOwnerIDs: gatewayOwnerIDs),
                     attentionBadgesEnabled: attentionBadgesEnabled,
-                    isSelected: isSelected,
+                    programIconsEnabled: programIconsEnabled,
+                    isHiddenKind: row.isHiddenKind,
                     isHighlighted: false,
                     indentLevel: row.visualIndentLevel,
                     shortcutHint: shortcutHint(for: row),
@@ -1434,7 +1760,7 @@ struct VerticalTabSidebar: View {
                     accentTint: accentTint,
                     onClose: {}
                 )
-            case .agentPane, .hiddenHeader, .projectHeader, .herdrWorkspaceHeader:
+            case .pane, .hiddenHeader, .projectHeader, .herdrWorkspaceHeader, .herdrCoreTerminal:
                 EmptyView()
             }
         }
@@ -1455,8 +1781,18 @@ struct VerticalTabSidebar: View {
     }
 
     private func draggableSectionID(for row: SidebarRow) -> TabGroupID? {
-        guard canReorderSections else { return nil }
-        return row.sectionID
+        guard let section = row.sectionID else { return nil }
+        if section.kind == .rex {
+            if case .groupHeader = row.kind {
+                guard let controller = RexController.controller(forTab: row.tab),
+                      controller.isActive, controller.pendingSessionOrder == nil else { return nil }
+                return section
+            }
+            if !tabsModel.isGroupedModeEnabled {
+                return attentionSortActive && attentionBadgesEnabled ? nil : section
+            }
+        }
+        return canReorderSections ? section : nil
     }
 
     private func draggableProjectSectionID(for row: SidebarRow) -> ProjectGroupID? {
@@ -1470,10 +1806,12 @@ struct VerticalTabSidebar: View {
         // Sorted rows are out of model order, so only section headers drag.
         if projectGroupingActive {
             switch row.kind {
-            case .projectHeader, .flat, .windowRow:
+            case .projectHeader, .windowRow:
                 return true
-            case .groupHeader, .gatewayHeader, .agentPane, .hiddenHeader,
-                    .hiddenWindowRow, .herdrWorkspaceHeader:
+            case .flat:
+                return row.isDraggable
+            case .groupHeader, .gatewayHeader, .pane, .hiddenHeader,
+                    .hiddenWindowRow, .herdrWorkspaceHeader, .herdrCoreTerminal:
                 return false
             }
         }
@@ -1484,6 +1822,125 @@ struct VerticalTabSidebar: View {
     }
 
     // MARK: Context Menus
+
+    @ViewBuilder
+    private func sidebarMoveMenu(tab: TabModel, pane: SplitPaneView) -> some View {
+        let _ = tab.paneMove.menuRevision
+        if let controller = RexController.controller(forTab: tab),
+           let merge = RexTabMerge(tab: tab, controller: controller) {
+            merge.tabMenu
+        } else {
+            let choices = paneTabMove(tab).sidebarDestinations(for: pane)
+            if choices.newTab || !choices.tabs.isEmpty {
+                Menu("Move Pane to Tab", systemImage: "rectangle.on.rectangle") {
+                    if choices.newTab {
+                        Button("New Tab", systemImage: "plus.square") {
+                            onPaneAction(tab, pane, .move(.newTab))
+                        }
+                        if !choices.tabs.isEmpty { Divider() }
+                    }
+                    ForEach(choices.tabs) { choice in
+                        Button(choice.title) { onPaneAction(tab, pane, .move(.tab(choice.id))) }
+                    }
+                }
+            }
+        }
+        if let root = tab.splitTree.root, root.contains(pane) {
+            let panes = root.leaves()
+            let targets = panes.filter { PaneMoveEligibility.allows(pane, $0) }
+            if !targets.isEmpty {
+                Menu("Rearrange Pane", systemImage: "arrow.up.and.down.and.arrow.left.and.right") {
+                    ForEach(targets, id: \.uuid) { target in
+                        if targets.count == 1 {
+                            rearrangeActions(tab: tab, pane: pane, target: target)
+                        } else {
+                            let index = (panes.firstIndex(of: target) ?? 0) + 1
+                            let name = FloatingPanes.title(of: target) ?? String(localized: "Pane")
+                            Menu("\(index)  ·  \(name)") {
+                                rearrangeActions(tab: tab, pane: pane, target: target)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func rearrangeActions(tab: TabModel, pane: SplitPaneView, target: SplitPaneView) -> some View {
+        let swapOnly = PaneMoveEligibility.kind(pane, target) == .swapOnly
+        ForEach(PaneDropZone.allCases, id: \.self) { zone in
+            if !swapOnly || zone == .swap {
+                Button(zone.title, systemImage: zone.symbol) {
+                    onPaneAction(tab, pane, .rearrange(target, zone))
+                }
+            }
+        }
+    }
+
+    private func renamePane(_ pane: SplitPaneView) {
+        guard let id = pane.containingTabID, let tab = tabsModel.tab(withID: id),
+              tab.splitTree.contains(pane) else { return }
+        let name = paneName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let terminal = pane.asTerminal {
+            if terminal.isRexPane {
+                RexController.controller(for: terminal)?.requestRenamePane(terminal, to: name)
+            } else if terminal.isTmuxPane {
+                terminal.requestTmuxRenamePane(title: name)
+            } else {
+                terminal.userOverrideTitle = name.isEmpty ? nil : name
+            }
+        } else if let connection = pane as? any ConnectionPane {
+            connection.userOverrideTitle = name.isEmpty ? nil : name
+        }
+    }
+
+    @ViewBuilder
+    private func paneRowMenu(for tab: TabModel, paneID: UUID) -> some View {
+        if let pane = tab.splitTree.first(where: { $0.uuid == paneID }) {
+            Button("Focus Pane", systemImage: "scope") { onPaneAction(tab, pane, .focus) }
+            if !tab.isHerdrCoreWindow && !tab.herdrIsControlledElsewhere && !tab.paneMove.isPending {
+                Button("Rename Pane…", systemImage: "pencil") {
+                    if let binding = pane.asTerminal?.herdrPaneBinding,
+                       let controller = HerdrController.controller(forGateway: binding.gatewayUUID) {
+                        herdrDialogs.showWorkspaces(controller, action: .init(kind: .renamePane, targetID: binding.paneId))
+                    } else {
+                        paneName = pane.presentation.title
+                        renameTarget = pane
+                    }
+                }
+                Button("Split Right", systemImage: "rectangle.righthalf.inset.filled") {
+                    onPaneAction(tab, pane, .split(.right))
+                }
+                Button("Split Down", systemImage: "rectangle.bottomhalf.inset.filled") {
+                    onPaneAction(tab, pane, .split(.down))
+                }
+                let tree = tab.splitTree
+                if tabsModel.fullScreenPaneID == nil, PaneTabMove.available(tab) {
+                    sidebarMoveMenu(tab: tab, pane: pane)
+                }
+                if tree.isSplit, tree.root?.contains(pane) == true,
+                   !tab.isMultiplexerWindow || pane.asTerminal != nil {
+                    if tree.zoomed == nil {
+                        Button("Zoom Pane", systemImage: "arrow.up.left.and.arrow.down.right") {
+                            onPaneAction(tab, pane, .zoom(true))
+                        }
+                    } else if tree.zoomed?.contains(pane) == true {
+                        Button("Unzoom Pane", systemImage: "arrow.down.right.and.arrow.up.left") {
+                            onPaneAction(tab, pane, .zoom(false))
+                        }
+                    }
+                }
+                if let controller = FloatingPanes.controller(forTab: tab) {
+                    FloatingPanesMenu(tab: tab, controller: controller, targetPane: pane)
+                }
+                Divider()
+                Button("Close Pane", systemImage: "xmark", role: .destructive) {
+                    onPaneAction(tab, pane, .close)
+                }
+            }
+        }
+    }
 
     @ViewBuilder
     private func connectionInfoItem(for tab: TabModel) -> some View {
@@ -1628,7 +2085,7 @@ struct VerticalTabSidebar: View {
             } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: metrics.rowIconSize - 1, weight: .semibold))
-                    .foregroundColor(.secondary)
+                    .themedDetail()
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                     .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
                     .contentShape(Rectangle())
@@ -1644,19 +2101,20 @@ struct VerticalTabSidebar: View {
 
             Text(title)
                 .font(.system(size: metrics.subtitleSize + 2, weight: .semibold))
-                .foregroundColor(isActive ? .primary : .secondary)
+                .themedForeground(isActive ? .primary : .secondary)
                 .lineLimit(1)
 
             Spacer(minLength: 4)
 
             Text("\(count)")
                 .font(.system(size: metrics.hintSize, weight: .medium, design: .monospaced))
-                .foregroundColor(.secondary.opacity(0.75))
+                .themedDetail(tertiary: true)
                 .frame(width: metrics.trailingAccessoryWidth, alignment: .center)
         }
-        .padding(.leading, 10)
+        // A Rex session's header sits under its server's.
+        .padding(.leading, 10 + CGFloat(row.indentLevel) * 20)
         .padding(.trailing, 8)
-        .frame(height: max(34, metrics.rowHeight - 10))
+        .frame(height: metrics.sectionHeaderHeight(inset: 10))
         .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1671,9 +2129,12 @@ struct VerticalTabSidebar: View {
     private func groupIcon(for groupID: TabGroupID) -> String {
         switch groupID.kind {
         case .local: return "terminal"
+        case .browser: return "globe"
         case .remoteHost, .remoteDomain, .remoteNetwork: return "network"
         case .tmux: return "rectangle.stack"
         case .herdr: return MultiplexerType.herdr.iconName
+        case .herdrCore: return "server.rack"
+        case .rex: return "rectangle.split.2x1"
         case .other: return "square.stack.3d.up"
         }
     }
@@ -1690,16 +2151,81 @@ struct VerticalTabSidebar: View {
         }
     }
 
+    /// A server always has the same disclosure, title, transport, count,
+    /// dashboard and close controls, in both flat and grouped sidebars.
+    private func serverHeaderRow(
+        row: SidebarRow, controller: any ServerGateway, familyID: TabGroupID,
+        scope: String?, isHighlighted: Bool, collapsed: Bool, windowCount: Int,
+        newWindow: @escaping () -> Void
+    ) -> SidebarGatewayHeaderItem {
+        let tabs = windowCount == 1 ? String(localized: "1 tab") : String(localized: "\(windowCount) tabs")
+        let active = tabsModel.selectedTab?.serverGateway?.gatewayUUID == controller.gatewayUUID
+        return SidebarGatewayHeaderItem(
+            tab: row.tab,
+            tabsModel: tabsModel,
+            familyID: familyID,
+            isHiddenKind: false,
+            tmuxBadge: nil,
+            naming: GatewayNaming(machine: controller.serverName, isLocal: false),
+            collapsed: collapsed,
+            windowCount: windowCount,
+            shortcutHint: shortcutHint(for: row),
+            isHighlighted: isHighlighted,
+            indentLevel: row.indentLevel,
+            metrics: metrics,
+            accentTint: accentTint,
+            showsDashboard: true,
+            showsWindowButtons: !usesCompactLayout,
+            detailOverride: TabOrderRules.scopeTitle(components: [controller.kindLabel, scope, tabs], fallback: ""),
+            compactDetail: TabOrderRules.scopeTitle(components: [controller.kindLabel, tabs], fallback: ""),
+            isActiveOverride: active,
+            leadingSymbol: controller.gatewaySymbol,
+            dimsWhenHidden: false,
+            newWindowHelp: "New \(controller.productName) tab",
+            dashboardHelp: controller.dashboardTitle,
+            isDocked: isDocked,
+            staysOpenOnSelect: staysOpenOnSelect,
+            onToggleCollapse: { toggleGatewayCollapse(controller.gatewayUUID) },
+            onNewWindow: newWindow,
+            onShowDashboard: { activateRow(row) },
+            onClose: { onCloseTab(row.tab.id) },
+            onTap: {
+                highlightedRowID = row.id
+                activateRow(row)
+            }
+        )
+    }
+
+    /// A window tab of the Rex session a group shows, to act on the session.
+    private func rexGroupTab(_ groupID: TabGroupID) -> TabModel? {
+        guard groupID.kind == .rex else { return nil }
+        return tabsModel.tabs.first { tab in
+            guard tab.isRexWindow, let ownerID = tab.rexGatewayUUID, let sessionID = tab.rexSessionId else { return false }
+            return TabGroupID.rex(ownerID: ownerID, sessionID: sessionID) == groupID
+        }
+    }
+
+    /// A Rex session's group header acts on the session, not on a tab.
+    @ViewBuilder
+    private func rexGroupHeaderMenu(for groupID: TabGroupID) -> some View {
+        if let tab = rexGroupTab(groupID) {
+            RexSessionMenuItems(tab: tab)
+        }
+    }
+
     @ViewBuilder
     private func flatRowMenu(for tab: TabModel) -> some View {
         connectionAddressCopyItems(for: tab)
         connectionInfoItem(for: tab)
         HerdrTabMenuItems(tab: tab, dialogs: herdrDialogs)
+        ServerTabMenuItems(tab: tab)
+        LocalFloatingPanesMenuItems(tab: tab)
         transferAndThemeItems(for: tab)
         moveToWindowItems(for: tab)
         groupOverrideMenuItem(for: tab)
         Divider()
         HerdrGatewayDetachMenuItem(tab: tab, dialogs: herdrDialogs)
+        ServerTabEndMenuItems(tab: tab, dialogs: herdrCoreDialogs)
         MultiplexerDetachMenuItem(tab: tab) { tab in
             _ = MuxSessionDetach.detach(tab: tab, tmuxController: tmuxController)
         }
@@ -1808,30 +2334,30 @@ struct VerticalTabSidebar: View {
         HStack(spacing: 8) {
             Image(systemName: "chevron.right")
                 .font(.system(size: metrics.rowIconSize - 2, weight: .semibold))
-                .foregroundColor(.secondary)
+                .themedDetail()
                 .rotationEffect(.degrees(collapsed ? 0 : 90))
                 .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
 
             Image(systemName: "square.grid.2x2")
                 .font(.system(size: metrics.rowIconSize - 1))
-                .foregroundColor(.secondary)
+                .themedDetail()
 
             Text(title)
                 .font(.system(size: metrics.subtitleSize + 1, weight: .medium))
-                .foregroundColor(.secondary)
+                .themedDetail()
                 .lineLimit(1)
 
             if collapsed {
                 Text("(\(count))")
                     .font(.system(size: metrics.subtitleSize, weight: .regular))
-                    .foregroundColor(.secondary)
+                    .themedDetail()
             }
 
             Spacer()
         }
         .padding(.horizontal, 8)
         .padding(.leading, CGFloat(row.visualIndentLevel) * 20)
-        .frame(height: max(32, metrics.rowHeight - 12))
+        .frame(height: metrics.sectionHeaderHeight(inset: 12))
         .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1840,6 +2366,60 @@ struct VerticalTabSidebar: View {
         .onTapGesture {
             highlightedRowID = row.id
             activateRow(row)
+        }
+    }
+
+    /// A herdr-core terminal that is not open: status, name and address, and
+    /// a click opens it as a tab.
+    @ViewBuilder
+    private func herdrCoreTerminalRow(
+        row: SidebarRow, ownerID: UUID, address: String, isHighlighted: Bool
+    ) -> some View {
+        let controller = HerdrCoreController.controller(forGateway: ownerID)
+        if let controller, let terminal = controller.terminal(address) {
+            HStack(spacing: 8) {
+                HerdrCoreStatusIcon(terminal: terminal)
+                    .font(.system(size: metrics.rowIconSize - 1))
+                    .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(controller.title(of: terminal))
+                            .font(.system(size: metrics.subtitleSize + 1, weight: .medium))
+                            .lineLimit(1)
+                        Text(address)
+                            .font(.system(size: metrics.subtitleSize - 1, design: .monospaced))
+                            .themedDetail()
+                    }
+                    if let message = terminal.status?.msg, !message.isEmpty {
+                        Text(message)
+                            .font(.system(size: metrics.subtitleSize - 1))
+                            .themedDetail()
+                            .lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+            }
+            .opacity(0.75)
+            .padding(.horizontal, 8)
+            .padding(.leading, CGFloat(row.visualIndentLevel) * 20)
+            .frame(minHeight: metrics.sectionHeaderHeight(inset: 12))
+            .contentShape(Rectangle())
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(isHighlighted ? accentTint.opacity(0.22) : .clear)
+            )
+            .onTapGesture {
+                highlightedRowID = row.id
+                activateRow(row)
+            }
+            .contextMenuWithIcons {
+                HerdrCoreTerminalMenu(controller: controller, terminal: terminal, dialogs: herdrCoreDialogs) {
+                    activateRow(row)
+                }
+                .disabled(!controller.isActive)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityHint(Text("Opens the herdr-core terminal in a tab"))
         }
     }
 
@@ -1853,23 +2433,23 @@ struct VerticalTabSidebar: View {
         HStack(spacing: 8) {
             Image(systemName: "chevron.right")
                 .font(.system(size: metrics.rowIconSize - 2, weight: .semibold))
-                .foregroundColor(.secondary)
+                .themedDetail()
                 .rotationEffect(.degrees(expanded ? 90 : 0))
                 .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
 
             Image(systemName: "eye.slash")
                 .font(.system(size: metrics.rowIconSize - 1))
-                .foregroundColor(.secondary)
+                .themedDetail()
 
             Text("Hidden (\(count))")
                 .font(.system(size: metrics.subtitleSize + 1, weight: .medium))
-                .foregroundColor(.secondary)
+                .themedDetail()
 
             Spacer()
         }
         .padding(.horizontal, 8)
         .padding(.leading, CGFloat(indentLevel) * 20)
-        .frame(height: max(32, metrics.rowHeight - 12))
+        .frame(height: metrics.sectionHeaderHeight(inset: 12))
         .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1903,7 +2483,7 @@ struct VerticalTabSidebar: View {
                 } else {
                     Image(systemName: "chevron.right")
                         .font(.system(size: metrics.rowIconSize - 2, weight: .semibold))
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                         .rotationEffect(.degrees(collapsed ? 0 : 90))
                 }
             }
@@ -1911,7 +2491,7 @@ struct VerticalTabSidebar: View {
 
             Image(systemName: "folder")
                 .font(.system(size: metrics.rowIconSize - 1))
-                .foregroundColor(.secondary)
+                .themedDetail()
 
             Text(title)
                 .font(.system(size: metrics.subtitleSize + 1, weight: .semibold))
@@ -1923,11 +2503,11 @@ struct VerticalTabSidebar: View {
 
             Text("\(count)")
                 .font(.system(size: metrics.subtitleSize, design: .monospaced))
-                .foregroundColor(.secondary.opacity(0.7))
+                .themedDetail(tertiary: true)
                 .frame(width: metrics.trailingAccessoryWidth, alignment: .center)
         }
         .padding(.horizontal, 8)
-        .frame(height: max(32, metrics.rowHeight - 12))
+        .frame(height: metrics.sectionHeaderHeight(inset: 12))
         .contentShape(Rectangle())
         .background(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -1955,6 +2535,17 @@ struct VerticalTabSidebar: View {
             return
         }
 
+        if let drag = rexSessionDrag {
+            guard let target = rows.first(where: { $0.id == targetRowID })?.tab,
+                  target.isRexWindow, target.rexGatewayUUID == drag.owner,
+                  let session = target.rexSessionId,
+                  let moved = TabOrderRules.moving(drag.source, to: session, in: drag.preview) else { return }
+            withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
+                rexSessionDrag?.preview = moved
+            }
+            return
+        }
+
         if let draggingSectionID {
             handleSectionDragEntered(
                 draggingSectionID: draggingSectionID,
@@ -1977,10 +2568,26 @@ struct VerticalTabSidebar: View {
                     movingID: draggingID,
                     toTargetID: target.tab.id
                 )
-            case .groupHeader, .gatewayHeader, .agentPane, .hiddenHeader,
-                    .hiddenWindowRow, .projectHeader, .herdrWorkspaceHeader:
+            case .groupHeader, .gatewayHeader, .pane, .hiddenHeader,
+                    .hiddenWindowRow, .projectHeader, .herdrWorkspaceHeader, .herdrCoreTerminal:
                 break
             }
+            return
+        }
+
+        // A Rex tab moves only among its session's tabs: the server keeps
+        // each session's order, and the drop tells it the new place.
+        if source.tab.isRexWindow {
+            let siblingIDs = rows.filter { $0.dragClass == .local && Self.isRexSessionSibling(source.tab, $0.tab) }
+                .map(\.tab.id)
+            guard target.dragClass == .local, Self.isRexSessionSibling(source.tab, target.tab),
+                  let moved = TabOrderRules.moving(draggingID, to: target.tab.id, in: siblingIDs) else { return }
+            onReorderClass(moved, draggingID)
+            return
+        }
+
+        // Rex groups are the server's: another tab cannot join one.
+        if tabsModel.isGroupedModeEnabled, tabsModel.effectiveGroupID(for: target.tab)?.kind == .rex {
             return
         }
 
@@ -2045,44 +2652,54 @@ struct VerticalTabSidebar: View {
                 switch target.kind {
                 case .flat, .gatewayHeader, .windowRow:
                     moveDraggedTab(draggingID, near: target.tab.id)
-                case .groupHeader, .agentPane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
-                        .herdrWorkspaceHeader:
+                case .groupHeader, .pane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
+                        .herdrWorkspaceHeader, .herdrCoreTerminal:
                     return
                 }
                 return
             }
 
-            // Only top-level rows: nested rows' raw indices don't match their position.
-            switch target.kind {
-            case .flat, .gatewayHeader:
-                break
-            case .groupHeader, .windowRow, .agentPane, .hiddenHeader, .hiddenWindowRow, .projectHeader,
-                    .herdrWorkspaceHeader:
-                return
+            guard target.isFlatReorderTarget else { return }
+            if let gateway = rexController(owning: target.tab)?.gatewayTabID {
+                moveFlatFamily(draggingID, to: gateway)
+            } else {
+                moveDraggedTab(draggingID, near: target.tab.id)
             }
-            moveDraggedTab(draggingID, near: target.tab.id)
         }
     }
 
+    private func moveFlatFamily(_ source: UUID, to destination: UUID) {
+        guard let moved = TabOrderRules.movingFamily(source, to: destination, in: tabsModel.tabs, family: {
+            $0.rexGatewayUUID.flatMap { RexController.controller(forGateway: $0)?.gatewayTabID } ?? $0.id
+        }) else { return }
+        onReorderClass(moved.map(\.id), source)
+    }
+
     private func handleSectionDragEntered(
-        draggingSectionID: String,
+        draggingSectionID: TabGroupID,
         targetRowID: String,
         rows: [SidebarRow]
     ) {
-        guard tabsModel.isGroupedModeEnabled,
-              canReorderSections,
-              let target = rows.first(where: { $0.id == targetRowID }),
-              let targetSectionID = containingSectionID(for: target)?.rawValue,
-              targetSectionID != draggingSectionID else { return }
+        guard let target = rows.first(where: { $0.id == targetRowID }) else { return }
+        if !tabsModel.isGroupedModeEnabled {
+            guard target.isFlatReorderTarget, !(attentionSortActive && attentionBadgesEnabled),
+                  let source = rows.first(where: { $0.sectionID == draggingSectionID }),
+                  case .gatewayHeader(_, _, let owner) = source.kind,
+                  let controller = RexController.controller(forGateway: owner),
+                  let gateway = controller.gatewayTabID else { return }
+            let destination = rexController(owning: target.tab)?.gatewayTabID ?? target.tab.id
+            moveFlatFamily(gateway, to: destination)
+            return
+        }
 
-        let knownGroups = tabsModel.orderedGroups.map { $0.id.rawValue }
-        guard let from = knownGroups.firstIndex(of: draggingSectionID),
-              let to = knownGroups.firstIndex(of: targetSectionID),
-              from != to else { return }
-
-        var nextOrder = knownGroups
-        let moved = nextOrder.remove(at: from)
-        nextOrder.insert(moved, at: to)
+        guard canReorderSections,
+              let destination = containingSectionID(for: target),
+              let moved = TabOrderRules.movingFamily(
+                sectionFamily(draggingSectionID), to: sectionFamily(destination),
+                in: tabsModel.orderedGroups.map(\.id), family: sectionFamily
+              )
+        else { return }
+        let nextOrder = moved.map(\.rawValue)
 
         withAnimation(.snappy(duration: 0.22, extraBounce: 0.0)) {
             tabsModel.sidebarGroupOrder = nextOrder
@@ -2091,10 +2708,7 @@ struct VerticalTabSidebar: View {
     }
 
     private func containingSectionID(for row: SidebarRow) -> TabGroupID? {
-        if let sectionID = row.sectionID {
-            return sectionID
-        }
-        return tabsModel.effectiveGroupID(for: row.tab)
+        row.sectionID ?? tabsModel.effectiveGroupID(for: row.tab)
     }
 
     private func firstMoveTarget(inGroup groupID: TabGroupID, excluding draggingID: UUID) -> UUID? {
@@ -2124,6 +2738,12 @@ struct VerticalTabSidebar: View {
             && target.herdrWorkspaceId == source.herdrWorkspaceId
     }
 
+    private static func isRexSessionSibling(_ source: TabModel, _ target: TabModel) -> Bool {
+        target.isRexWindow
+            && target.rexGatewayUUID == source.rexGatewayUUID
+            && target.rexSessionId == source.rexSessionId
+    }
+
     private func moveDraggedTab(_ draggingID: UUID, near targetID: UUID) {
         guard let from = tabsModel.index(of: draggingID),
               let to = tabsModel.index(of: targetID),
@@ -2143,6 +2763,14 @@ struct VerticalTabSidebar: View {
             return true
         }
         if draggingSectionID != nil {
+            if let drag = rexSessionDrag,
+               let controller = RexController.controller(forGateway: drag.owner),
+               rexSessionsWithTabs(controller) == drag.original,
+               let index = drag.preview.firstIndex(of: drag.source),
+               let move = controller.sessionList.move(drag.source, to: drag.original[index]) {
+                controller.moveSession(move, preview: drag.preview)
+            }
+            rexSessionDrag = nil
             draggingSectionID = nil
             draggingRowID = nil
             dragAssignedGroup = false
@@ -2160,36 +2788,12 @@ struct VerticalTabSidebar: View {
         return true
     }
 
-    private func shortcutHint(for flatIndex: Int) -> String? {
-        guard showTabShortcutIndicators, flatIndex >= 0, flatIndex < 9 else { return nil }
-        return "\u{2318}\(flatIndex + 1)"
-    }
-
-    /// In grouped mode ⌘1–9 only address the active group, so others get no hint.
+    /// The same navigation snapshot drives the top bar, shortcuts and sidebar.
+    /// Hidden tabs and tabs outside the active group have no navigation index.
     private func shortcutHint(for row: SidebarRow) -> String? {
-        guard !row.isHiddenKind else { return nil }
-        if projectGroupingActive {
-            guard let index = tabsModel.navigationIndex(of: row.tab.id) else { return nil }
-            return shortcutHint(for: index)
-        }
-        if tabsModel.isGroupedModeEnabled,
-           let activeGroup = tabsModel.activeGroupID,
-           let groupID = tabsModel.effectiveGroupID(for: row.tab),
-           groupID != activeGroup {
-            return nil
-        }
-        return shortcutHint(for: sidebarShortcutIndex(for: row.tab) ?? row.flatIndex)
-    }
-
-    private func sidebarShortcutIndex(for tab: TabModel) -> Int? {
-        if projectGroupingActive {
-            return tabsModel.navigationIndex(of: tab.id)
-        }
-        // A tab's own group always holds it, so a grouped tab never falls back.
-        guard tabsModel.isGroupedModeEnabled, tabsModel.effectiveGroupID(for: tab) != nil else {
-            return tabsModel.visibleIndex(of: tab.id)
-        }
-        return tabsModel.groupPosition(of: tab.id)
+        guard showTabShortcutIndicators, !row.isHiddenKind,
+              let index = tabsModel.navigationIndex(of: row.tab.id) else { return nil }
+        return TabOrderRules.shortcutIndicator(at: index)
     }
 
     // MARK: Gateway Header Row
@@ -2197,34 +2801,61 @@ struct VerticalTabSidebar: View {
     /// Concrete type so the live row can apply `.equatable()`.
     private func gatewayHeaderRow(
         row: SidebarRow,
-        isSelected: Bool,
         isHighlighted: Bool,
         collapsed: Bool,
         windowCount: Int,
         ownerID: UUID,
         gatewayOwnerIDs: [UUID]
     ) -> SidebarGatewayHeaderItem {
-        let controller = tmuxController(row.tab)
+        if let controller = RexController.controller(forGateway: ownerID) {
+            let attached = rexSessionsWithTabs(controller)
+            let session: String? = attached.count == 1
+                ? controller.sessions.first { $0.sessionId == attached[0] }?.label
+                : (attached.isEmpty ? nil : String(localized: "\(attached.count) sessions"))
+            return serverHeaderRow(
+                row: row, controller: controller,
+                familyID: .rex(ownerID: ownerID, sessionID: row.tab.rexGatewayGroupSessionID ?? ""),
+                scope: session, isHighlighted: isHighlighted, collapsed: collapsed, windowCount: windowCount
+            ) {
+                if let selected = tabsModel.selectedTab, selected.isRexWindow, selected.rexGatewayUUID == ownerID {
+                    controller.requestNewWindow(near: selected)
+                } else if let sessionID = rexSessionsWithTabs(controller).first ?? controller.attachedSessionIDs.first {
+                    controller.requestNewWindow(inSession: sessionID)
+                } else {
+                    controller.createSession(label: nil)
+                }
+            }
+        }
+        if let controller = HerdrCoreController.controller(forGateway: ownerID) {
+            let spaces = controller.outline.spaces
+            let scope = spaces.count > 1 ? String(localized: "\(spaces.count) spaces") : spaces.first?.displayTitle
+            return serverHeaderRow(
+                row: row, controller: controller, familyID: .herdrCore(ownerID: ownerID),
+                scope: scope, isHighlighted: isHighlighted, collapsed: collapsed, windowCount: windowCount
+            ) {
+                let selected = tabsModel.selectedTab
+                let address = selected?.owningGatewayTerminalUUID == ownerID ? selected?.herdrCoreAddress : nil
+                controller.newTerminal(target: controller.launchTarget(near: address))
+            }
+        }
         let isHerdr = row.tab.isHerdrGateway
         let familyID: TabGroupID = isHerdr ? .herdr(ownerID: ownerID) : .tmux(ownerID: ownerID)
-        let isActive = tabsModel.effectiveGroupID(for: tabsModel.selectedTab) == familyID
-        let host: String? = isHerdr
-            ? tabsModel.groupHostLabel(for: row.tab)
-            // Not observable, so safe to resolve here and compare in `==`.
-            : controller?.connectionKey ?? controller?.gatewaySourceDisplayName
         return SidebarGatewayHeaderItem(
             tab: row.tab,
+            tabsModel: tabsModel,
+            familyID: familyID,
+            isHiddenKind: row.isHiddenKind,
             tmuxBadge: TmuxTabBadgeResolver.badge(for: row.tab, gatewayOwnerIDs: gatewayOwnerIDs),
-            host: host,
+            naming: tabsModel.gatewayNaming(for: row.tab),
             collapsed: collapsed,
             windowCount: windowCount,
-            isSelected: isSelected,
-            isActive: isActive,
+            shortcutHint: shortcutHint(for: row),
             isHighlighted: isHighlighted,
             indentLevel: row.indentLevel,
             metrics: metrics,
             accentTint: accentTint,
             showsDashboard: !isHerdr,
+            showsWindowButtons: !usesCompactLayout,
             isDocked: isDocked,
             staysOpenOnSelect: staysOpenOnSelect,
             onToggleCollapse: { toggleGatewayCollapse(ownerID) },
@@ -2252,7 +2883,7 @@ struct VerticalTabSidebar: View {
                     requestSearchFocus()
                 }
             },
-            onHoverChange: onTabHover.map { hover in { hover(row.tab.id, $0) } },
+            onHoverChange: onTabHover.map { hover in { hover(row.tab.id, .sidebar, $0) } },
             previewAnchors: previewAnchors
         )
     }
@@ -2288,6 +2919,14 @@ struct VerticalTabSidebar: View {
         guard searchText.isEmpty else { return rows }
         let sections = tabsModel.projectSections
         guard sections.contains(where: { !$0.id.isOther }) else { return rows }
+        // Sections hold visible tabs only, and a hidden Rex server has no
+        // other row in this mode.
+        func serverRow(_ tab: TabModel, indent: Int) -> SidebarRow {
+            SidebarRow(tab: tab, kind: .flat, flatIndex: tabsModel.index(of: tab.id) ?? 0, indentLevel: indent)
+        }
+        var hiddenServers = tabsModel.tabs.filter {
+            $0.isHiddenTmuxWindow && !$0.isRexWindow && RexController.controller(forTab: $0) != nil
+        }
         var result: [SidebarRow] = []
         for project in sections {
             var sectionRows: [SidebarRow] = []
@@ -2300,7 +2939,7 @@ struct VerticalTabSidebar: View {
                 let kind: RowKind = tab.isTmuxWindow ? .windowRow : .flat
                 // Window rows already add a level, so both kinds end up level.
                 let parent = SidebarRow(tab: tab, kind: kind, flatIndex: flatIndex,
-                                        indentLevel: tab.isTmuxWindow ? 0 : 1)
+                                        indentLevel: tab.isTmuxWindow ? 0 : 1, inProject: true)
                 if seenRows.insert(parent.id).inserted {
                     sectionRows.append(parent)
                 }
@@ -2312,7 +2951,7 @@ struct VerticalTabSidebar: View {
                     tabsModel.projectGroupID(forPane: paneID, in: tab) == project.id {
                     let paneRow = SidebarRow(
                         tab: tab,
-                        kind: .agentPane(paneID: paneID),
+                        kind: .pane(paneID: paneID),
                         flatIndex: flatIndex,
                         indentLevel: 2
                     )
@@ -2321,6 +2960,10 @@ struct VerticalTabSidebar: View {
                     }
                 }
             }
+
+            let servers = hiddenServers.filter { tabsModel.primaryProjectGroupID(for: $0) == project.id }
+            hiddenServers.removeAll { server in servers.contains { $0 === server } }
+            sectionRows += servers.map { serverRow($0, indent: 1) }
 
             guard let carrier = sectionRows.first else { continue }
             let key = project.id.rawValue
@@ -2338,7 +2981,7 @@ struct VerticalTabSidebar: View {
                     flatIndex: carrier.flatIndex))
             if !collapsed { result.append(contentsOf: sectionRows) }
         }
-        return result
+        return result + hiddenServers.map { serverRow($0, indent: 0) }
     }
 
     private static func sectionRollup(_ rows: [SidebarRow]) -> AgentAttentionStatus? {
@@ -2382,7 +3025,7 @@ struct VerticalTabSidebar: View {
 
                 var children: [SidebarRow] = []
                 while index < rows.count,
-                      case .agentPane = rows[index].kind,
+                      case .pane = rows[index].kind,
                       rows[index].tab.id == parent.tab.id {
                     children.append(rows[index])
                     index += 1
@@ -2433,7 +3076,7 @@ struct VerticalTabSidebar: View {
 
     private static func attentionStatus(for row: SidebarRow) -> AgentAttentionStatus? {
         switch row.kind {
-        case .agentPane(let paneID):
+        case .pane(let paneID):
             return row.tab.splitTree.first(where: { $0.uuid == paneID })?.presentation.attentionStatus
         case .flat, .windowRow:
             if row.tab.splitTree.count == 1 {
@@ -2448,7 +3091,7 @@ struct VerticalTabSidebar: View {
     private static func attentionSortKey(for row: SidebarRow) -> (Int, UInt64) {
         let status = attentionStatus(for: row)
         let sequence: UInt64
-        if case .agentPane(let paneID) = row.kind {
+        if case .pane(let paneID) = row.kind {
             sequence = row.tab.splitTree
                 .first(where: { $0.uuid == paneID })?
                 .presentation.agentRow?.stateChangeSeq ?? 0
@@ -2460,48 +3103,136 @@ struct VerticalTabSidebar: View {
 
     /// Filtering and row generation must share this source.
     private func paneIDsForRows(in tab: TabModel) -> [UUID] {
-        guard projectGroupingActive else { return tab.agentPaneIDs }
-        return tab.splitTree.map(\.uuid)
+        tab.splitTree.map(\.uuid)
     }
 
     private func addingPaneChildren(
         to rows: [SidebarRow],
         omitNonmatchingParents: Bool = false
     ) -> [SidebarRow] {
-        guard attentionBadgesEnabled || projectGroupingActive else { return rows }
-
         var result: [SidebarRow] = []
         result.reserveCapacity(rows.count + tabsModel.tabs.reduce(0) { $0 + $1.splitTree.count })
 
         for row in rows {
+            let gatewayPane: UUID?
             switch row.kind {
             case .flat, .windowRow:
-                guard row.tab.splitTree.count > 1 else {
-                    result.append(row)
-                    continue
-                }
-                let parentMatches = searchFilterMatchesTabTitle(row.tab)
-                let paneIDs = paneIDsForRows(in: row.tab).filter { paneID in
-                    normalizedSearchFilter.isEmpty
-                        || parentMatches
-                        || searchFilterMatchesPane(row.tab, paneID: paneID)
-                }
-                if !omitNonmatchingParents || parentMatches || paneIDs.isEmpty {
-                    result.append(row)
-                }
-                for paneID in paneIDs {
-                    result.append(SidebarRow(
-                        tab: row.tab,
-                        kind: .agentPane(paneID: paneID),
-                        flatIndex: row.flatIndex,
-                        indentLevel: row.visualIndentLevel + 1
-                    ))
-                }
+                gatewayPane = nil
+            case .gatewayHeader(false, _, let owner) where row.tab.serverGateway != nil:
+                // The header already represents the gateway pane. Keep its
+                // siblings as ordinary pane rows with their own menus.
+                gatewayPane = owner
             default:
                 result.append(row)
+                continue
+            }
+            guard row.tab.splitTree.count > 1 else {
+                result.append(row)
+                continue
+            }
+            let parentMatches = searchFilterMatchesTabTitle(row.tab)
+            let paneIDs = paneIDsForRows(in: row.tab).filter { paneID in
+                paneID != gatewayPane && (normalizedSearchFilter.isEmpty
+                    || parentMatches
+                    || searchFilterMatchesPane(row.tab, paneID: paneID))
+            }
+            if !omitNonmatchingParents || parentMatches || paneIDs.isEmpty {
+                result.append(row)
+            }
+            for paneID in paneIDs {
+                result.append(SidebarRow(
+                    tab: row.tab,
+                    kind: .pane(paneID: paneID),
+                    flatIndex: row.flatIndex,
+                    indentLevel: row.visualIndentLevel + 1
+                ))
             }
         }
         return result
+    }
+
+    /// The Rex connection `tab` belongs to: one of its window tabs, its
+    /// status tab, or the shell whose connection carries it.
+    private func rexController(owning tab: TabModel) -> RexController? {
+        if let controller = RexController.controller(forTab: tab) { return controller }
+        for pane in tab.splitTree {
+            if let controller = RexController.controller(forGateway: pane.uuid) { return controller }
+        }
+        return nil
+    }
+
+    /// Attached sessions that have a tab here. One with no windows shows no
+    /// rows, so it must not make the others nest under session headers.
+    private func rexSessionsWithTabs(_ controller: RexController) -> [String] {
+        let ownerID = controller.gatewayUUID
+        let withTabs = Set(tabsModel.tabs.lazy
+            .filter { $0.isRexWindow && $0.rexGatewayUUID == ownerID }
+            .compactMap(\.rexSessionId))
+        return controller.attachedSessionIDs.filter(withTabs.contains)
+    }
+
+    /// A Rex server's header, then its tabs. A server with one session open
+    /// lists that session's tabs directly, as a tmux gateway does; with
+    /// several, each session gets a header of its own, as herdr's
+    /// workspaces do.
+    private func buildRexFamilyRows(
+        _ controller: RexController,
+        isFiltering: Bool,
+        matches: (TabModel) -> Bool
+    ) -> [SidebarRow] {
+        let ownerID = controller.gatewayUUID
+        guard let gatewayTabID = controller.gatewayTabID, let gateway = tabsModel.tab(withID: gatewayTabID),
+              let gatewayIndex = tabsModel.index(of: gateway.id) else { return [] }
+        let windows = tabsModel.tabs.filter { $0.isRexWindow && $0.rexGatewayUUID == ownerID }
+        let matching = windows.filter(matches)
+        let headerMatches = matches(gateway)
+        if isFiltering && !headerMatches && matching.isEmpty { return [] }
+
+        let collapsed = !isFiltering && collapsedGateways.contains(ownerID)
+        var rows = [SidebarRow(
+            tab: gateway,
+            kind: .gatewayHeader(collapsed: collapsed, windowCount: windows.count, ownerID: ownerID),
+            flatIndex: gatewayIndex
+        )]
+        guard !collapsed else { return rows }
+
+        let shown = isFiltering ? (headerMatches ? windows : matching) : windows
+        var sessionIDs = rexSessionsWithTabs(controller)
+        if let pending = controller.pendingSessionOrder?.sessions, Set(pending) == Set(sessionIDs) {
+            sessionIDs = pending
+        }
+        if let drag = rexSessionDrag, drag.owner == ownerID, drag.original == sessionIDs {
+            sessionIDs = drag.preview
+        }
+        let showsSessions = sessionIDs.count > 1
+        for sessionID in sessionIDs {
+            let members = shown.filter { $0.rexSessionId == sessionID }
+            guard let first = members.first else { continue }
+            var indent = 1
+            if showsSessions {
+                let groupID = TabGroupID.rex(ownerID: ownerID, sessionID: sessionID)
+                let sessionCollapsed = !isFiltering && collapsedGroups.contains(groupID.rawValue)
+                rows.append(SidebarRow(
+                    tab: first,
+                    kind: .groupHeader(
+                        groupID: groupID,
+                        title: first.rexSessionLabel ?? groupID.title,
+                        count: members.count,
+                        isActive: tabsModel.selectedGroupID == groupID,
+                        collapsed: sessionCollapsed
+                    ),
+                    flatIndex: tabsModel.index(of: first.id) ?? gatewayIndex,
+                    indentLevel: 1
+                ))
+                if sessionCollapsed { continue }
+                indent = 2
+            }
+            for member in members {
+                guard let index = tabsModel.index(of: member.id) else { continue }
+                rows.append(SidebarRow(tab: member, kind: .flat, flatIndex: index, indentLevel: indent))
+            }
+        }
+        return rows
     }
 
     private func buildGroupedRows() -> [SidebarRow] {
@@ -2510,9 +3241,27 @@ struct VerticalTabSidebar: View {
         let groups = tabsModel.orderedGroups
         let isFiltering = !searchText.trimmingCharacters(in: .whitespaces).isEmpty
         var rows: [SidebarRow] = []
+        var emittedRexServers = Set<UUID>()
 
         for group in groups {
             let groupTabs = group.tabIDs.compactMap { byID[$0] }
+            // A Rex server's sessions are listed together under its header:
+            // where its gateway's tab is when that shows in a group, else
+            // where its first session's group stands.
+            if group.id.kind == .rex,
+               let controller = groupTabs.lazy.compactMap({ RexController.controller(forTab: $0) }).first {
+                if emittedRexServers.insert(controller.gatewayUUID).inserted {
+                    rows.append(contentsOf: buildRexFamilyRows(
+                        controller, isFiltering: isFiltering,
+                        matches: { !isFiltering || searchFilterMatches($0) }))
+                }
+                continue
+            }
+            if group.id.kind == .herdrCore, groupTabs.contains(where: \.isHerdrCoreGateway) {
+                // Its server header already represents the group.
+                rows.append(contentsOf: buildRows(from: groupTabs, emittedRexServers: &emittedRexServers))
+                continue
+            }
             if group.id.kind == .tmux,
                let ownerID = UUID(uuidString: group.id.value) {
                 rows.append(contentsOf: buildTmuxGatewayGroupRows(from: groupTabs, ownerID: ownerID))
@@ -2523,7 +3272,7 @@ struct VerticalTabSidebar: View {
                 continue
             }
 
-            let groupRows = buildRows(from: groupTabs).map { $0.indented() }
+            let groupRows = buildRows(from: groupTabs, emittedRexServers: &emittedRexServers).map { $0.indented() }
             let collapsed = !isFiltering && collapsedGroups.contains(group.id.rawValue)
             guard !groupRows.isEmpty,
                   let headerTab = groupTabs.first,
@@ -2755,7 +3504,89 @@ struct VerticalTabSidebar: View {
         return rows
     }
 
+    /// The gateway, then every live herdr-core terminal under its Herdr space:
+    /// open ones as their tab, the rest as rows that open them. Reading the
+    /// controller's rows here keeps the sidebar observing them.
+    private func buildHerdrCoreGatewayRows(
+        gateway: TabModel, ownerID: UUID, flatIndex: Int, tabs: [TabModel]
+    ) -> [SidebarRow] {
+        let filter = normalizedSearchFilter
+        let controller = HerdrCoreController.controller(forGateway: ownerID)
+        let gatewayMatches = filter.isEmpty || searchFilterMatches(gateway)
+            || controller?.serverName.lowercased().contains(filter) == true
+            || controller?.kindLabel.lowercased().contains(filter) == true
+        let collapsed = filter.isEmpty && collapsedGateways.contains(ownerID)
+        let header = SidebarRow(tab: gateway, kind: .gatewayHeader(
+            collapsed: collapsed, windowCount: controller?.openAddresses.count ?? 0, ownerID: ownerID
+        ), flatIndex: flatIndex)
+        if collapsed { return [header] }
+        var children: [SidebarRow] = []
+        var listed = Set<UUID>()
+        if let controller {
+            let openTabs = Dictionary(
+                firstWins: tabs.filter { $0.isHerdrCoreWindow && $0.owningGatewayTerminalUUID == ownerID }
+                    .compactMap { tab in tab.herdrCoreAddress.map { ($0, tab) } })
+            let terminals = Dictionary(firstWins: controller.rows.map { ($0.id, $0.terminal) })
+            let outline = controller.outline
+
+            func terminalRows(_ entries: [HerdrCoreOutline.Entry], indent: Int, showsAll: Bool) -> [SidebarRow] {
+                entries.compactMap { entry in
+                    // Live only: Open and Keep have no meaning for a finished program.
+                    guard let terminal = terminals[entry.address], terminal.isLive else { return nil }
+                    let depth = indent + min(entry.depth, 4)
+                    if let tab = openTabs[entry.address], let index = tabsModel.index(of: tab.id) {
+                        listed.insert(tab.id)
+                        guard showsAll || searchFilterMatches(tab) || entry.address.lowercased().contains(filter) else { return nil }
+                        return SidebarRow(tab: tab, kind: .flat, flatIndex: index, indentLevel: depth)
+                    }
+                    let title = controller.title(of: terminal).lowercased()
+                    guard showsAll || title.contains(filter) || entry.address.lowercased().contains(filter) else { return nil }
+                    return SidebarRow(
+                        tab: gateway, kind: .herdrCoreTerminal(ownerID: ownerID, address: entry.address),
+                        flatIndex: flatIndex, indentLevel: depth)
+                }
+            }
+
+            for space in outline.spaces {
+                let rows = terminalRows(
+                    space.tabs.flatMap(\.entries),
+                    indent: outline.showsSpaceHeaders ? 2 : 1,
+                    showsAll: gatewayMatches || space.displayTitle.lowercased().contains(filter))
+                if outline.showsSpaceHeaders {
+                    if rows.isEmpty { continue }
+                    let collapsed = filter.isEmpty && collapsedGroups.contains(
+                        Self.herdrWorkspaceCollapseKey(ownerID: ownerID, workspaceId: space.id))
+                    children.append(SidebarRow(
+                        tab: gateway,
+                        kind: .herdrWorkspaceHeader(
+                            ownerID: ownerID, workspaceId: space.id, title: space.displayTitle,
+                            count: space.tabs.count, collapsed: collapsed),
+                        flatIndex: flatIndex, indentLevel: 1))
+                    if collapsed { continue }
+                }
+                children += rows
+            }
+            children += terminalRows(outline.loose, indent: 1, showsAll: gatewayMatches)
+        }
+        // Open tabs the list no longer shows (finished, or not yet listed).
+        for tab in tabs where tab.isHerdrCoreWindow && tab.owningGatewayTerminalUUID == ownerID
+            && !listed.contains(tab.id) {
+            guard gatewayMatches || searchFilterMatches(tab),
+                  let index = tabsModel.index(of: tab.id) else { continue }
+            children.append(SidebarRow(tab: tab, kind: .flat, flatIndex: index, indentLevel: 1))
+        }
+        guard gatewayMatches || !children.isEmpty else { return [] }
+        return [header] + children
+    }
+
     private func buildRows(from tabs: [TabModel]) -> [SidebarRow] {
+        var emittedRexServers = Set<UUID>()
+        return buildRows(from: tabs, emittedRexServers: &emittedRexServers)
+    }
+
+    /// `emittedRexServers`: Rex servers whose family is already listed, so
+    /// each is listed once however many of its tabs are met.
+    private func buildRows(from tabs: [TabModel], emittedRexServers: inout Set<UUID>) -> [SidebarRow] {
         let filter = normalizedSearchFilter
         let isFiltering = !filter.isEmpty
 
@@ -2787,6 +3618,14 @@ struct VerticalTabSidebar: View {
 
         var rows: [SidebarRow] = []
         for tab in tabs {
+            // A Rex connection's tabs are listed under its server's header,
+            // where the first of them (or its gateway) stands.
+            if let controller = rexController(owning: tab) {
+                if emittedRexServers.insert(controller.gatewayUUID).inserted {
+                    rows.append(contentsOf: buildRexFamilyRows(controller, isFiltering: isFiltering, matches: matches))
+                }
+                continue
+            }
             if tab.isTmuxWindow,
                let owner = tab.owningGatewayTerminalUUID,
                gatewayByOwner[owner] != nil {
@@ -2798,12 +3637,23 @@ struct VerticalTabSidebar: View {
                herdrGatewayByOwner[owner] != nil {
                 continue
             }
+            // Emitted in its gateway's terminal list below.
+            if tab.isHerdrCoreWindow,
+               let owner = tab.owningGatewayTerminalUUID,
+               tabs.contains(where: { $0.isHerdrCoreGateway && TabsModel.herdrCoreOwnerID(for: $0) == owner }) {
+                continue
+            }
 
             guard let flatIndex = tabsModel.index(of: tab.id) else { continue }
 
             if tab.isHerdrGateway, let ownerID = TmuxTabBadgeResolver.herdrOwnerID(for: tab) {
                 let family = [tab] + tabs.filter { $0.isHerdrWindow && $0.owningGatewayTerminalUUID == ownerID }
                 rows.append(contentsOf: buildHerdrGatewayGroupRows(from: family, ownerID: ownerID))
+                continue
+            }
+
+            if tab.isHerdrCoreGateway, let ownerID = TabsModel.herdrCoreOwnerID(for: tab) {
+                rows.append(contentsOf: buildHerdrCoreGatewayRows(gateway: tab, ownerID: ownerID, flatIndex: flatIndex, tabs: tabs))
                 continue
             }
 
@@ -2938,46 +3788,24 @@ private struct SidebarContainerDropDelegate: DropDelegate {
     }
 }
 
-// MARK: - Sidebar Context Menu Isolation
-
-/// Equatable owner for `.contextMenu`, so neither live label updates nor parent
-/// renders rebuild the menu. `content` still observes in its own scope.
-private struct SidebarContextMenuRow<Identity: Equatable, RowContent: View, MenuContent: View>: View, Equatable {
-    let identity: Identity
-    let content: RowContent
-    let menu: () -> MenuContent
-
-    init(
-        identity: Identity,
-        @ViewBuilder content: () -> RowContent,
-        @ViewBuilder menu: @escaping () -> MenuContent
-    ) {
-        self.identity = identity
-        self.content = content()
-        self.menu = menu
-    }
-
-    static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.identity == rhs.identity
-    }
-
-    var body: some View {
-        content.contextMenu {
-            SidebarContextMenuContents(build: menu)
-        }
-    }
-}
-
-/// Non-equatable and lazily built, so each presentation reads current state.
-private struct SidebarContextMenuContents<Content: View>: View {
-    @ViewBuilder let build: () -> Content
-
-    var body: some View {
-        build()
-    }
-}
-
 // MARK: - Sidebar Tab Row
+
+/// Observes `tabsModel.selectedTabID` in its own child scope so tab switches
+/// scroll the sidebar without invalidating `VerticalTabSidebar.body` or
+/// rebuilding `buildRows()`.
+private struct SidebarSelectionRevealObserver: View {
+    let tabsModel: TabsModel
+    let onSelectionChange: (UUID?) -> Void
+
+    var body: some View {
+        Color.clear
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .onChange(of: tabsModel.selectedTabID) { _, id in
+                onSelectionChange(id)
+            }
+    }
+}
 
 /// Per-tab observed reads happen here, scoping invalidation to this row.
 /// `.contextMenu` stays outside, or spinner updates would rebuild the menu.
@@ -2987,7 +3815,8 @@ private struct SidebarTabRowItem: View, Equatable {
     /// walk every split tree.
     let tmuxBadge: TmuxTabBadge?
     let attentionBadgesEnabled: Bool
-    let isSelected: Bool
+    let programIconsEnabled: Bool
+    let isHiddenKind: Bool
     let isHighlighted: Bool
     let indentLevel: Int
     let shortcutHint: String?
@@ -2997,14 +3826,14 @@ private struct SidebarTabRowItem: View, Equatable {
     var onHoverChange: ((Bool) -> Void)? = nil
     var previewAnchors: TabHoverPreviewAnchorRegistry? = nil
 
-    // Parent inputs only; observed reads in `body` still update live. Unlike
-    // TabBarItem, no index (onClose captures tab.id) and no badge color (the
-    // theme is observed in `body`).
+    // Parent inputs only; observed reads in `body` (including `tab.isSelectedInWindow`)
+    // still update live for just the outgoing and incoming rows.
     static func == (lhs: SidebarTabRowItem, rhs: SidebarTabRowItem) -> Bool {
         lhs.tab === rhs.tab
             && lhs.tmuxBadge == rhs.tmuxBadge
             && lhs.attentionBadgesEnabled == rhs.attentionBadgesEnabled
-            && lhs.isSelected == rhs.isSelected
+            && lhs.programIconsEnabled == rhs.programIconsEnabled
+            && lhs.isHiddenKind == rhs.isHiddenKind
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.indentLevel == rhs.indentLevel
             && lhs.shortcutHint == rhs.shortcutHint
@@ -3015,18 +3844,30 @@ private struct SidebarTabRowItem: View, Equatable {
     }
 
     var body: some View {
-        // Split tabs become a rollup row with pane cards below.
-        let solePane = tab.splitTree.count == 1 ? tab.splitTree.first : nil
+        // Split tabs become a slim header with pane cards below.
+        let paneCount = tab.splitTree.count
+        // Hidden window rows get no pane cards, so they keep the full row.
+        let isSplit = paneCount > 1 && !isHiddenKind
+        let isSelected = !isHiddenKind && tab.isSelectedInWindow && paneCount <= 1
+        let solePane = paneCount == 1 ? tab.splitTree.first : nil
         let agentRow: AgentRowState? = attentionBadgesEnabled ? solePane?.presentation.agentRow : nil
+        let focusedPresentation = isSplit ? nil : (tab.focusedPane ?? tab.splitTree.first)?.presentation
+        let headerName = isSplit ? Self.splitHeaderName(for: tab) : nil
         SidebarTabRow(
-            title: tab.title,
+            title: isSplit ? headerName ?? String(localized: "\(paneCount) panes") : tab.title,
+            terminalAddress: tab.herdrCoreAddress,
             roamProtocol: tab.activeRoamProtocol,
             tmuxBadge: tmuxBadge,
             tmuxBadgePalette: .currentTheme,
             agentRow: agentRow,
-            attentionBadge: attentionBadgesEnabled ? tab.attentionBadge : nil,
+            // Same pane the top tab's logo follows.
+            programMark: focusedPresentation?.paneMark
+                ?? (programIconsEnabled ? focusedPresentation?.foregroundProgram?.mark : nil),
+            // Split headers leave status to their pane cards.
+            attentionBadge: attentionBadgesEnabled && !isSplit ? tab.attentionBadge : nil,
             // The agent's own pane's project, not the focused pane's. (id=agent-project)
             contextLine: agentRow?.project,
+            splitPaneCount: isSplit ? paneCount : nil,
             isSelected: isSelected,
             isHighlighted: isHighlighted,
             indentLevel: indentLevel,
@@ -3035,10 +3876,35 @@ private struct SidebarTabRowItem: View, Equatable {
             accentTint: accentTint,
             showsCloseButton: true,
             onClose: onClose,
-            onHoverChange: onHoverChange,
+            onHoverChange: { inside in
+                onHoverChange?(inside)
+                tab.refreshPaneMenuOnHover(inside)
+            },
             previewAnchorTabID: previewAnchors == nil ? nil : tab.id,
             previewAnchors: previewAnchors
         )
+        .refreshPaneMenuOnTouch(on: tab)
+    }
+
+    /// A name the tab holds apart from its panes' titles, which the cards
+    /// already show. Only stable sources, so pane title churn can't flicker it.
+    private static func splitHeaderName(for tab: TabModel) -> String? {
+        // Read unconditionally: a herdr rename lands here, the controller isn't observable.
+        let title = tab.title
+        let name: String?
+        if let label = tab.rexWindowLabel {
+            name = label
+        } else if let id = tab.herdrTabId {
+            name = HerdrController.controller(forTab: tab)?.tabNames.name(for: id)
+        } else if tab.isTmuxWindow {
+            // Written only by the controller. (id=tmux-window-title-single-writer)
+            name = title
+        } else {
+            name = nil
+        }
+        guard let name, !name.isEmpty,
+              !tab.splitTree.contains(where: { $0.presentation.title == name }) else { return nil }
+        return name
     }
 }
 
@@ -3046,8 +3912,11 @@ private struct SidebarTabRowItem: View, Equatable {
 private struct SidebarPaneRowItem: View, Equatable {
     let tab: TabModel
     let paneID: UUID
+    let onHoverChange: ((Bool) -> Void)?
+    let previewAnchors: TabHoverPreviewAnchorRegistry?
     let attentionBadgesEnabled: Bool
-    let isSelected: Bool
+    let programIconsEnabled: Bool
+    let isHiddenKind: Bool
     let isHighlighted: Bool
     let indentLevel: Int
     let metrics: SidebarMetrics
@@ -3056,8 +3925,11 @@ private struct SidebarPaneRowItem: View, Equatable {
     static func == (lhs: SidebarPaneRowItem, rhs: SidebarPaneRowItem) -> Bool {
         lhs.tab === rhs.tab
             && lhs.paneID == rhs.paneID
+            && lhs.previewAnchors === rhs.previewAnchors
+            && (lhs.onHoverChange != nil) == (rhs.onHoverChange != nil)
             && lhs.attentionBadgesEnabled == rhs.attentionBadgesEnabled
-            && lhs.isSelected == rhs.isSelected
+            && lhs.programIconsEnabled == rhs.programIconsEnabled
+            && lhs.isHiddenKind == rhs.isHiddenKind
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.indentLevel == rhs.indentLevel
             && lhs.metrics == rhs.metrics
@@ -3065,18 +3937,21 @@ private struct SidebarPaneRowItem: View, Equatable {
     }
 
     var body: some View {
+        let isSelected = !isHiddenKind && tab.isSelectedInWindow && tab.focusedPane?.uuid == paneID
         if let pane = tab.splitTree.first(where: { $0.uuid == paneID }) {
             let presentation = pane.presentation
             let agentRow = attentionBadgesEnabled ? presentation.agentRow : nil
-        let paneNumber = tab.splitTree.enumerated()
-            .first(where: { $0.element.uuid == paneID })
-            .map { $0.offset + 1 }
+            let paneNumber = tab.splitTree.enumerated()
+                .first(where: { $0.element.uuid == paneID })
+                .map { $0.offset + 1 }
             let title = presentation.title == "Terminal"
                 ? paneNumber.map { String(localized: "Terminal \($0)") } ?? presentation.title
                 : presentation.title
             SidebarTabRow(
                 title: title,
                 agentRow: agentRow,
+                programMark: presentation.paneMark
+                    ?? (programIconsEnabled ? presentation.foregroundProgram?.mark : nil),
                 attentionBadge: attentionBadgesEnabled ? presentation.attentionStatus : nil,
                 contextLine: agentRow?.project,
                 isSelected: isSelected,
@@ -3086,8 +3961,16 @@ private struct SidebarPaneRowItem: View, Equatable {
                 metrics: metrics,
                 accentTint: accentTint,
                 showsCloseButton: false,
-                onClose: {}
+                onClose: {},
+                onHoverChange: { inside in
+                    onHoverChange?(inside)
+                    tab.refreshPaneMenuOnHover(inside)
+                },
+                previewAnchorTabID: tab.id,
+                previewSource: .sidebarPane(paneID),
+                previewAnchors: previewAnchors
             )
+            .refreshPaneMenuOnTouch(on: tab)
         }
     }
 }
@@ -3104,31 +3987,55 @@ private struct SidebarAgentSummaryBar: View {
     let sortHelp: String
     let sortIsActive: Bool
     let onCycleSort: () -> Void
+    let onOpenInbox: () -> Void
 
     var body: some View {
         // Registers the Observation dependency; the value itself is meaningless.
         let _ = AgentAttentionCenter.shared.revision
         let hasAgents = showsAttention && !AgentAttentionCenter.shared.globalAgentCounts().isEmpty
-        if hasAgents || hasProjects {
+        let unread = AgentInboxStore.shared.unreadActions.count
+        if hasAgents || hasProjects || unread > 0 {
             HStack(spacing: 6) {
                 if hasAgents {
-                    AttentionRollupSummary(fontSize: metrics.subtitleSize + 1)
-                } else {
+                    Button(action: onOpenInbox) {
+                        AttentionRollupSummary(fontSize: metrics.subtitleSize + 1)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Agent Inbox")
+                } else if hasProjects {
                     Text("Projects")
                         .font(.system(size: metrics.subtitleSize + 1))
-                        .foregroundColor(.secondary)
+                        .themedDetail()
                 }
                 Spacer(minLength: 8)
-                Button(action: onCycleSort) {
-                    Image(systemName: sortIconName)
-                        .font(.system(size: metrics.headerIconSize, weight: .medium))
-                        .foregroundColor(sortIsActive ? accentTint : .secondary)
-                        .frame(width: metrics.headerButtonTarget, height: metrics.headerButtonTarget)
+                if unread > 0 {
+                    Button(action: onOpenInbox) {
+                        HStack(spacing: 3) {
+                            Image(systemName: "tray.full")
+                            Text("\(unread)").monospacedDigit()
+                        }
+                        .font(.system(size: metrics.subtitleSize + 1, weight: .medium))
+                        .foregroundColor(accentTint)
+                        .frame(height: metrics.headerButtonTarget)
                         .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open Agent Inbox")
+                    .accessibilityLabel(Text("Agent Inbox, \(unread) unread"))
                 }
-                .buttonStyle(.plain)
-                .help(sortHelp)
-                .accessibilityLabel(sortHelp)
+                if hasAgents || hasProjects {
+                    Button(action: onCycleSort) {
+                        Image(systemName: sortIconName)
+                            .font(.system(size: metrics.headerIconSize, weight: .medium))
+                            .themedForeground(sortIsActive ? accentTint : .secondary)
+                            .frame(width: metrics.headerButtonTarget, height: metrics.headerButtonTarget)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(sortHelp)
+                    .accessibilityLabel(sortHelp)
+                }
             }
             .padding(.horizontal, 16)
             .padding(.top, 4)
@@ -3141,19 +4048,31 @@ private struct SidebarAgentSummaryBar: View {
 /// Same isolation contract as `SidebarTabRowItem`.
 private struct SidebarGatewayHeaderItem: View, Equatable {
     let tab: TabModel
+    let tabsModel: TabsModel
+    let familyID: TabGroupID
+    let isHiddenKind: Bool
     let tmuxBadge: TmuxTabBadge?
-    let host: String?
+    let naming: GatewayNaming
     let collapsed: Bool
     let windowCount: Int
-    let isSelected: Bool
-    /// The selected tab is in this family, possibly a child window.
-    let isActive: Bool
+    let shortcutHint: String?
     let isHighlighted: Bool
     let indentLevel: Int
     let metrics: SidebarMetrics
     let accentTint: Color
     /// False for herdr, which has no sessions dashboard.
     var showsDashboard: Bool = true
+    /// Off in compact layouts so the machine name fits; the long-press menu has both.
+    var showsWindowButtons: Bool = true
+    /// Server gateways supply their own detail, active state and actions.
+    var detailOverride: String? = nil
+    var compactDetail: String? = nil
+    var isActiveOverride: Bool? = nil
+    var leadingSymbol: String? = nil
+    /// False where a hidden gateway tab is the normal state, not a choice.
+    var dimsWhenHidden = true
+    var newWindowHelp: LocalizedStringKey? = nil
+    var dashboardHelp: LocalizedStringKey? = nil
     /// Compared because `onTap`'s focus routing captures them.
     let isDocked: Bool
     let staysOpenOnSelect: Bool
@@ -3171,17 +4090,25 @@ private struct SidebarGatewayHeaderItem: View, Equatable {
 
     static func == (lhs: SidebarGatewayHeaderItem, rhs: SidebarGatewayHeaderItem) -> Bool {
         lhs.tab === rhs.tab
+            && lhs.tabsModel === rhs.tabsModel
+            && lhs.familyID == rhs.familyID
+            && lhs.isHiddenKind == rhs.isHiddenKind
             && lhs.tmuxBadge == rhs.tmuxBadge
-            && lhs.host == rhs.host
+            && lhs.naming == rhs.naming
             && lhs.collapsed == rhs.collapsed
             && lhs.windowCount == rhs.windowCount
-            && lhs.isSelected == rhs.isSelected
-            && lhs.isActive == rhs.isActive
+            && lhs.shortcutHint == rhs.shortcutHint
             && lhs.isHighlighted == rhs.isHighlighted
             && lhs.indentLevel == rhs.indentLevel
             && lhs.metrics == rhs.metrics
             && lhs.accentTint == rhs.accentTint
             && lhs.showsDashboard == rhs.showsDashboard
+            && lhs.showsWindowButtons == rhs.showsWindowButtons
+            && lhs.detailOverride == rhs.detailOverride
+            && lhs.compactDetail == rhs.compactDetail
+            && lhs.isActiveOverride == rhs.isActiveOverride
+            && lhs.leadingSymbol == rhs.leadingSymbol
+            && lhs.dimsWhenHidden == rhs.dimsWhenHidden
             && lhs.isDocked == rhs.isDocked
             && lhs.staysOpenOnSelect == rhs.staysOpenOnSelect
             && lhs.previewAnchors === rhs.previewAnchors
@@ -3189,58 +4116,79 @@ private struct SidebarGatewayHeaderItem: View, Equatable {
     }
 
     var body: some View {
+        let isSelected = !isHiddenKind && tab.isSelectedInWindow
+        let isActive = isActiveOverride ?? (tabsModel.selectedGroupID == familyID)
         // The tab's observable mirror; TmuxController isn't observable.
-        let subtitle = Self.subtitle(
-            sessionName: tab.tmuxSessionName ?? tab.herdrSessionName,
-            host: host,
-            collapsedWindowCount: collapsed ? windowCount : nil
-        )
-        let title = subtitle.isEmpty ? tab.title : subtitle
-        let isHidden = tab.isHiddenTmuxWindow
+        let session = tab.tmuxSessionName ?? tab.herdrSessionName
+        let title = naming.machine ?? session ?? tab.title
+        let detail = detailOverride
+            ?? Self.detail(session: naming.machine == nil ? nil : session, windowCount: windowCount)
+        let isHidden = dimsWhenHidden && tab.isHiddenTmuxWindow
 
         HStack(spacing: 8) {
             Button(action: onToggleCollapse) {
                 Image(systemName: "chevron.right")
                     .font(.system(size: metrics.rowIconSize - 1, weight: .semibold))
-                    .foregroundColor(.secondary)
+                    .themedDetail()
                     .rotationEffect(.degrees(collapsed ? 0 : 90))
                     .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
-            if isHidden {
-                Image(systemName: "eye.slash")
-                    .font(.system(size: metrics.rowIconSize - 1))
-                    .foregroundColor(.secondary)
-            }
-
             if let tmuxBadge {
                 TmuxTabBadgeView(badge: tmuxBadge, palette: .currentTheme)
             }
 
-            Text(title)
-                .font(.system(size: metrics.titleSize, weight: isSelected ? .semibold : .medium))
-                .foregroundColor(isActive ? .primary : .secondary)
-                .lineLimit(metrics.titleLineLimit)
+            // Machine on its own line so neither it nor the session truncates.
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 4) {
+                    // Stands in for a machine name, matching the Local Shell group icon.
+                    if let leadingSymbol {
+                        // How a Rex server is reached: this machine, SSH, a tailnet, a pairing.
+                        Image(systemName: leadingSymbol)
+                            .font(.system(size: metrics.rowIconSize - 1))
+                            .themedDetail()
+                    } else if naming.isLocal {
+                        Image(systemName: "terminal")
+                            .font(.system(size: metrics.rowIconSize - 1))
+                            .themedDetail()
+                    }
+                    Text(title)
+                        .font(.system(size: metrics.titleSize, weight: isSelected ? .semibold : .medium))
+                        .themedForeground(isActive ? .primary : .secondary)
+                        .lineLimit(metrics.titleLineLimit)
+                }
+                if !detail.isEmpty {
+                    // Keep the transport and count when the shortcut and
+                    // window buttons leave little room for a session name.
+                    ViewThatFits(in: .horizontal) {
+                        Text(detail).fixedSize(horizontal: true, vertical: false)
+                        Text(compactDetail ?? detail).truncationMode(.middle)
+                    }
+                    .font(.system(size: metrics.subtitleSize))
+                    .themedDetail()
+                    .lineLimit(1)
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel([
+                isHidden ? String(localized: "Hidden", comment: "Sidebar: accessibility prefix for a hidden gateway row") : nil,
+                naming.isLocal ? String(localized: "Local Shell", comment: "Connection type: local terminal shell") : nil,
+                title,
+                detail.isEmpty ? nil : detail,
+            ].compactMap { $0 }.joined(separator: ", "))
 
             Spacer(minLength: 4)
 
-            HStack(spacing: 4) {
-                Button(action: onNewWindow) {
-                    Image(systemName: "plus.square.on.square")
-                        .font(.system(size: metrics.rowIconSize, weight: .medium))
-                        .foregroundColor(accentTint)
-                        .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .frame(width: metrics.trailingAccessoryWidth, alignment: .center)
-                .help(showsDashboard ? "New tmux window" : "New herdr tab")
+            if let shortcutHint {
+                SidebarShortcutHint(text: shortcutHint, metrics: metrics)
+            }
 
-                if showsDashboard {
-                    Button(action: onShowDashboard) {
-                        Image(systemName: "rectangle.stack")
+            HStack(spacing: 4) {
+                if showsWindowButtons {
+                    Button(action: onNewWindow) {
+                        Image(systemName: "plus.square.on.square")
                             .font(.system(size: metrics.rowIconSize, weight: .medium))
                             .foregroundColor(accentTint)
                             .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
@@ -3248,7 +4196,20 @@ private struct SidebarGatewayHeaderItem: View, Equatable {
                     }
                     .buttonStyle(.plain)
                     .frame(width: metrics.trailingAccessoryWidth, alignment: .center)
-                    .help("tmux sessions")
+                    .help(newWindowHelp ?? (showsDashboard ? "New tmux window" : "New herdr tab"))
+
+                    if showsDashboard {
+                        Button(action: onShowDashboard) {
+                            Image(systemName: "rectangle.stack")
+                                .font(.system(size: metrics.rowIconSize, weight: .medium))
+                                .foregroundColor(accentTint)
+                                .frame(width: metrics.rowButtonTarget, height: metrics.rowButtonTarget)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .frame(width: metrics.trailingAccessoryWidth, alignment: .center)
+                        .help(dashboardHelp ?? "tmux sessions")
+                    }
                 }
 
                 SidebarRowCloseButton(
@@ -3263,11 +4224,11 @@ private struct SidebarGatewayHeaderItem: View, Equatable {
         .opacity(isHidden ? 0.55 : 1)
         .padding(.horizontal, 8)
         .padding(.leading, CGFloat(indentLevel) * 20)
-        .frame(height: metrics.tabRowHeight)
+        .frame(height: detail.isEmpty ? metrics.tabRowHeight : metrics.gatewayRowHeight)
         .contentShape(Rectangle())
         .background(
             SidebarRowHoverBackground(
-                fill: backgroundFill,
+                fill: backgroundFill(isActive: isActive),
                 isHovered: isHovered && !isActive && !isHighlighted,
                 reduceMotion: reduceMotion
             )
@@ -3287,37 +4248,62 @@ private struct SidebarGatewayHeaderItem: View, Equatable {
         .onTapGesture(perform: onTap)
     }
 
-    private var backgroundFill: Color {
+    private func backgroundFill(isActive: Bool) -> Color {
         if isHighlighted { return accentTint.opacity(0.22) }
         if isActive { return accentTint.opacity(0.10) }
         return Color.primary.opacity(0.04)
     }
 
-    static func subtitle(
-        sessionName: String?,
-        host: String?,
-        collapsedWindowCount: Int?
-    ) -> String {
-        var components: [String?] = [sessionName, host]
-        if let collapsedWindowCount {
-            components.append(collapsedWindowCount == 1
-                ? String(localized: "1 window")
-                : String(localized: "\(collapsedWindowCount) windows"))
+    static func detail(session: String?, windowCount: Int) -> String {
+        let windows: String? = switch windowCount {
+        case 0: nil
+        case 1: String(localized: "1 window")
+        default: String(localized: "\(windowCount) windows")
         }
-        return TabOrderRules.scopeTitle(components: components, fallback: "")
+        return TabOrderRules.scopeTitle(components: [session, windows], fallback: "")
+    }
+}
+
+private struct SidebarShortcutHint: View {
+    let text: String
+    let metrics: SidebarMetrics
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: metrics.hintSize, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .fixedSize()
     }
 }
 
 private struct SidebarTabRow: View {
+    @Environment(\.sheetThemeColors) private var theme
+
+    private var labels: ThemeContrast.Labels? {
+        guard let theme, let labels = theme.labels else { return nil }
+        if isSelected || isHighlighted {
+            return ThemeContrast.Labels(on: backgroundFill.composited(over: theme.background))
+        }
+        if isHovered {
+            return ThemeContrast.Labels(on: labels.primary.opacity(0.06).composited(over: theme.background))
+        }
+        return labels
+    }
+
     let title: String
+    var terminalAddress: String? = nil
     var roamProtocol: MainView.RoamProtocol = .none
     var tmuxBadge: TmuxTabBadge? = nil
     var tmuxBadgePalette: TmuxTabBadgePalette = .fallback
-    /// Non-nil makes a three-line card. (id=agent-attention)
+    /// Non-nil makes an agent row, laid out by `metrics.agentRowStyle`. (id=agent-attention)
     var agentRow: AgentRowState? = nil
-    /// Dot shown only on plain rows; cards show status on line 1.
+    /// Shell or program logo, shown only on one-line rows; the others carry their own.
+    var programMark: BrandMark? = nil
+    /// Dot shown only on one-line rows; the others show status on a detail line.
     var attentionBadge: AgentAttentionStatus? = nil
     var contextLine: AgentProjectIdentity? = nil
+    /// Non-nil makes a split tab's slim header; its pane cards carry the titles.
+    var splitPaneCount: Int? = nil
     let isSelected: Bool
     var isHighlighted: Bool = false
     var indentLevel: Int = 0
@@ -3328,8 +4314,8 @@ private struct SidebarTabRow: View {
     var showsCloseButton: Bool = true
     let onClose: () -> Void
     var onHoverChange: ((Bool) -> Void)? = nil
-    /// Nil for pane rows, which have no hover preview.
     var previewAnchorTabID: UUID? = nil
+    var previewSource: TabHoverPreviewSource = .sidebar
     var previewAnchors: TabHoverPreviewAnchorRegistry? = nil
 
     @State private var isHovered = false
@@ -3337,23 +4323,31 @@ private struct SidebarTabRow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
-            if let agentRow {
+        let labels = labels
+        return Group {
+            if let agentRow, metrics.agentRowStyle == .card {
                 VStack(alignment: .leading, spacing: 2) {
-                    agentStatusLine(agentRow)
+                    agentStatusLine(agentRow, labels)
                         .opacity(recedingOpacity)
-                    mainLine
-                    agentContextFooter(agentRow)
+                    mainLine(labels)
+                    agentContextFooter(agentRow, labels)
+                        .opacity(recedingOpacity)
+                }
+            } else if let agentRow, metrics.agentRowStyle == .twoLines {
+                VStack(alignment: .leading, spacing: 2) {
+                    mainLine(labels)
+                    agentDetailLine(agentRow, labels)
                         .opacity(recedingOpacity)
                 }
             } else {
-                mainLine
+                mainLine(labels)
             }
         }
         .padding(.leading, 10)
         .padding(.trailing, 8)
         .padding(.leading, CGFloat(indentLevel) * 20)
-        .frame(height: agentRow != nil ? metrics.agentCardRowHeight : metrics.tabRowHeight)
+        .environment(\.themeLabels, labels)
+        .frame(height: rowHeight)
         .contentShape(Rectangle())
         .background(
             SidebarRowHoverBackground(
@@ -3365,7 +4359,7 @@ private struct SidebarTabRow: View {
         .background(
             Group {
                 if let previewAnchors, let previewAnchorTabID {
-                    TabHoverPreviewAnchor(tabID: previewAnchorTabID, source: .sidebar, registry: previewAnchors)
+                    TabHoverPreviewAnchor(tabID: previewAnchorTabID, source: previewSource, registry: previewAnchors)
                 }
             }
         )
@@ -3378,12 +4372,12 @@ private struct SidebarTabRow: View {
 
     // MARK: Card lines
 
-    private func agentStatusLine(_ row: AgentRowState) -> some View {
+    private func agentStatusLine(_ row: AgentRowState, _ labels: ThemeContrast.Labels?) -> some View {
         HStack(spacing: 5) {
             AttentionStatusDotView(status: row.status, size: 7)
             Text(row.agentDisplayName ?? row.agentID ?? "agent")
                 .font(.system(size: metrics.subtitleSize, weight: .medium))
-                .foregroundColor(.secondary)
+                .foregroundColor(labels?.detail ?? .secondary)
                 .lineLimit(1)
             Spacer(minLength: 8)
             AgentStatusLabel(row: row, fontSize: metrics.subtitleSize)
@@ -3391,26 +4385,10 @@ private struct SidebarTabRow: View {
     }
 
     /// The branch truncates before the project; no project leaves a blank line.
-    private func agentContextFooter(_ row: AgentRowState) -> some View {
+    private func agentContextFooter(_ row: AgentRowState, _ labels: ThemeContrast.Labels?) -> some View {
         HStack(spacing: 5) {
             if let contextLine {
-                Text(contextLine.label)
-                    .font(.system(size: metrics.subtitleSize))
-                    .foregroundColor(.secondary.opacity(0.8))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .layoutPriority(1)
-
-                if let branch = contextLine.branch, !branch.isEmpty {
-                    Text("·")
-                        .font(.system(size: metrics.subtitleSize))
-                        .foregroundColor(.secondary.opacity(0.5))
-                    Text(branch)
-                        .font(.system(size: metrics.subtitleSize))
-                        .foregroundColor(.secondary.opacity(0.6))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
+                agentContext(contextLine, labels)
             }
             Spacer(minLength: 4)
             // A logo needs a little more room than a glyph to stay legible.
@@ -3419,15 +4397,81 @@ private struct SidebarTabRow: View {
         }
     }
 
-    private var mainLine: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(isSelected ? accentTint : Color.primary.opacity(0.25))
-                .frame(width: 6, height: 6)
-                .opacity(recedingOpacity)
+    /// The card's two detail lines in one: the project stands in for the
+    /// agent's name, which the logo already gives.
+    private func agentDetailLine(_ row: AgentRowState, _ labels: ThemeContrast.Labels?) -> some View {
+        HStack(spacing: 5) {
+            AttentionStatusDotView(status: row.status, size: 7)
+            if let contextLine {
+                agentContext(contextLine, labels)
+            } else {
+                Text(row.agentDisplayName ?? row.agentID ?? "agent")
+                    .font(.system(size: metrics.subtitleSize, weight: .medium))
+                    .foregroundColor(labels?.detail ?? .secondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            AgentStatusLabel(row: row, fontSize: metrics.subtitleSize)
+            AgentBrandMark(agentID: row.agentID, size: metrics.subtitleSize + 1)
+                .frame(width: metrics.trailingAccessoryWidth, alignment: .center)
+        }
+    }
 
-            if agentRow == nil, let attentionBadge {
-                AttentionStatusDotView(status: attentionBadge, size: 7)
+    @ViewBuilder
+    private func agentContext(_ context: AgentProjectIdentity, _ labels: ThemeContrast.Labels?) -> some View {
+        Text(context.label)
+            .font(.system(size: metrics.subtitleSize))
+            .foregroundColor(labels?.detail ?? .secondary.opacity(0.8))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .layoutPriority(1)
+
+        if let branch = context.branch, !branch.isEmpty {
+            Text("·")
+                .font(.system(size: metrics.subtitleSize))
+                .foregroundColor(labels?.secondary ?? .secondary.opacity(0.5))
+            Text(branch)
+                .font(.system(size: metrics.subtitleSize))
+                .foregroundColor(labels?.secondary ?? .secondary.opacity(0.6))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+
+    /// One-line agent rows carry their status and logo on the title line.
+    private var showsInlineAgentMarks: Bool {
+        agentRow == nil || metrics.agentRowStyle == .oneLine
+    }
+
+    /// The title is either the tab's own name or the pane count.
+    private static func splitAccessibilityLabel(title: String, paneCount: Int) -> String {
+        let count = String(localized: "\(paneCount) panes")
+        let parts = [String(localized: "Split tab", comment: "Sidebar: accessibility prefix for a split tab's header row"),
+                     title == count ? nil : title, count]
+        return parts.compactMap { $0 }.joined(separator: ", ")
+    }
+
+    private var rowHeight: CGFloat {
+        if splitPaneCount != nil { return metrics.sectionHeaderHeight(inset: 10) }
+        return agentRow != nil ? metrics.agentRowHeight : metrics.tabRowHeight
+    }
+
+    private func mainLine(_ labels: ThemeContrast.Labels?) -> some View {
+        HStack(spacing: 10) {
+            if splitPaneCount != nil {
+                Image(systemName: "square.split.2x1")
+                    .font(.system(size: metrics.rowIconSize - 1))
+                    .foregroundColor(labels?.detail ?? .secondary)
+                    .accessibilityHidden(true)
+            } else {
+                Circle()
+                    .fill(isSelected ? accentTint : Color.primary.opacity(0.25))
+                    .frame(width: 6, height: 6)
+                    .opacity(recedingOpacity)
+            }
+
+            if showsInlineAgentMarks, let status = agentRow?.status ?? attentionBadge {
+                AttentionStatusDotView(status: status, size: 7)
                     .opacity(recedingOpacity)
             }
 
@@ -3439,18 +4483,39 @@ private struct SidebarTabRow: View {
                     .opacity(recedingOpacity)
             }
 
+            if showsInlineAgentMarks {
+                if let programMark {
+                    AgentBrandMark(mark: programMark, size: metrics.subtitleSize + 1)
+                } else if let agentRow {
+                    AgentBrandMark(agentID: agentRow.agentID, size: metrics.subtitleSize + 1)
+                }
+            }
+
             // Titles never recede; only agent metadata does.
-            Text(title)
-                .font(.system(size: metrics.titleSize, weight: titleWeight))
-                .foregroundColor(.primary)
-                .lineLimit(metrics.titleLineLimit)
+            if let splitPaneCount {
+                Text(title)
+                    .font(.system(size: metrics.subtitleSize + 1, weight: .medium))
+                    .foregroundColor(labels?.detail ?? .secondary)
+                    .lineLimit(1)
+                    .accessibilityLabel(Self.splitAccessibilityLabel(title: title, paneCount: splitPaneCount))
+            } else {
+                Text(title)
+                    .font(.system(size: metrics.titleSize, weight: titleWeight))
+                    .foregroundColor(labels?.primary ?? .primary)
+                    .lineLimit(metrics.titleLineLimit)
+                if let terminalAddress {
+                    Text(terminalAddress)
+                        .font(.system(size: metrics.subtitleSize, design: .monospaced))
+                        .foregroundColor(labels?.detail ?? .secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
 
             Spacer()
 
             if let hint = shortcutHint {
-                Text(hint)
-                    .font(.system(size: metrics.hintSize, weight: .medium, design: .monospaced))
-                    .foregroundColor(.secondary.opacity(0.7))
+                SidebarShortcutHint(text: hint, metrics: metrics)
                     .opacity(recedingOpacity)
             }
 
@@ -3484,7 +4549,7 @@ private struct SidebarTabRow: View {
     }
 
     private var recedingOpacity: Double {
-        recedes ? 0.72 : 1
+        theme?.labels == nil && recedes ? 0.72 : 1
     }
 
     private var recedes: Bool {
@@ -3536,7 +4601,7 @@ private struct SidebarRowCloseButton: View {
             ZStack {
                 Circle()
                     .fill(Color.primary.opacity(colorScheme == .light ? 0.10 : 0.14))
-                    .frame(width: 20, height: 20)
+                    .frame(width: min(20, target), height: min(20, target))
                     .opacity(isCloseHovered ? 1 : 0)
                     .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: isCloseHovered)
 

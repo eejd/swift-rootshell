@@ -807,6 +807,26 @@ final class UDPHolePuncher {
                 throw error
             }
 
+            let lastHop: SSHClient
+            do {
+                lastHop = try await SSHConnectionHelper.jumpThrough(
+                    sshConfig.extraJumpHosts ?? [], from: jumpClient,
+                    auth: { hop in
+                        // Key hops go through the shared builder so their fallback keys are tried.
+                        guard case .key = hop.authMethod else { return SSHAuthAttempt(try await self.buildAuthMethod(for: hop)) }
+                        return try await SSHConnectionHelper.buildAuthMethod(for: hop)
+                    },
+                    hostKeyValidator: { hop, hopNumber in
+                        SSHConnectionHelper.buildHostKeyValidator(
+                            for: hop.host, port: hop.port, label: "[Jump Host \(hopNumber)]", onValidation: onHostKeyValidation
+                        )
+                    }
+                ).last ?? jumpClient
+            } catch {
+                try? await jumpClient.close()
+                throw error
+            }
+
             var targetSettings = SSHClientSettings(
                 host: host,
                 port: port,
@@ -822,7 +842,7 @@ final class UDPHolePuncher {
             targetSettings.algorithms = .all
             targetSettings.loginTimeout = SSHTimeoutConfig.citadelLoginTimeout
             targetSettings.protocolOptions = SSHConnectionHelper.hostCertificateProtocolOptions(forHost: sshConfig.host)
-            return try await jumpClient.jump(to: targetSettings)
+            return try await lastHop.jump(to: targetSettings)
         }
 
         // Direct connection
@@ -859,17 +879,15 @@ final class UDPHolePuncher {
             return .passwordBased(username: config.username, password: password)
 
         case .savedPassword:
-            let connectionKey = "\(config.host):\(config.port):\(config.username)"
-            if let password = try? KeychainManager.shared.loadSSHPassword(
-                connectionKey: connectionKey,
-                authRequirement: .none,
-                context: nil
+            if let password = try? await SSHPasswordManager.shared.loadPassword(
+                host: config.host, port: config.port, username: config.username
             ) {
                 return .passwordBased(username: config.username, password: password)
             }
             throw HolePunchError.authenticationFailed("Saved password not found")
 
         case .key(let keyID):
+            try await ManagedCertificateIdentities.ensureFreshCertificate(forKeyID: keyID)
             let keyVariant = try await SSHKeyManager.shared.loadPrivateKey(id: keyID)
             return try buildKeyAuthMethod(username: config.username, keyID: keyID, keyVariant: keyVariant)
 
@@ -891,17 +909,15 @@ final class UDPHolePuncher {
             return .passwordBased(username: jumpHost.username, password: password)
 
         case .savedPassword:
-            let connectionKey = "\(jumpHost.host):\(jumpHost.port):\(jumpHost.username)"
-            if let password = try? KeychainManager.shared.loadSSHPassword(
-                connectionKey: connectionKey,
-                authRequirement: .none,
-                context: nil
+            if let password = try? await SSHPasswordManager.shared.loadPassword(
+                host: jumpHost.host, port: jumpHost.port, username: jumpHost.username
             ) {
                 return .passwordBased(username: jumpHost.username, password: password)
             }
             throw HolePunchError.authenticationFailed("Jump host saved password not found")
 
         case .key(let keyID):
+            try await ManagedCertificateIdentities.ensureFreshCertificate(forKeyID: keyID)
             let keyVariant = try await SSHKeyManager.shared.loadPrivateKey(id: keyID)
             return try buildKeyAuthMethod(username: jumpHost.username, keyID: keyID, keyVariant: keyVariant)
 

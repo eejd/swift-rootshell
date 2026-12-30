@@ -202,9 +202,9 @@ nonisolated struct FontCatalogLoader: Sendable {
         var systemFonts: [FontFamilyInfo] = []
         var seenFamilies = Set<String>()
 
-        // Use UIFontDescriptor matching to discover all monospace fonts system-wide.
-        // This finds fonts from UIFont.familyNames AND user-installed fonts (Font Case etc.)
-        // when the com.apple.developer.user-fonts entitlement is present.
+        // Use descriptor matching to discover monospace fonts system-wide. On iOS this
+        // sees fonts another app installed (Font Case etc.) only once this app has
+        // been granted access to them: see FontManager.selectInstalledFont(_:).
         // Read family names off descriptors so discovery never instantiates a font.
         let monoDescriptor = CTFontDescriptorCreateWithAttributes([
             kCTFontTraitsAttribute: [kCTFontSymbolicTrait: CTFontSymbolicTraits.traitMonoSpace.rawValue]
@@ -256,38 +256,6 @@ nonisolated struct FontCatalogLoader: Sendable {
             seenFamilies.insert(familyName)
         }
 
-        // Check CoreText registered font descriptors for user-installed fonts
-        // that may not appear in UIFont.familyNames or descriptor matching
-        let descriptors = CTFontManagerCopyRegisteredFontDescriptors(.user, true) as? [CTFontDescriptor] ?? []
-        let ctCount = descriptors.count
-        logger.info("[SystemFonts] CTFontManager .user scope: \(ctCount) descriptors")
-
-        for descriptor in descriptors {
-            guard let familyName = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute) as? String else {
-                continue
-            }
-            guard !seenFamilies.contains(familyName),
-                  !bundledConfigNames.contains(familyName),
-                  !customConfigNames.contains(familyName),
-                  !hiddenUtilityFontFamilies.contains(familyName) else { continue }
-
-            let ctFont = CTFontCreateWithFontDescriptor(descriptor, 16, nil)
-            let uiFont = ctFont as UIFont
-            let traits = uiFont.fontDescriptor.symbolicTraits
-            let isMono = traits.contains(.traitMonoSpace) || Self.isMonospaceByGlyphAdvance(uiFont)
-
-            logger.info("[SystemFonts] CT user font: '\(familyName)' mono=\(isMono)")
-            guard isMono else { continue }
-
-            systemFonts.append(FontFamilyInfo(
-                id: familyName,
-                displayName: familyName,
-                configName: familyName,
-                sampleSource: .postScriptName(CTFontCopyPostScriptName(ctFont) as String)
-            ))
-            seenFamilies.insert(familyName)
-        }
-
         systemFonts.sort {
             $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
@@ -312,15 +280,20 @@ nonisolated struct FontCatalogLoader: Sendable {
 
     private static func monospaceFaceName(forFamily familyName: String) -> String? {
         if let cached = glyphAdvanceMonoCache.withLock({ $0[familyName] }) { return cached }
-        let faceName = UIFont(name: familyName, size: 16)
-            .flatMap { isMonospaceByGlyphAdvance($0) ? $0.fontName : nil }
+        // CoreText, not UIFont(name:): UIKit caches every family probed here and
+        // flushes that cache on main at backgrounding, crashing in TFPFont teardown.
+        // Matching with a mandatory name returns nil on a miss, like UIFont(name:).
+        let request = CTFontDescriptorCreateWithAttributes([kCTFontNameAttribute: familyName] as CFDictionary)
+        let mandatory = Set([kCTFontNameAttribute as String]) as CFSet
+        let faceName = CTFontDescriptorCreateMatchingFontDescriptor(request, mandatory)
+            .map { CTFontCreateWithFontDescriptor($0, 16, nil) }
+            .flatMap { isMonospaceByGlyphAdvance($0) ? CTFontCopyPostScriptName($0) as String : nil }
         glyphAdvanceMonoCache.withLock { $0[familyName] = faceName }
         return faceName
     }
 
     /// Include fonts that have fixed glyph advances but lack the monospace trait.
-    private static func isMonospaceByGlyphAdvance(_ font: UIFont) -> Bool {
-        let ctFont = font as CTFont
+    private static func isMonospaceByGlyphAdvance(_ ctFont: CTFont) -> Bool {
         var characters: [UniChar] = [0x004D, 0x0069, 0x0057, 0x002E] // M, i, W, .
         var glyphs = [CGGlyph](repeating: 0, count: characters.count)
         guard CTFontGetGlyphsForCharacters(ctFont, &characters, &glyphs, characters.count) else { return false }
