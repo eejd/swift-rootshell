@@ -141,6 +141,25 @@ final class LegacyStorageResolverTests: XCTestCase {
         XCTAssertEqual(read(source), "legacy")
     }
 
+    func testPartialFailureRetriesWithoutRestoringDeletedSuccessfulSibling() throws {
+        let adopted = legacy.appendingPathComponent("scrollback/a.txt")
+        let failedDirectory = legacy.appendingPathComponent("scrollback/z")
+        let destination = current.appendingPathComponent("scrollback/a.txt")
+        try write("adopted", to: adopted)
+        try write("retry", to: failedDirectory.appendingPathComponent("b.txt"))
+        spy.failingListings = [failedDirectory.path]
+
+        _ = makeResolver().resolve("scrollback/a.txt")
+        XCTAssertEqual(read(destination), "adopted")
+        try FileManager.default.removeItem(at: destination)
+        spy.failingListings = []
+
+        _ = makeResolver().resolve("scrollback/z/b.txt")
+        XCTAssertNil(read(destination))
+        XCTAssertEqual(read(current.appendingPathComponent("scrollback/z/b.txt")), "retry")
+        XCTAssertEqual(read(adopted), "adopted")
+    }
+
     func testTopLevelFolderIsAdoptedWholeBeforeNestedPath() throws {
         try write("a", to: legacy.appendingPathComponent("sync/profiles/a.json"))
         try write("b", to: legacy.appendingPathComponent("sync/hosts/b.json"))

@@ -200,7 +200,7 @@ nonisolated enum NativeLocalShellSpawner {
         let quotedShell = quoted(shell)
         let quotedFallback = quoted(fallbackShell)
         arguments.append("""
-            cd -- "$\(initialDirectoryVariable)" 2>/dev/null
+            cd -- "$\(initialDirectoryVariable)" || exit 1
             unset \(initialDirectoryVariable)
             shopt -s execfail
             exec -l \(quotedShell)
@@ -251,9 +251,15 @@ nonisolated enum NativeLocalShellSpawner {
             environment["ZDOTDIR"] = integrationDir + "/zsh"
             return shell
         case "bash":
-            // The script needs bash 4+; the system /bin/bash is 3.2.
             let script = integrationDir + "/bash/ghostty.bash"
-            guard executable != "/bin/bash", FileManager.default.isReadableFile(atPath: script) else { return shell }
+            guard FileManager.default.isReadableFile(atPath: script) else { return shell }
+            if executable == "/bin/bash" {
+                let bootstrap = integrationDir + "/bash/rootshell-apple.bash"
+                if FileManager.default.isReadableFile(atPath: bootstrap) {
+                    environment["PROMPT_COMMAND"] = "builtin source \"$GHOSTTY_SHELL_INTEGRATION_DIR/bash/rootshell-apple.bash\""
+                }
+                return shell
+            }
             if let existing = environment["ENV"] { environment["GHOSTTY_BASH_ENV"] = existing }
             environment["ENV"] = script
             environment["GHOSTTY_BASH_INJECT"] = "1"

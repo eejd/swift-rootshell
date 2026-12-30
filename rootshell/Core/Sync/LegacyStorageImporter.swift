@@ -31,8 +31,6 @@ nonisolated struct LegacyStorageImportResult: Sendable {
     /// Absolute legacy source paths kept because a destination already exists.
     var conflictPaths: [String] = []
     var failures: [Failure] = []
-    /// Whether the root source was absent, rather than successfully imported.
-    var sourceMissing = false
 
     var isEmpty: Bool { copiedPaths.isEmpty && conflictPaths.isEmpty && failures.isEmpty }
 
@@ -53,10 +51,13 @@ nonisolated enum LegacyStorageImporter {
     static func copyMissing(
         from source: URL,
         to destination: URL,
-        fileManager: FileManager = .default
+        fileManager: FileManager = .default,
+        shouldSkip: ((URL) -> Bool)? = nil,
+        didComplete: ((URL) throws -> Void)? = nil
     ) -> LegacyStorageImportResult {
         var result = LegacyStorageImportResult()
-        copy(source, to: destination, fileManager: fileManager, into: &result, isRoot: true)
+        copy(source, to: destination, fileManager: fileManager, into: &result,
+             shouldSkip: shouldSkip, didComplete: didComplete)
         return result
     }
 
@@ -130,8 +131,11 @@ nonisolated enum LegacyStorageImporter {
         to destination: URL,
         fileManager: FileManager,
         into result: inout LegacyStorageImportResult,
-        isRoot: Bool = false
+        shouldSkip: ((URL) -> Bool)?,
+        didComplete: ((URL) throws -> Void)?
     ) {
+        if shouldSkip?(source) == true { return }
+        let failureCount = result.failures.count
         let sourceKind: Kind
         do {
             sourceKind = try kind(of: source, fileManager: fileManager)
@@ -142,7 +146,6 @@ nonisolated enum LegacyStorageImporter {
 
         switch sourceKind {
         case .missing:
-            if isRoot { result.sourceMissing = true }
             return
         case .symlink:
             fail(source, "Symbolic links are not imported", into: &result)
@@ -151,7 +154,15 @@ nonisolated enum LegacyStorageImporter {
         case .file:
             copyFile(source, to: destination, fileManager: fileManager, into: &result)
         case .directory:
-            mergeDirectory(source, to: destination, fileManager: fileManager, into: &result)
+            mergeDirectory(source, to: destination, fileManager: fileManager, into: &result,
+                           shouldSkip: shouldSkip, didComplete: didComplete)
+        }
+        if result.failures.count == failureCount {
+            do {
+                try didComplete?(source)
+            } catch {
+                fail(source, "Failed to record legacy adoption: \(error.localizedDescription)", into: &result)
+            }
         }
     }
 
@@ -159,7 +170,9 @@ nonisolated enum LegacyStorageImporter {
         _ source: URL,
         to destination: URL,
         fileManager: FileManager,
-        into result: inout LegacyStorageImportResult
+        into result: inout LegacyStorageImportResult,
+        shouldSkip: ((URL) -> Bool)?,
+        didComplete: ((URL) throws -> Void)?
     ) {
         do {
             switch try kind(of: destination, fileManager: fileManager) {
@@ -191,7 +204,9 @@ nonisolated enum LegacyStorageImporter {
                 source.appendingPathComponent(name),
                 to: destination.appendingPathComponent(name),
                 fileManager: fileManager,
-                into: &result
+                into: &result,
+                shouldSkip: shouldSkip,
+                didComplete: didComplete
             )
         }
     }
@@ -285,27 +300,39 @@ nonisolated final class LegacyStorageResolver: @unchecked Sendable {
     private func adoptIfNeeded(_ relativePath: String) {
         guard attempted.insert(relativePath).inserted else { return }
         let markerDirectory = destinationBase.appendingPathComponent(".legacy-storage-adopted", isDirectory: true)
-        let markerName = relativePath.utf8.map { String(format: "%02x", $0) }.joined()
-        let marker = markerDirectory.appendingPathComponent(markerName)
-        guard !fileManager.fileExists(atPath: marker.path) else { return }
+        func marker(for source: URL) -> URL {
+            let prefix = legacyBase.path + "/"
+            let path = String(source.path.dropFirst(prefix.count))
+            let name = path.utf8.map { String(format: "%02x", $0) }.joined()
+            if name.utf8.count <= 200 {
+                return markerDirectory.appendingPathComponent(name)
+            }
+            var directory = markerDirectory.appendingPathComponent(".long", isDirectory: true)
+            var remaining = name[...]
+            while remaining.count > 200 {
+                let end = remaining.index(remaining.startIndex, offsetBy: 200)
+                directory.appendPathComponent(String(remaining[..<end]), isDirectory: true)
+                remaining = remaining[end...]
+            }
+            directory.appendPathComponent(String(remaining), isDirectory: true)
+            return directory.appendingPathComponent(".complete")
+        }
         let result = LegacyStorageImporter.copyMissing(
             from: legacyBase.appendingPathComponent(relativePath),
             to: destinationBase.appendingPathComponent(relativePath),
-            fileManager: fileManager
+            fileManager: fileManager,
+            shouldSkip: { self.fileManager.fileExists(atPath: marker(for: $0).path) },
+            didComplete: { source in
+                let markerURL = marker(for: source)
+                try self.fileManager.createDirectory(at: markerURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try Data().write(to: markerURL, options: .atomic)
+            }
         )
         for failure in result.failures {
             Self.logger.error("Failed to migrate \(failure.path): \(failure.message)")
         }
         for conflict in result.conflictPaths {
             Self.logger.notice("Kept both copies; current file wins over legacy \(conflict)")
-        }
-        if result.failures.isEmpty && !result.sourceMissing {
-            do {
-                try fileManager.createDirectory(at: markerDirectory, withIntermediateDirectories: true)
-                try Data().write(to: marker, options: .atomic)
-            } catch {
-                Self.logger.error("Failed to record legacy adoption for \(relativePath): \(error.localizedDescription)")
-            }
         }
     }
 }
