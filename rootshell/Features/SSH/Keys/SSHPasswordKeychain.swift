@@ -62,7 +62,7 @@ nonisolated enum SSHPasswordKeychain {
 
     private static func readData(_ query: [String: Any]) -> (OSStatus, Data?) {
         var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        let status = SecItemCopyMatching(AppIdentifiers.scopedKeychain(query) as CFDictionary, &result)
         return (status, result as? Data)
     }
 
@@ -97,7 +97,7 @@ nonisolated enum SSHPasswordKeychain {
     static func existsWithoutInteraction(
         _ item: Item,
         accessGroup: String,
-        lookup: ([String: Any]) -> OSStatus = { SecItemCopyMatching($0 as CFDictionary, nil) }
+        lookup: ([String: Any]) -> OSStatus = { SecItemCopyMatching(AppIdentifiers.scopedKeychain($0) as CFDictionary, nil) }
     ) throws -> Bool {
         let context = LAContext()
         context.interactionNotAllowed = true
